@@ -31,6 +31,8 @@
     --c-mcap-head:252 250 248;--c-mcap-row:255 255 255;--c-mcap-line:232 226 220;
     --c-mcap-pin:190 40 10;--c-mcap-badge-ink:30 24 20;
     --c-ctx-s5:124 58 237;
+    --c-call-pending-bg:250 248 246;--c-call-pending-line:160 150 140;
+    --c-call-run-bg:255 255 255;--c-call-run-line:214 206 198;
   }
 
   .dark,.scope-dark{
@@ -45,6 +47,8 @@
     --c-mcap-head:26 26 26;--c-mcap-row:21 21 21;--c-mcap-line:44 44 44;
     --c-mcap-pin:255 236 200;--c-mcap-badge-ink:236 236 236;
     --c-ctx-s5:167 139 250;
+    --c-call-pending-bg:28 28 28;--c-call-pending-line:115 115 115;
+    --c-call-run-bg:32 32 32;--c-call-run-line:72 72 72;
   }
 
   .mocha,.scope-mocha{
@@ -57,6 +61,8 @@
     --c-mcap-head:38 31 28;--c-mcap-row:33 27 24;--c-mcap-line:64 52 46;
     --c-mcap-pin:242 234 228;--c-mcap-badge-ink:242 234 228;
     --c-ctx-s5:155 135 245;
+    --c-call-pending-bg:42 34 30;--c-call-pending-line:132 112 100;
+    --c-call-run-bg:48 39 34;--c-call-run-line:88 74 66;
   }
 
   /* swatch toggle (settings preview) */
@@ -483,6 +489,9 @@
 .si small{color:var(--faint);font-size:12px}
 .si .sic{width:26px;height:26px;flex:none;display:grid;place-items:center;border-radius:var(--r-sm);background:rgb(var(--c-accent)/.12);color:rgb(var(--c-accent));font:600 14px var(--f-mono)}
 .si .si-arg{color:var(--faint);font:500 12px var(--f-mono)}
+.si .si-scope{flex:none;margin-left:auto;padding:1px 7px;border-radius:999px;background:rgb(var(--c-ink)/.08);color:var(--faint);font:600 10px var(--f-mono);text-transform:uppercase;letter-spacing:.04em}
+.si .si-body{display:flex;flex-direction:column;gap:1px;min-width:0;flex:1}
+.si .si-desc{color:var(--faint);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}
 .si.sel,.si:hover{background:rgb(var(--c-ink)/.07)}
 .hint{display:flex;justify-content:center;gap:14px;padding-top:8px;font-size:11.5px;color:var(--faint);opacity:0;transition:opacity .2s}
 .cdock:focus-within .hint{opacity:1}
@@ -1741,6 +1750,11 @@ code{font-family:var(--f-mono)}
 .cell.k-w { background: rgb(var(--c-accent)); }
 .cell.k-x { background: rgb(var(--c-ink) / 0.5); }
 .cell.s-run { background: rgb(var(--c-accent) / 0.4); animation: cellp 1s steps(2) infinite; }
+.cell.pending {
+  background: rgb(var(--c-accent) / 0.14);
+  box-shadow: inset 0 0 0 1px rgb(var(--c-accent) / 0.52);
+  animation: cellp 1s steps(2) infinite;
+}
 .cell.s-wait { background: rgb(var(--c-warn)); animation: cellp 0.8s steps(2) infinite; }
 .cell.s-err { background: rgb(var(--c-danger)); }
 .cell.s-deny,
@@ -1832,12 +1846,13 @@ code{font-family:var(--f-mono)}
   margin-left: -8px;
   padding: 4px 8px;
   border-radius: 7px;
-  border: 0;
+  border: 1px solid transparent;
   background: none;
   font: 11.5px/1.35 var(--f-mono);
   text-align: left;
   color: rgb(var(--c-ink) / 0.66);
   cursor: default;
+  transition: opacity 0.22s ease, background-color 0.22s ease, border-color 0.22s ease;
 }
 .call.clickable { cursor: pointer; }
 .call.clickable:hover { background: rgb(var(--c-ink) / 0.06); color: rgb(var(--c-ink)); }
@@ -1867,7 +1882,34 @@ code{font-family:var(--f-mono)}
 .call.steer .tg { color: rgb(var(--c-ink)); font-family: var(--f); }
 .call .sz { flex: none; font-variant-numeric: tabular-nums; font-size: 10.5px; color: rgb(var(--c-ink) / 0.42); }
 
-.call.pending .cn { color: rgb(var(--c-ink) / 0.82); }
+.call.pending {
+  opacity: 0.58;
+  background: rgb(var(--c-call-pending-bg) / 0.42);
+  border-style: dashed;
+  border-color: rgb(var(--c-call-pending-line) / 0.55);
+  animation: callPendingPulse 1.6s ease-in-out infinite;
+}
+.call.pending > .ic { color: rgb(var(--c-accent)); }
+.call.pending .cn { color: rgb(var(--c-ink)); font-weight: 500; }
+.call.pending .pending-tag {
+  background: rgb(var(--c-accent) / 0.12);
+  color: rgb(var(--c-accent));
+}
+.call:not(.pending) {
+  animation: callSolidIn 0.22s var(--ease) both;
+}
+.call.s-run {
+  background: rgb(var(--c-call-run-bg) / 0.86);
+  border-color: rgb(var(--c-call-run-line) / 0.72);
+}
+@keyframes callPendingPulse {
+  0%, 100% { opacity: 0.5; }
+  50% { opacity: 0.72; }
+}
+@keyframes callSolidIn {
+  from { opacity: 0.58; }
+  to { opacity: 1; }
+}
 
 .call .spin { width: 11px; height: 11px; }
 .call .st-e,

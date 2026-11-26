@@ -295,51 +295,50 @@ export function recordRead(
   fromLine: number,
   toLine: number,
 ): ReadEntry | undefined {
+  return recordReadRanges(session, absolute, content, mtime, [{ from: fromLine, to: toLine }]);
+}
+
+// Records several line windows in ONE ledger write — used by grep (every
+// returned file gets its receipt) and by multi-range batch_read calls.
+export function recordReadRanges(
+  session: string | undefined,
+  absolute: string,
+  content: string,
+  mtime: number,
+  ranges: LineInterval[],
+): ReadEntry | undefined {
   if (!session) return undefined;
+  const incoming = mergeLineIntervals(
+    ranges.filter((iv) => Number.isFinite(iv.from) && Number.isFinite(iv.to) && iv.from >= 1 && iv.to >= iv.from),
+  );
+  if (incoming.length === 0) return undefined;
   const map = load(session);
   const previous = map.get(absolute);
   const hash = createHash('sha256').update(content).digest('hex');
 
-  let entry: ReadEntry;
+  let intervals: LineInterval[];
   if (!previous || previous.hash !== hash) {
-    entry = {
-      hash,
-      mtime,
-      gRev: ledgerRevOf(absolute),
-      fromLine,
-      toLine,
-      intervals: [{ from: fromLine, to: toLine }],
-      rev: (previous?.rev ?? 0) + 1,
-      lastOp: 'read',
-    };
+    intervals = incoming.map((iv) => ({ ...iv }));
   } else if (previous.toLine >= Number.MAX_SAFE_INTEGER) {
-    entry = {
-      hash,
-      mtime,
-      gRev: ledgerRevOf(absolute),
-      fromLine: previous.fromLine,
-      toLine: previous.toLine,
-      intervals: previous.intervals ?? [{ from: previous.fromLine, to: previous.toLine }],
-      rev: previous.rev + 1,
-      lastOp: 'read',
-    };
+    intervals = (previous.intervals ?? [{ from: previous.fromLine, to: previous.toLine }]).map((iv) => ({ ...iv }));
   } else {
     const base: LineInterval[] =
       Array.isArray(previous.intervals) && previous.intervals.length > 0
         ? previous.intervals.map((i) => ({ ...i }))
         : [{ from: previous.fromLine, to: previous.toLine }];
-    const intervals = mergeLineIntervals([...base, { from: fromLine, to: toLine }]);
-    entry = {
-      hash,
-      mtime,
-      gRev: ledgerRevOf(absolute),
-      fromLine: intervals[0].from,
-      toLine: intervals[intervals.length - 1].to,
-      intervals,
-      rev: previous.rev + 1,
-      lastOp: 'read',
-    };
+    intervals = mergeLineIntervals([...base, ...incoming]);
   }
+
+  const entry: ReadEntry = {
+    hash,
+    mtime,
+    gRev: ledgerRevOf(absolute),
+    fromLine: intervals[0].from,
+    toLine: intervals[intervals.length - 1].to,
+    intervals,
+    rev: (previous?.rev ?? 0) + 1,
+    lastOp: 'read',
+  };
   map.set(absolute, entry);
   persist(session);
   return entry;

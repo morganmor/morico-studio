@@ -1,5 +1,6 @@
 
 import { existsSync, readdirSync, readFileSync, statSync, type Dirent } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
 import { skillsDir, morikoHome } from '../paths.js';
@@ -11,6 +12,8 @@ export type SkillScope = 'global' | 'workspace' | 'compat';
 export interface SkillEntry {
   
   name: string;
+  
+  displayName?: string;
   
   description: string;
   
@@ -53,6 +56,7 @@ function readSkillFile(file: string, scope: SkillScope): { entry: SkillEntry | n
       const body = parsed.body.slice(0, MAX_BODY);
       fresh.entry = {
         name: parsed.frontmatter.name,
+        ...(parsed.frontmatter.displayName ? { displayName: parsed.frontmatter.displayName } : {}),
         description: parsed.frontmatter.description,
         dir: path.dirname(file),
         scope,
@@ -70,7 +74,10 @@ function readSkillFile(file: string, scope: SkillScope): { entry: SkillEntry | n
 }
 
 
-export function skillRoots(workspaceRoot?: string): Array<{ root: string; scope: SkillScope }> {
+export function skillRoots(
+  workspaceRoot?: string,
+  homeDir: string = os.homedir(),
+): Array<{ root: string; scope: SkillScope }> {
   const roots: Array<{ root: string; scope: SkillScope }> = [];
   if (workspaceRoot) {
     roots.push({ root: path.join(workspaceRoot, '.moriko', 'skills'), scope: 'workspace' });
@@ -80,13 +87,16 @@ export function skillRoots(workspaceRoot?: string): Array<{ root: string; scope:
   roots.push({ root: skillsDir, scope: 'global' });
   roots.push({ root: path.join(morikoHome, '.agents', 'skills'), scope: 'compat' });
   roots.push({ root: path.join(morikoHome, '.claude', 'skills'), scope: 'compat' });
+  // Machine-wide skills installed outside the harness home (e.g. `npx skills add -g`).
+  roots.push({ root: path.join(homeDir, '.agents', 'skills'), scope: 'compat' });
+  roots.push({ root: path.join(homeDir, '.claude', 'skills'), scope: 'compat' });
   return roots;
 }
 
 
-export function listSkills(workspaceRoot?: string): SkillEntry[] {
+export function listSkills(workspaceRoot?: string, homeDir?: string): SkillEntry[] {
   const byName = new Map<string, SkillEntry>();
-  for (const { root, scope } of skillRoots(workspaceRoot)) {
+  for (const { root, scope } of skillRoots(workspaceRoot, homeDir)) {
     if (!existsSync(root)) continue;
     let folders: string[];
     try {
@@ -105,10 +115,10 @@ export function listSkills(workspaceRoot?: string): SkillEntry[] {
 }
 
 
-export function loadSkill(name: string, workspaceRoot?: string): LoadedSkill | null {
+export function loadSkill(name: string, workspaceRoot?: string, homeDir?: string): LoadedSkill | null {
   const wanted = name.trim().toLowerCase();
   if (!wanted) return null;
-  for (const entry of listSkills(workspaceRoot)) {
+  for (const entry of listSkills(workspaceRoot, homeDir)) {
     if (entry.name.toLowerCase() !== wanted) continue;
     const { body } = readSkillFile(path.join(entry.dir, 'SKILL.md'), entry.scope);
     return { ...entry, body: body ?? '' };
@@ -182,10 +192,14 @@ export type StorageRead =
   | { ok: false; error: string };
 
 
-export function readSkillsStorageFile(relative: string, workspaceRoot?: string): StorageRead {
+export function readSkillsStorageFile(
+  relative: string,
+  workspaceRoot?: string,
+  homeDir?: string,
+): StorageRead {
   const normalized = relative.replace(/\\/g, '/').trim();
   if (!normalized) return { ok: false, error: 'Empty path.' };
-  for (const { root, scope } of skillRoots(workspaceRoot)) {
+  for (const { root, scope } of skillRoots(workspaceRoot, homeDir)) {
     if (!existsSync(root)) continue;
     const abs = path.resolve(root, normalized);
     if (abs !== root && !abs.startsWith(root + path.sep)) continue;
@@ -196,7 +210,7 @@ export function readSkillsStorageFile(relative: string, workspaceRoot?: string):
       return { ok: false, error: `Could not read "${normalized}" (${scope} root).` };
     }
   }
-  const roots = skillRoots(workspaceRoot)
+  const roots = skillRoots(workspaceRoot, homeDir)
     .map((entry) => `${entry.scope}: ${entry.root}`)
     .join('\n  ');
   return {

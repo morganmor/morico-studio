@@ -258,13 +258,16 @@ export async function listTool(args: Record<string, unknown>, ctx: AgentToolCont
 }
 
 
+// A monorepo can hold well over 2k files; walk far enough that grep/glob see it.
+export const WALK_FILE_LIMIT = 25_000;
+
 export function walkFiles(root: string): { files: string[]; truncated: boolean } {
   const files: string[] = [];
   let truncated = false;
 
   const visit = (dir: string, depth: number): void => {
-    if (truncated || depth > 12 || files.length >= 2000) {
-      truncated = truncated || files.length >= 2000;
+    if (truncated || depth > 12 || files.length >= WALK_FILE_LIMIT) {
+      truncated = truncated || files.length >= WALK_FILE_LIMIT;
       return;
     }
     let entries;
@@ -274,7 +277,7 @@ export function walkFiles(root: string): { files: string[]; truncated: boolean }
       return;
     }
     for (const entry of entries) {
-      if (files.length >= 2000) {
+      if (files.length >= WALK_FILE_LIMIT) {
         truncated = true;
         return;
       }

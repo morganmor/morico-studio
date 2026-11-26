@@ -3,10 +3,10 @@ import type { ChatSettingsDTO } from '../contracts.js';
 import { listGoals, renderGoalsForContext } from '../goals/store.js';
 import { listTodos, renderTodosForContext } from '../todos/store.js';
 import { resolveWithoutProvider, type ResolvedModelCapability } from '../modelCapability.js';
-import { listWireTools } from '../mcp/manager.js';
+import { hasActiveMcpServers, listWireTools } from '../mcp/manager.js';
 import { listReminders, renderReminder, takeDueReminders } from '../reminders/store.js';
 import { listContextProviders } from '../addons/registry.js';
-import { isTerminalTool, isWebTool, listAgentToolDefs } from './tools/index.js';
+import { isTerminalTool, isWebTool, listAgentToolDefs, MCP_RESOURCE_WIRE_TOOLS } from './tools/index.js';
 import { resolveStoredWorkflow } from './workflowStore.js';
 import { listImageCapableProviders } from '../images/runtime.js';
 import { getActiveWorkspace } from './workspace.js';
@@ -188,6 +188,7 @@ export function agentHarnessInjection(
   terminalMode: 'off' | 'ask' | 'auto',
   sessionId?: string,
   webAccess = false,
+  mcpResources = false,
 ): HarnessInjection | null {
   const workspace = getActiveWorkspace(sessionId);
   if (!workspace) {
@@ -223,6 +224,7 @@ export function agentHarnessInjection(
   const catalogue = listAgentToolDefs()
     .filter((def) => !isTerminalTool(def.wireName) || terminalMode !== 'off')
     .filter((def) => webAccess || !isWebTool(def.wireName))
+    .filter((def) => mcpResources || !MCP_RESOURCE_WIRE_TOOLS.has(def.wireName))
     .map((def) => `- ${def.wireName}: ${def.description}`)
     .join('\n');
 
@@ -250,10 +252,11 @@ export function agentHarnessInjection(
 	  '- **Agent Moriko must create Todos whenever executing work from user input — use the agent__todo_create tool (standalone todos, no goal needed). Creating a Goal is optional and not required.**',
 	  '- **Agent Moriko must actively review and check off completed Todos as work progresses, and must never accumulate pending Todos or leave any Todo forgotten.**',
 	  '- **Goals are strictly reserved for large-scale implementations, and must be accompanied by comprehensive, detailed Todos.**',
-      '- **Todos are a STATE MACHINE, not a checklist: pending → in_progress (with `activeForm`) → completed. Never jump pending → completed. At most ONE todo is in_progress at a time — that is what "current work" means.**',
-      '- **PICKING UP todos: the TODOS context injection at the start of a turn is the authoritative work queue — resume from the first OPEN todo (any in_progress first, then pending by priority). Never silently ignore, re-plan around, or re-create existing todos.**',
-      '- **WORKING todos: move ONE todo to in_progress (with `activeForm`), do the work it names, mark it completed with todo_update immediately after, then take the next — the trace must always show which todo the current work belongs to.**',
-      '- **CLEANUP DUTY: when the requested work/implementation is FULLY delivered and every todo is completed, DELETE ALL of them with agent__todo_delete BEFORE ending the turn — the Todos panel must end the turn clean, never littered with finished todos.**',
+      '- **Todos created via `todo_create` automatically start in the `in_progress` state. Do NOT call `todo_update` to set `in_progress`. Only call `todo_update` to mark a todo as `completed` when its work is done.**',
+      '- **Several todos may be in_progress at once — there is no single-focus lock. `pending` and `in_progress` both move straight to `completed` in one call, with no intermediate step.**',
+      '- **PICKING UP todos: the TODOS context injection at the start of a turn is the authoritative work queue — resume from the first OPEN todo. Never silently ignore, re-plan around, or re-create existing todos.**',
+      '- **WORKING todos: do the work a todo names, then mark it completed with one `todo_update` call (`todoIds` accepts several ids at once).**',
+      '- **Do NOT call `todo_delete` to clean up completed todos — the harness automatically purges completed todos when your response turn finishes. Keep `todo_delete` only to cancel a todo you created by mistake.**',
       '',
       '## Planning (plan mode)',
       '- Plan mode is a PHYSICAL gate, not advice: agent__enter_plan_mode makes every file write (edit_file, multi_edit, edit_lines, edit_between, insert_at_line, write, apply_patch, layout_edit, rename, move, copy, delete) and every command runner (run, exec, git except read-only subcommands, task_*, harness_reload) be REFUSED before it executes.',
@@ -261,7 +264,7 @@ export function agentHarnessInjection(
       '- GOOD: "Add a logout button" — where does it go, what happens on click, does the session end server-side? Enter plan mode, read the auth code, ask what is genuinely unknown, then exit with a plan.',
       '- BAD: "Fix the typo in the README", "rename this variable", "the test on line 40 fails" — just do it. Planning these burns a turn and the user notices.',
       '- EXIT only with a structured plan: summary, files[], and approach (with the alternative you rejected). A plan that cannot name its files is an intention, not a plan.',
-      '- Work the plan afterwards: one todo in_progress at a time.',
+      '- Work the plan afterwards: todos you create are already in_progress; complete each with one todo_update call once its work is done.',
       '',
       '## Plan mode × RSA/T (they compose, they do not compete)',
       '- Plan mode + todos discipline ONE session: cheap, always available, no addon required.',
@@ -329,6 +332,7 @@ async function mcpToolsInjection(): Promise<HarnessInjection | null> {
     title: 'System prompt · MCP tools',
     content: [
       'The MCP tools below come from the user\'s connected servers and are available in this conversation. Call them by their exact wire name with JSON arguments matching each schema.',
+      'MCP RESOURCES: when a server\'s instructions or a skill reference a resource URI (for example openmotion://workflow/director/start), read it with agent__mcp_read_resource { uri } and follow what it returns. Browse what the servers expose with agent__mcp_list_resources { server? }; URI templates show where to substitute concrete values.',
       '',
       ...sections,
     ].join('\n'),
@@ -369,8 +373,8 @@ function todosInjection(sessionId?: string): HarnessInjection | null {
     content: [
       'The TODOS below are STANDALONE (not tied to any goal) and belong to this conversation (also visible to the user in the Todos panel).',
       open > 0
-        ? `${open} todo(s) are OPEN: work through them within the CURRENT turn. Move ONE to in_progress (with activeForm), do it, then complete it — never jump pending to completed. There is NO automatic continuation: when the turn ends, the user decides whether to send the next message. Finish the turn with a concise summary of the changes made.`
-        : 'All standalone todos are done. If the work they tracked is fully delivered, DELETE all of them now with agent__todo_delete so the panel ends the turn clean.',
+        ? `${open} todo(s) are OPEN: work through them within the CURRENT turn. Todos are already in_progress — do the work, then mark it completed with todo_update (no separate in_progress call, no todo_delete for cleanup). There is NO automatic continuation: when the turn ends, the user decides whether to send the next message. Finish the turn with a concise summary of the changes made.`
+        : 'All standalone todos are done — the harness purges completed todos automatically when this turn ends. Do not call agent__todo_delete for cleanup.',
       '',
       renderTodosForContext(todos),
     ].join('\n'),
@@ -378,9 +382,11 @@ function todosInjection(sessionId?: string): HarnessInjection | null {
 }
 
 
-function remindersInjection(sessionId?: string): HarnessInjection | null {
+function remindersInjection(sessionId?: string, peek = false): HarnessInjection | null {
   if (!sessionId) return null;
-  const due = takeDueReminders(sessionId);
+  const due = peek
+    ? listReminders(sessionId, false).filter((reminder) => reminder.fireAt <= Date.now())
+    : takeDueReminders(sessionId);
   if (due.length === 0) return null;
   const pending = listReminders(sessionId, false).filter((reminder) => !due.some((entry) => entry.id === reminder.id));
   return {
@@ -602,6 +608,7 @@ export async function buildHarnessInjections(
   operatorDirective?: string,
   
   capability?: ResolvedModelCapability,
+  options?: { peekReminders?: boolean },
 ): Promise<HarnessInjection[]> {
   const injections: HarnessInjection[] = [];
 
@@ -645,6 +652,8 @@ export async function buildHarnessInjections(
     return injections;
   }
 
+  const mcpResources = settings.useMcp ? await hasActiveMcpServers() : false;
+
   if (settings.agentMode) {
     const workflow = await resolveStoredWorkflow(settings.agentWorkflow);
     injections.push({
@@ -657,7 +666,12 @@ export async function buildHarnessInjections(
     if (capabilities) injections.push(capabilities);
     const attachments = attachmentsInjection(attachmentPaths ?? [], modelId, capability);
     if (attachments) injections.push(attachments);
-    const agent = agentHarnessInjection(settings.terminalMode ?? 'auto', sessionId, settings.webAccess === true);
+    const agent = agentHarnessInjection(
+      settings.terminalMode ?? 'auto',
+      sessionId,
+      settings.webAccess === true,
+      mcpResources,
+    );
     if (agent) injections.push(agent);
     try {
       const { getActiveWorkspace } = await import('./workspace.js');
@@ -717,7 +731,7 @@ export async function buildHarnessInjections(
   }
   const todos = todosInjection(sessionId);
   if (todos) injections.push(todos);
-  const reminders = remindersInjection(sessionId);
+  const reminders = remindersInjection(sessionId, options?.peekReminders === true);
   if (reminders) injections.push(reminders);
 
   {

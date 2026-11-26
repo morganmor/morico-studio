@@ -3,12 +3,22 @@ import type { ChildProcess } from 'node:child_process';
 import { statSync } from 'node:fs';
 import type { HarnessToolResult, AgentToolContext } from './shared.js';
 import { str, num, truncateOutput, resolveWithPermission } from './shared.js';
-import { spawnBackgroundShell } from '../exec.js';
+import { runShellCommand, spawnBackgroundShell, type RunOutcome } from '../exec.js';
+import type { SandboxOptions } from '../sandbox.js';
+import { killProcessTree } from '../processTree.js';
 import { auditToolCall } from '../audit.js';
 import { isSneakyWebCommand, sneakyWebRefusal, commandTouchesWebScripts, approveCommand } from './terminal.js';
 
+/**
+ * `background` = a long-lived `task_start` shell; `run` = the foreground `run`
+ * tool. Both live in the same registry so the PROCESSES panel and the server
+ * shutdown hook can see (and kill) everything this process spawned.
+ */
+export type TrackedProcessKind = 'run' | 'background';
+
 interface BgTask {
   id: string;
+  kind: TrackedProcessKind;
   
   sessionId: string;
   child: ChildProcess;
@@ -17,6 +27,9 @@ interface BgTask {
   startedAt: number;
   exited: boolean;
   exitCode: number | null;
+  
+  stopping: boolean;
+  stopPromise: Promise<void> | null;
   
   endedBy?: string;
   output: string;
@@ -52,6 +65,213 @@ function pruneExited(): void {
 
 function runningIds(): string {
   return [...tasks.values()].filter((task) => !task.exited).map((task) => task.id).join(', ') || 'none';
+}
+
+
+export interface TrackedTaskStart {
+  taskId: string;
+  pid: number | null;
+}
+
+
+/**
+ * Terminate the task's whole process tree and only then mark it exited.
+ * Killing just the shell wrapper (cmd.exe on Windows) leaves the real server
+ * (node.exe, vite, pnpm) listening — the child must be reaped first.
+ */
+async function terminateTask(task: BgTask, endedBy: string): Promise<void> {
+  if (task.exited) return;
+  if (!task.stopPromise) {
+    task.stopping = true;
+    task.stopPromise = (async () => {
+      try {
+        await killProcessTree(task.child);
+      } finally {
+        task.stopping = false;
+        if (!task.exited) {
+          task.exited = true;
+          task.endedBy = endedBy;
+          task.output += `\n[${endedBy}]`;
+        }
+        task.stopPromise = null;
+      }
+    })();
+  }
+  await task.stopPromise;
+}
+
+
+export function startTrackedTask(options: {
+  command: string;
+  cwd: string;
+  cwdLabel: string;
+  sessionId: string;
+  signal?: AbortSignal;
+}): TrackedTaskStart {
+  const taskId = `task-${++taskCounter}`;
+  const child = spawnBackgroundShell(options.command, { cwd: options.cwd });
+
+  const task: BgTask = {
+    id: taskId,
+    kind: 'background',
+    sessionId: options.sessionId,
+    child,
+    command: options.command,
+    cwd: options.cwdLabel,
+    startedAt: Date.now(),
+    exited: false,
+    exitCode: null,
+    stopping: false,
+    stopPromise: null,
+    output: '',
+  };
+
+  const cap = (addition: string): void => {
+    if (task.output.length >= MAX_TASK_OUTPUT) return;
+    task.output += addition;
+    if (task.output.length > MAX_TASK_OUTPUT) {
+      task.output = `${task.output.slice(0, MAX_TASK_OUTPUT)}\n...(output capped)`;
+    }
+  };
+
+  child.stdout?.on('data', (chunk: Buffer) => cap(chunk.toString('utf8')));
+  child.stderr?.on('data', (chunk: Buffer) => cap(chunk.toString('utf8')));
+  child.on('close', (code: number | null) => {
+    task.exitCode = code;
+    // A stop is in flight: `terminateTask` owns the exited flag and only flips
+    // it once the whole tree is gone, so the panel never reports a premature exit.
+    if (task.stopping || task.stopPromise) return;
+    task.exited = true;
+    cap(`\n[process exited with code ${code ?? 'null'}]`);
+  });
+  child.on('error', (error: Error) => {
+    task.exited = true;
+    cap(`\n[process error: ${error.message}]`);
+  });
+
+  const onAbort = (): void => {
+    void terminateTask(task, 'aborted with the run');
+  };
+  if (options.signal) {
+    if (options.signal.aborted) onAbort();
+    else options.signal.addEventListener('abort', onAbort, { once: true });
+  }
+
+  tasks.set(taskId, task);
+  return { taskId, pid: child.pid ?? null };
+}
+
+interface RunTracker {
+  attach(child: ChildProcess): void;
+  finish(): void;
+}
+
+/**
+ * Register one `run` tool invocation in the same registry as background tasks,
+ * so it shows up in the PROCESSES panel (and in the shutdown sweep) while it
+ * is alive, and disappears from the running list as soon as it exits.
+ */
+function trackRunProcess(options: {
+  command: string;
+  cwdLabel: string;
+  sessionId?: string;
+}): RunTracker {
+  const id = `run-${++taskCounter}`;
+  let task: BgTask | null = null;
+
+  return {
+    attach(child) {
+      if (task) return;
+      const entry: BgTask = {
+        id,
+        kind: 'run',
+        sessionId: options.sessionId ?? 'default',
+        child,
+        command: options.command,
+        cwd: options.cwdLabel,
+        startedAt: Date.now(),
+        exited: false,
+        exitCode: null,
+        stopping: false,
+        stopPromise: null,
+        output: '',
+      };
+      task = entry;
+      const settle = (code: number | null): void => {
+        entry.exitCode = code;
+        // A stop is in flight: `terminateTask` flips `exited` once the tree is gone.
+        if (entry.stopping || entry.stopPromise) return;
+        entry.exited = true;
+      };
+      child.on('close', (code: number | null) => settle(code));
+      child.on('error', () => settle(entry.exitCode));
+      pruneExited();
+      tasks.set(id, entry);
+    },
+    finish() {
+      if (!task) return;
+      if (task.stopping || task.stopPromise) return;
+      task.exited = true;
+    },
+  };
+}
+
+/**
+ * Foreground `run` execution with registry tracking. `runTool` and the tests
+ * both go through here, so what the panel sees is what actually runs.
+ */
+export async function runTrackedCommand(
+  commandLine: string,
+  options: {
+    cwd: string;
+    cwdLabel: string;
+    sessionId?: string;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+    sandbox?: SandboxOptions;
+  },
+): Promise<RunOutcome> {
+  const tracker = trackRunProcess({
+    command: commandLine,
+    cwdLabel: options.cwdLabel,
+    sessionId: options.sessionId,
+  });
+  try {
+    return await runShellCommand(commandLine, {
+      cwd: options.cwd,
+      timeoutMs: options.timeoutMs,
+      signal: options.signal,
+      sandbox: options.sandbox,
+      onSpawn: (child) => tracker.attach(child),
+    });
+  } finally {
+    tracker.finish();
+  }
+}
+
+/**
+ * Kill every tracked process tree (both `run` and `background`) and wait for
+ * it to be gone. Called from the server's SIGINT/SIGTERM handler so a restart
+ * never leaves a node/vite process holding port 8787.
+ */
+export async function stopAllTrackedProcesses(reason = 'stopped with the server shutdown'): Promise<number> {
+  const active = [...tasks.values()].filter((task) => !task.exited);
+  await Promise.all(
+    active.map((task) => terminateTask(task, reason).catch(() => undefined)),
+  );
+  return active.length;
+}
+
+/** Best-effort synchronous sweep for the `exit` hook, where awaiting is impossible. */
+export function killTrackedProcessesSync(): void {
+  for (const task of tasks.values()) {
+    if (task.exited) continue;
+    try {
+      task.child.kill('SIGKILL');
+    } catch {
+      // already gone
+    }
+  }
 }
 
 export async function taskStartTool(args: Record<string, unknown>, ctx: AgentToolContext): Promise<HarnessToolResult> {
@@ -99,63 +319,20 @@ export async function taskStartTool(args: Record<string, unknown>, ctx: AgentToo
     };
   }
 
-  const taskId = `task-${++taskCounter}`;
-  const child = spawnBackgroundShell(rawCommand, { cwd: resolved.absolute });
-
-  const task: BgTask = {
-    id: taskId,
-    sessionId: ctx.sessionId ?? 'default',
-    child,
+  const { taskId, pid } = startTrackedTask({
     command: rawCommand,
-    cwd: resolved.relative,
-    startedAt: Date.now(),
-    exited: false,
-    exitCode: null,
-    output: '',
-  };
-
-  const cap = (addition: string): void => {
-    if (task.output.length >= MAX_TASK_OUTPUT) return;
-    task.output += addition;
-    if (task.output.length > MAX_TASK_OUTPUT) {
-      task.output = `${task.output.slice(0, MAX_TASK_OUTPUT)}\n...(output capped)`;
-    }
-  };
-
-  child.stdout?.on('data', (chunk: Buffer) => cap(chunk.toString('utf8')));
-  child.stderr?.on('data', (chunk: Buffer) => cap(chunk.toString('utf8')));
-  child.on('close', (code: number | null) => {
-    task.exited = true;
-    task.exitCode = code;
-    cap(`\n[process exited with code ${code ?? 'null'}]`);
+    cwd: resolved.absolute,
+    cwdLabel: resolved.relative,
+    sessionId: ctx.sessionId ?? 'default',
+    signal: ctx.signal,
   });
-  child.on('error', (error: Error) => {
-    task.exited = true;
-    cap(`\n[process error: ${error.message}]`);
-  });
-
-  const onAbort = (): void => {
-    if (task.exited) return;
-    try {
-      task.child.kill('SIGKILL');
-    } catch {
-    }
-    task.endedBy = 'aborted with the run';
-    cap('\n[aborted with the run]');
-  };
-  if (ctx.signal) {
-    if (ctx.signal.aborted) onAbort();
-    else ctx.signal.addEventListener('abort', onAbort, { once: true });
-  }
-
-  tasks.set(taskId, task);
 
   auditToolCall({
     session: ctx.sessionId ?? 'default',
     tool: 'task_start',
     ok: true,
     durationMs: 0,
-    args: `${rawCommand} · pid=${child.pid ?? 'unknown'}`,
+    args: `${rawCommand} · pid=${pid ?? 'unknown'}`,
   });
 
   return {
@@ -165,7 +342,7 @@ export async function taskStartTool(args: Record<string, unknown>, ctx: AgentToo
       `Background task started: ${taskId}\n` +
       `  command: ${rawCommand}\n` +
       `  cwd: ${resolved.relative}\n` +
-      `  pid: ${child.pid ?? 'unknown'}\n\n` +
+      `  pid: ${pid ?? 'unknown'}\n\n` +
       `Poll output with agent__task_output { taskId: "${taskId}" }.\n` +
       `Stop with agent__task_stop { taskId: "${taskId}" }.`,
   };
@@ -211,14 +388,7 @@ export async function taskStopTool(args: Record<string, unknown>, ctx: AgentTool
     return { ok: false, isError: true, text: `Task "${taskId}" belongs to another session — it is not yours to stop.` };
   }
 
-  if (!task.exited) {
-    try {
-      task.child.kill('SIGKILL');
-      task.endedBy = 'stopped by agent (task_stop)';
-      task.output += '\n[stopped by agent (task_stop)]';
-    } catch {
-    }
-  }
+  await terminateTask(task, 'stopped by agent (task_stop)');
 
   auditToolCall({
     session: ctx.sessionId ?? 'default',
@@ -239,7 +409,10 @@ export async function taskStopTool(args: Record<string, unknown>, ctx: AgentTool
 
 export interface BgTaskDto {
   id: string;
+  kind: TrackedProcessKind;
   sessionId: string;
+  /** False for a process owned by another chat session (shown, still stoppable). */
+  inCurrentSession: boolean;
   command: string;
   cwd: string;
   pid: number | null;
@@ -254,15 +427,33 @@ export interface BgTaskDto {
 }
 
 
-export function listBgTasks(sessionId?: string): BgTaskDto[] {
+export interface ListBgTasksOptions {
+  /**
+   * Also return processes that are still running in other sessions. Without
+   * this, opening a new chat shows "0 running" while a dev server from another
+   * chat still holds its port.
+   */
+  includeOtherRunning?: boolean;
+}
+
+export function listBgTasks(
+  sessionId?: string,
+  options: ListBgTasksOptions = {},
+): BgTaskDto[] {
   pruneExited();
   const now = Date.now();
+  const includeOtherRunning = options.includeOtherRunning === true;
   return [...tasks.values()]
-    .filter((task) => !sessionId || task.sessionId === sessionId)
+    .filter((task) => {
+      if (!sessionId || task.sessionId === sessionId) return true;
+      return includeOtherRunning && !task.exited;
+    })
     .sort((a, b) => a.startedAt - b.startedAt)
     .map((task) => ({
       id: task.id,
+      kind: task.kind,
       sessionId: task.sessionId,
+      inCurrentSession: !sessionId || task.sessionId === sessionId,
       command: task.command,
       cwd: task.cwd,
       pid: task.child.pid ?? null,
@@ -277,17 +468,16 @@ export function listBgTasks(sessionId?: string): BgTaskDto[] {
 }
 
 
-export function stopBgTaskAsUser(taskId: string, sessionId?: string): { ok: boolean; error?: string; notOwner?: boolean } {
+export async function stopBgTaskAsUser(
+  taskId: string,
+  sessionId?: string,
+): Promise<{ ok: boolean; error?: string }> {
   const task = tasks.get(taskId);
   if (!task) return { ok: false, error: `No background task with id "${taskId}".` };
-  if (!ownsTask(task, sessionId)) return { ok: false, notOwner: true };
+  // The panel is the human's kill switch: a process started from another chat
+  // still holds a port on this machine, so it must be stoppable from here.
   if (!task.exited) {
-    try {
-      task.child.kill('SIGKILL');
-      task.endedBy = 'stopped via process panel';
-      task.output += '\n[stopped via process panel]';
-    } catch {
-    }
+    await terminateTask(task, 'stopped via process panel');
     auditToolCall({
       session: sessionId ?? 'default',
       tool: 'task_stop_panel',

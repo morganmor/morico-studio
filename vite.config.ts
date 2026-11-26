@@ -23,10 +23,16 @@ export default defineConfig({
       allow: ['.', ADDONS_DIR],
     },
     proxy: {
+      // SSE chat streams stay open for the whole agent run (tools can take
+      // minutes). Without these the proxy's own socket timeouts can close the
+      // response mid-run — the UI then loses the tool_call frames already sent
+      // and Vite logs `ws proxy socket error: read ECONNRESET`.
       '/api': {
         target: proxyTarget,
         changeOrigin: true,
         ws: true,
+        timeout: 0,
+        proxyTimeout: 0,
       },
     },
   },

@@ -15,11 +15,13 @@ import { streamGemini } from './adapters/gemini.js';
 import { streamMistral } from './adapters/mistral.js';
 import { streamOpenAiCompatible } from './adapters/openai.js';
 import { agentRouter } from './agents/routes.js';
+import { killTrackedProcessesSync, stopAllTrackedProcesses } from './agents/tools/bg-task.js';
 import { attachBrowserPanelWs } from './agents/browser/ws.js';
 import { beginStream, endStream } from './agents/reload.js';
 import { syncSessionContext } from './agents/read-policy.js';
 import { goalsRouter } from './goals/routes.js';
 import { todosRouter } from './todos/routes.js';
+import { purgeCompletedTodos } from './todos/store.js';
 import { remindersRouter } from './reminders/routes.js';
 import { workflowsRouter } from './workflows/routes.js';
 import { skillsRouter } from './skills/routes.js';
@@ -27,8 +29,7 @@ import { planModeRouter } from './agents/planModeRoutes.js';
 import { addonRouter } from './addons/routes.js';
 import { watchRouter } from './watch/routes.js';
 import { uiExportRouter } from './uiExport.js';
-import { loadAllAddons, startAddonWatcher } from './addons/loader.js';
-import { publishBusEvent } from './addons/bus.js';
+import { loadAllAddons } from './addons/loader.js';
 import { aggregateUsage, dailyUsage, USAGE_WINDOWS } from './usageLedger.js';
 import { listReminders, renderReminder, takeDueReminders } from './reminders/store.js';
 import { getLiveCompactionConfig, setLiveCompactionConfig } from './compactionLiveConfig.js';
@@ -76,22 +77,30 @@ import {
   listStoredConversationSummaries,
   listTrash,
   patchConversationConfig,
+  replaceStoredLiveContext,
   restoreFromTrash,
   summarizeConversation,
   syncStoredConversations,
+  trimConversationReasoning,
   type StoredConversation,
 } from './conversationStore.js';
+import { computeServerLiveContext, resolveServerCapability } from './contextCalculator.js';
 import {
+  abortConversationStreams,
   abortStream,
   attachStream,
   createStream,
   detachStream,
   finishStream,
   listLiveStreams,
+  guardSseResponse,
   probeStream,
   publishFrame,
+  registerPendingConversationAbort,
   rehydrateRuns,
   resumeStream,
+  unregisterPendingConversationAbort,
+  writeSseChunk,
 } from './streamRegistry.js';
 import { startTurnMirror, type TurnMirrorHandle } from './turnMirror.js';
 import { startStallSweeper } from './streamRegistry.js';
@@ -257,27 +266,7 @@ async function resolveCapabilityFor(
   providerId: string,
   modelId: string,
 ): Promise<ResolvedModelCapability> {
-  const builtIn = findBuiltIn(providerId);
-  if (builtIn) {
-    const [configs, hints] = await Promise.all([
-      store.getBuiltInModelConfigs(providerId),
-      store.getBuiltInModelHints(providerId),
-    ]);
-    return resolveModelCapability(
-      modelId,
-      configs[modelId],
-      hints[modelId],
-      lookupModelMetadata(modelId),
-    );
-  }
-
-  const custom = await store.get(providerId);
-  return resolveModelCapability(
-    modelId,
-    custom?.modelConfigs?.[modelId],
-    custom?.modelHints?.[modelId],
-    lookupModelMetadata(modelId),
-  );
+  return resolveServerCapability(providerId, modelId);
 }
 
 
@@ -660,6 +649,9 @@ app.post(
 
     const sessionId = typeof body.conversationId === 'string' ? body.conversationId : null;
     const isCompactionRequest = body.compaction === true;
+    const controller = new AbortController();
+    registerPendingConversationAbort(sessionId, controller);
+    try {
     const storedConversation = sessionId ? getStoredConversation(sessionId) : null;
     const storedSettings =
       storedConversation &&
@@ -697,13 +689,21 @@ app.post(
 
     const rawEnforcement = authoritativeSettings.enforcement;
     const legacyLockdown = authoritativeSettings.lockdown?.active === true;
-    const enforcementLevel: 0 | 1 | 2 | 3 | 4 | 5 = legacyLockdown
-      ? 4
-      : rawEnforcement && typeof rawEnforcement.level === 'number'
+    const enforcementLevel: 0 | 1 | 2 | 3 | 4 | 5 =
+      rawEnforcement && typeof rawEnforcement.level === 'number'
         ? (Math.max(0, Math.min(5, rawEnforcement.level)) as 0 | 1 | 2 | 3 | 4 | 5)
-        : 0;
+        : legacyLockdown
+          ? 4
+          : 0;
     const inLockdown = enforcementLevel >= 4;
-    const inFrozen = enforcementLevel >= 5 || body.trust?.outputFrozen === true;
+    const storedTrust =
+      storedConversation &&
+      typeof storedConversation.trust === 'object' &&
+      storedConversation.trust !== null
+        ? (storedConversation.trust as ChatSettingsDTO['trust'])
+        : undefined;
+    const effectiveTrust = body.trust ?? storedTrust;
+    const inFrozen = enforcementLevel >= 5 || effectiveTrust?.outputFrozen === true;
     // into raw transcript imitation (the garbage checkpoint bug).
     const settings: ChatSettingsDTO = {
       ...authoritativeSettings,
@@ -719,7 +719,11 @@ app.post(
               : {}),
           }
         : {}),
-      ...(inFrozen ? { trust: { ...(body.trust ?? { level: 5 }), outputFrozen: true } } : body.trust ? { trust: body.trust } : {}),
+      ...(inFrozen
+        ? { trust: { ...(effectiveTrust ?? { level: 5 }), outputFrozen: true } }
+        : effectiveTrust
+          ? { trust: effectiveTrust }
+          : {}),
     };
 
     const steerSessionId =
@@ -739,8 +743,12 @@ app.post(
     resolveWireRefs(body.messages);
     capWireImages(body.messages);
     const messages = appendDeviceContext(await augmentWithWebContent(body.messages ?? [], fetchEnabled));
+    if (controller.signal.aborted) {
+      releaseSlot();
+      if (!res.writableEnded) res.end();
+      return;
+    }
 
-    const controller = new AbortController();
     const streamId = crypto.randomUUID();
     const assistantTurnId =
       typeof body.assistantTurnId === 'string' && body.assistantTurnId.trim()
@@ -767,8 +775,11 @@ app.post(
       } catch {  }
     }
 
+    let turnMirror: TurnMirrorHandle | null = null;
     createStream(streamId, {
       abortUpstream: () => controller.abort(),
+      
+      onStop: () => turnMirror?.stopStopped(),
       onEnded: () => {
         releaseSlot();
         if (steerSessionId) unregisterSteerSession(steerSessionId);
@@ -792,13 +803,14 @@ app.post(
         : undefined;
 
     const heartbeat = setInterval(() => {
-      if (!res.writableEnded) res.write(': ping\n\n');
+      writeSseChunk(res, ': ping\n\n');
     }, 15000);
     res.on('close', () => {
       clearInterval(heartbeat);
       detachStream(streamId, res);
     });
     attachStream(streamId, res);
+    guardSseResponse(streamId, res);
 
     
     let lastFinishReason: string | undefined;
@@ -807,7 +819,6 @@ app.post(
       publishFrame(streamId, `data: ${JSON.stringify(event)}\n\n`);
       turnMirror?.apply(event);
     };
-    let turnMirror: TurnMirrorHandle | null = null;
 
     const treeWorkspace = getActiveWorkspace(steerSessionId);
     const unsubscribeTree = treeWorkspace ? subscribeTree(treeWorkspace.id, (event) => {
@@ -1087,11 +1098,24 @@ app.post(
       }
     } finally {
       clearInterval(heartbeat);
+      // Turn-end cleanup: the harness — not the model — purges finished todos,
+      // so no todo_delete round-trip is ever needed.
+      if (harnessSessionId && !isCompactionRequest) {
+        try {
+          const purged = purgeCompletedTodos(harnessSessionId);
+          if (purged.removed > 0) {
+            send({ type: 'todos_state', sessionId: harnessSessionId, todos: purged.todos });
+          }
+        } catch {  }
+      }
       send({ type: 'done', finishReason: lastFinishReason });
       turnMirror?.flushFinal();
       finishStream(streamId);
       jobStore.end(streamId, controller.signal.aborted ? 'aborted' : failed ? 'error' : 'completed');
       if (!res.writableEnded) res.end();
+    }
+    } finally {
+      unregisterPendingConversationAbort(sessionId, controller);
     }
   }),
 );
@@ -1100,7 +1124,7 @@ app.post(
 
 app.post(
   '/api/compaction/config',
-  (req, res) => {
+  asyncRoute(async (req, res) => {
     const body = req.body as { conversationId?: unknown; config?: Record<string, unknown> };
     const conversationId = typeof body?.conversationId === 'string' ? body.conversationId.trim() : '';
     const config = body?.config;
@@ -1124,7 +1148,7 @@ app.post(
           : null,
     };
     setLiveCompactionConfig(conversationId, normalized);
-    patchConversationConfig(conversationId, {
+    const updated = patchConversationConfig(conversationId, {
       settings: {
         autoCompact: normalized.autoCompact,
         compactThresholdTokens: normalized.compactThresholdTokens,
@@ -1134,8 +1158,19 @@ app.post(
         maxContextTokens: normalized.maxContextTokens,
       },
     });
+    if (updated) {
+      const computed = await computeServerLiveContext(updated);
+      replaceStoredLiveContext(
+        conversationId,
+        computed as unknown as Record<string, unknown>,
+        true,
+      );
+      const latest = getStoredConversation(conversationId) ?? updated;
+      res.json({ ok: true, summary: summarizeConversation(latest), liveContext: latest.liveContext });
+      return;
+    }
     res.json({ ok: true });
-  },
+  }),
 );
 
 app.get(
@@ -1177,10 +1212,11 @@ app.get(
     res.setHeader('Connection', 'keep-alive');
     res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders?.();
+    guardSseResponse(req.params.id, res);
     const outcome = resumeStream(req.params.id, res);
     if (outcome !== 'tailing') return;
     const beat = setInterval(() => {
-      if (!res.writableEnded) res.write(': ping\n\n');
+      writeSseChunk(res, ': ping\n\n');
     }, 15000);
     res.on('close', () => clearInterval(beat));
   },
@@ -1191,6 +1227,13 @@ app.post(
   '/api/chat/stream/:id/abort',
   (req, res) => {
     res.json({ ok: abortStream(req.params.id) });
+  },
+);
+
+app.post(
+  '/api/chat/conversation/:conversationId/abort',
+  (req, res) => {
+    res.json({ ok: abortConversationStreams(String(req.params.conversationId ?? '').trim()) });
   },
 );
 
@@ -2068,6 +2111,7 @@ app.patch(
       settings?: unknown;
       compaction?: unknown;
       hasCompaction?: boolean;
+      trust?: unknown;
       providerId?: unknown;
       model?: unknown;
       liveContext?: unknown;
@@ -2090,6 +2134,8 @@ app.patch(
           : undefined,
       hasCompaction: body.hasCompaction === true || 'compaction' in body,
       compaction: body.compaction,
+      hasTrust: 'trust' in body,
+      trust: body.trust,
       providerId: typeof body.providerId === 'string' ? body.providerId : undefined,
       model: typeof body.model === 'string' ? body.model : undefined,
       liveContext: 'liveContext' in body ? body.liveContext : undefined,
@@ -2121,7 +2167,131 @@ app.patch(
           ? mergedSettings.maxContextTokens
           : null,
     });
-    res.json({ ok: true, summary: summarizeConversation(updated) });
+    const shouldRecompute =
+      !('liveContext' in body) &&
+      (body.hasCompaction === true ||
+        'compaction' in body ||
+        typeof body.providerId === 'string' ||
+        typeof body.model === 'string' ||
+        (body.settings && typeof body.settings === 'object'));
+    if (shouldRecompute) {
+      const recomputePromise = computeServerLiveContext(updated)
+        .then((computed) => {
+          replaceStoredLiveContext(
+            conversationId,
+            computed as unknown as Record<string, unknown>,
+            true,
+          );
+          return computed;
+        })
+        .catch(() => null);
+      await Promise.race([
+        recomputePromise,
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 1500)),
+      ]);
+    }
+    const latest = getStoredConversation(conversationId) ?? updated;
+    res.json({
+      ok: true,
+      summary: summarizeConversation(latest),
+      liveContext: latest.liveContext,
+    });
+  }),
+);
+
+app.post(
+  '/api/conversations/:id/trim-reasoning',
+  asyncRoute(async (req, res) => {
+    const conversationId = String(req.params.id ?? '').trim();
+    if (!conversationId) {
+      res.status(400).json({ error: 'conversation id is required.' });
+      return;
+    }
+    const body = (req.body ?? {}) as { initialConversation?: unknown };
+    const initialConversation =
+      body.initialConversation &&
+      typeof body.initialConversation === 'object' &&
+      !Array.isArray(body.initialConversation)
+        ? ({ ...(body.initialConversation as Record<string, unknown>), id: conversationId } as StoredConversation)
+        : undefined;
+    const result = trimConversationReasoning(conversationId, { initialConversation });
+    if (!result) {
+      res.status(404).json({ error: 'No conversation with that id.' });
+      return;
+    }
+    const computed = await computeServerLiveContext(result.conversation);
+    const liveContext =
+      replaceStoredLiveContext(
+        conversationId,
+        computed as unknown as Record<string, unknown>,
+        true,
+      ) ?? computed;
+    const latest = getStoredConversation(conversationId) ?? result.conversation;
+    res.json({
+      ok: true,
+      trimmed: result.trimmed,
+      conversation: latest,
+      summary: summarizeConversation(latest),
+      liveContext,
+    });
+  }),
+);
+
+app.post(
+  '/api/conversations/:id/context/recompute',
+  asyncRoute(async (req, res) => {
+    const conversationId = String(req.params.id ?? '').trim();
+    if (!conversationId) {
+      res.status(400).json({ error: 'conversation id is required.' });
+      return;
+    }
+    const body = (req.body ?? {}) as {
+      initialConversation?: unknown;
+      overrides?: { providerId?: unknown; model?: unknown; settings?: unknown; compaction?: unknown; hasCompaction?: unknown };
+    };
+    let target = getStoredConversation(conversationId);
+    if (!target && body.initialConversation && typeof body.initialConversation === 'object' && !Array.isArray(body.initialConversation)) {
+      const initial = { ...(body.initialConversation as Record<string, unknown>), id: conversationId } as StoredConversation;
+      target = patchConversationConfig(conversationId, { initialConversation: initial }) ?? initial;
+    }
+    if (!target) {
+      res.status(404).json({ error: 'No conversation with that id.' });
+      return;
+    }
+    const overrides = body.overrides;
+    const effectiveRecord: StoredConversation = overrides
+      ? {
+          ...target,
+          ...(typeof overrides.providerId === 'string' ? { providerId: overrides.providerId } : {}),
+          ...(typeof overrides.model === 'string' ? { model: overrides.model } : {}),
+          ...(overrides.settings && typeof overrides.settings === 'object' && !Array.isArray(overrides.settings)
+            ? {
+                settings: {
+                  ...(typeof target.settings === 'object' && target.settings !== null
+                    ? (target.settings as Record<string, unknown>)
+                    : {}),
+                  ...(overrides.settings as Record<string, unknown>),
+                },
+              }
+            : {}),
+          ...(overrides.hasCompaction === true
+            ? { compaction: overrides.compaction ?? undefined }
+            : {}),
+        }
+      : target;
+    const computed = await computeServerLiveContext(effectiveRecord);
+    const liveContext =
+      replaceStoredLiveContext(
+        conversationId,
+        computed as unknown as Record<string, unknown>,
+        true,
+      ) ?? computed;
+    const latest = getStoredConversation(conversationId) ?? effectiveRecord;
+    res.json({
+      ok: true,
+      liveContext,
+      summary: summarizeConversation(latest),
+    });
   }),
 );
 
@@ -2201,11 +2371,14 @@ const httpServer = app.listen(PORT, () => {
     } catch (error) {
       console.error('  [addons] builtin seed failed:', error);
     }
+    try {
+      const { seedBuiltinSkills } = await import('./skills/seed.js');
+      const report = seedBuiltinSkills();
+      if (report.seeded.length > 0) console.log(`  Seeded builtin skills: ${report.seeded.join(', ')}.`);
+    } catch (error) {
+      console.error('  [skills] builtin seed failed:', error);
+    }
     await loadAllAddons();
-    startAddonWatcher((ids) => {
-      console.log(`  Addons reloaded: ${ids.join(', ')}.`);
-      void publishBusEvent('addons.registry', { reason: 'watcher', addonIds: ids }, 'moriko-host');
-    });
     try {
       const { emitPoint } = await import('./addons/points.js');
       await emitPoint('harness.start', { at: Date.now() });
@@ -2233,11 +2406,38 @@ const httpServer = app.listen(PORT, () => {
   console.log('');
 });
 
+let shuttingDown = false;
+
+/**
+ * A restart must not leave dev servers holding their ports. Signal handlers
+ * wait for every tracked process tree (background tasks AND `run` commands) to
+ * die before the proxy exits; the `exit` hook then sweeps synchronously for
+ * anything that slipped through (e.g. `process.exit()` from elsewhere).
+ */
+function gracefulShutdown(): void {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  void (async () => {
+    try {
+      const killed = await stopAllTrackedProcesses('stopped with the server shutdown');
+      if (killed > 0) console.log(`  Stopped ${killed} child process(es) before shutdown.`);
+    } catch (error) {
+      console.error('  [processes] shutdown cleanup failed:', error);
+    } finally {
+      try {
+        await shutdownAll();
+      } catch (error) {
+        console.error('  [mcp] shutdown failed:', error);
+      }
+      process.exit(0);
+    }
+  })();
+}
+
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
-  process.on(signal, () => {
-    void shutdownAll().finally(() => process.exit(0));
-  });
+  process.on(signal, gracefulShutdown);
 }
 process.on('exit', () => {
+  killTrackedProcessesSync();
   void shutdownAll();
 });

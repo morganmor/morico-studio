@@ -427,6 +427,9 @@ export interface StreamEvent {
   addonId?: string;
   
   building?: { count: number; bytes: number; tools: Array<{ index?: number; name: string; bytes: number; target?: string }> };
+  count?: number;
+  bytes?: number;
+  tools?: Array<{ index?: number; name: string; bytes: number; target?: string }>;
   level?: string;
   at?: number;
   

@@ -35,6 +35,8 @@ interface LiveStream {
   subscribers: Set<ServerResponse>;
   abortUpstream: () => void;
   onEnded: () => void;
+  
+  onStop: (() => void) | null;
   graceTimer: NodeJS.Timeout | null;
   purgeTimer: NodeJS.Timeout | null;
   
@@ -48,6 +50,71 @@ interface LiveStream {
 }
 
 const streams = new Map<string, LiveStream>();
+const pendingConversationAborts = new Map<string, Set<AbortController>>();
+
+export function registerPendingConversationAbort(
+  conversationId: string | null | undefined,
+  controller: AbortController,
+): void {
+  if (!conversationId) return;
+  let set = pendingConversationAborts.get(conversationId);
+  if (!set) {
+    set = new Set();
+    pendingConversationAborts.set(conversationId, set);
+  }
+  set.add(controller);
+}
+
+export function unregisterPendingConversationAbort(
+  conversationId: string | null | undefined,
+  controller: AbortController,
+): void {
+  if (!conversationId) return;
+  const set = pendingConversationAborts.get(conversationId);
+  if (!set) return;
+  set.delete(controller);
+  if (set.size === 0) pendingConversationAborts.delete(conversationId);
+}
+
+/**
+ * A proxy (Vite/http-proxy) or browser tab can drop an SSE socket while the
+ * agent keeps running — `ECONNRESET` / `write ECONNABORTED`. Writing into that
+ * dead response emits an 'error' on the stream, which without a listener is an
+ * uncaught exception that takes the whole Moriko server (and every live run)
+ * down with it. Every write therefore goes through these guards.
+ */
+function responseWritable(res: ServerResponse): boolean {
+  if (res.writableEnded || res.destroyed) return false;
+  if (res.writable === false) return false;
+  const socket = res.socket;
+  if (socket && socket.destroyed) return false;
+  return true;
+}
+
+/** Write one SSE chunk, or report that the subscriber socket is gone. */
+export function writeSseChunk(res: ServerResponse, chunk: string): boolean {
+  if (!responseWritable(res)) return false;
+  try {
+    res.write(chunk);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Arm an SSE response so a socket error is handled (response destroyed and
+ * detached) instead of surfacing as an uncaught 'error' event mid-run.
+ */
+export function guardSseResponse(id: string, res: ServerResponse): void {
+  res.on('error', () => {
+    try {
+      res.destroy();
+    } catch {
+    }
+    detachStream(id, res);
+  });
+}
 
 
 function journalWrite(stream: LiveStream, line: JournalLine): void {
@@ -84,7 +151,13 @@ function sweepStalledStreams(): void {
   const now = Date.now();
   for (const stream of streams.values()) {
     if (stream.ended) continue;
-    if (now - stream.lastFrameAt <= STALL_TIMEOUT_MS) continue;
+    const idle = now - stream.lastFrameAt;
+    if (idle <= STALL_TIMEOUT_MS) continue;
+    if (idle > STALL_TIMEOUT_MS * 2) {
+      
+      finishStream(stream.id);
+      continue;
+    }
     try {
       stream.abortUpstream();
     } catch {
@@ -122,7 +195,7 @@ export function _resetForTests(): void {
 
 export function createStream(
   id: string,
-  hooks: { abortUpstream: () => void; onEnded: () => void },
+  hooks: { abortUpstream: () => void; onEnded: () => void; onStop?: () => void },
   meta: { conversationId?: string | null } = {},
 ): void {
   const conversationId = meta.conversationId ?? null;
@@ -141,6 +214,7 @@ export function createStream(
     subscribers: new Set(),
     abortUpstream: hooks.abortUpstream,
     onEnded: hooks.onEnded,
+    onStop: hooks.onStop ?? null,
     graceTimer: null,
     purgeTimer: null,
     conversationId,
@@ -188,7 +262,7 @@ export function publishFrame(id: string, frame: string): void {
     }
   }
   for (const res of stream.subscribers) {
-    if (!res.writableEnded) res.write(frame);
+    writeSseChunk(res, frame);
   }
 }
 
@@ -196,6 +270,7 @@ export function publishFrame(id: string, frame: string): void {
 export function attachStream(id: string, res: ServerResponse): void {
   const stream = streams.get(id);
   if (!stream) return;
+  res.on('error', () => detachStream(id, res));
   stream.subscribers.add(res);
 }
 
@@ -227,7 +302,12 @@ export function finishStream(id: string): void {
   stream.ended = true;
   disarmGrace(stream);
   for (const res of stream.subscribers) {
-    if (!res.writableEnded) res.end();
+    if (!res.writableEnded && !res.destroyed) {
+      try {
+        res.end();
+      } catch {
+      }
+    }
   }
   stream.subscribers.clear();
   journalWrite(stream, { kind: 'end' });
@@ -244,8 +324,37 @@ export function abortStream(id: string): boolean {
   const stream = streams.get(id);
   if (!stream || stream.ended) return false;
   disarmGrace(stream);
+  
+  try {
+    stream.onStop?.();
+  } catch (error) {
+    console.error('[streams] stop hook failed:', error);
+  }
   stream.abortUpstream();
+  
+  
+  finishStream(id);
   return true;
+}
+
+export function abortConversationStreams(conversationId: string): boolean {
+  if (!conversationId) return false;
+  let abortedAny = false;
+  const pending = pendingConversationAborts.get(conversationId);
+  if (pending) {
+    for (const controller of [...pending]) {
+      try {
+        controller.abort();
+        abortedAny = true;
+      } catch {
+      }
+    }
+  }
+  for (const stream of [...streams.values()]) {
+    if (stream.conversationId !== conversationId || stream.ended) continue;
+    if (abortStream(stream.id)) abortedAny = true;
+  }
+  return abortedAny;
 }
 
 export type StreamProbe = 'live' | 'done' | 'unresumable' | 'unknown';
@@ -263,15 +372,21 @@ export function resumeStream(id: string, res: ServerResponse): 'tailing' | 'repl
   if (!stream) return 'unknown';
   if (!stream.resumable) return 'unresumable';
   for (const frame of stream.frames) {
-    if (!res.writableEnded) res.write(frame);
+    if (!writeSseChunk(res, frame)) break;
   }
   if (stream.ended) {
-    if (!res.writableEnded) res.end();
+    if (!res.writableEnded && !res.destroyed) {
+      try {
+        res.end();
+      } catch {
+      }
+    }
     return 'replayed-done';
   }
   disarmGrace(stream);
   stream.subscribers.add(res);
   res.on('close', () => detachStream(id, res));
+  res.on('error', () => detachStream(id, res));
   return 'tailing';
 }
 
@@ -351,6 +466,7 @@ export function rehydrateRuns(): string[] {
         lastFrameAt: parsed.startedAt,
         abortUpstream: () => undefined,
         onEnded: () => undefined,
+        onStop: null,
         graceTimer: null,
         purgeTimer: setTimeout(() => {
           const current = streams.get(id);

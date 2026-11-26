@@ -1,3 +1,11 @@
+import {
+  STEALTH_LAUNCH_ARGS,
+  buildUserAgentOverride,
+  mergeLaunchArgs,
+  type BrowserChannel,
+  type UserAgentOverride,
+} from './stealth.js';
+
 type PlaywrightModule = typeof import('playwright-core');
 type Browser = import('playwright-core').Browser;
 type BrowserContext = import('playwright-core').BrowserContext;
@@ -20,6 +28,22 @@ export const SHARED_BROWSER_ARGS: string[] = [
   '--ignore-gpu-blocklist',
 ];
 
+export interface BrowserIdentity {
+  channel: BrowserChannel;
+  fullVersion: string;
+  ua: UserAgentOverride;
+}
+
+let identity: BrowserIdentity | null = null;
+
+/**
+ * The engine actually in use plus the matching UA/Client-Hints payload derived
+ * from its real version, so pages never see `HeadlessChrome`.
+ */
+export function getBrowserIdentity(): BrowserIdentity | null {
+  return identity;
+}
+
 export async function loadPlaywright(): Promise<PlaywrightModule | null> {
   if (cachedPw !== undefined) return cachedPw;
   try {
@@ -34,11 +58,26 @@ export async function loadPlaywright(): Promise<PlaywrightModule | null> {
 
 function launchErrorMessage(error: unknown): string {
   return (
-    'Could not launch the shared headless browser (tried channel "msedge", then bundled "chromium"). ' +
-    'Install Microsoft Edge or run "npx playwright install chromium" once. ' +
+    'Could not launch the shared headless browser (tried channel "chrome", channel "msedge", then bundled "chromium"). ' +
+    'Install Google Chrome or Microsoft Edge, or run "npx playwright install chromium" once. ' +
     `Underlying error: ${error instanceof Error ? error.message : String(error)}`
   );
 }
+
+interface LaunchCandidate {
+  channel?: 'chrome' | 'msedge';
+  label: BrowserChannel;
+}
+
+/**
+ * Ordered engine preference: real Google Chrome first (authentic TLS/codec/WebGL
+ * fingerprint), then system Edge, then the bundled Chromium build.
+ */
+const LAUNCH_CANDIDATES: LaunchCandidate[] = [
+  { channel: 'chrome', label: 'chrome' },
+  { channel: 'msedge', label: 'msedge' },
+  { label: 'chromium' },
+];
 
 /**
  * Returns the single shared Chromium Browser engine reused across interactive
@@ -53,30 +92,44 @@ export async function getSharedBrowser(): Promise<Browser> {
     if (!pw) {
       throw new Error(
         'playwright-core is not installed. Run: pnpm add -D playwright-core — ' +
-        'the shared headless browser requires it.',
+          'the shared headless browser requires it.',
       );
     }
 
-    let browser: Browser;
-    try {
-      browser = await pw.chromium.launch({
-        channel: 'msedge',
-        headless: true,
-        args: SHARED_BROWSER_ARGS,
-      });
-    } catch {
+    const args = mergeLaunchArgs(SHARED_BROWSER_ARGS, STEALTH_LAUNCH_ARGS);
+    let lastError: unknown = null;
+    let browser: Browser | null = null;
+    let launchedAs: BrowserChannel = 'chromium';
+
+    for (const candidate of LAUNCH_CANDIDATES) {
       try {
         browser = await pw.chromium.launch({
+          ...(candidate.channel ? { channel: candidate.channel } : {}),
           headless: true,
-          args: SHARED_BROWSER_ARGS,
+          ignoreDefaultArgs: ['--enable-automation'],
+          args,
         });
+        launchedAs = candidate.label;
+        break;
       } catch (error) {
-        throw new Error(launchErrorMessage(error));
+        lastError = error;
       }
     }
 
+    if (!browser) throw new Error(launchErrorMessage(lastError));
+
+    const version = browser.version();
+    identity = {
+      channel: launchedAs,
+      fullVersion: version,
+      ua: buildUserAgentOverride(version, launchedAs),
+    };
+
     browser.on('disconnected', () => {
-      if (sharedBrowser === browser) sharedBrowser = null;
+      if (sharedBrowser === browser) {
+        sharedBrowser = null;
+        identity = null;
+      }
     });
     sharedBrowser = browser;
     return browser;
@@ -110,6 +163,7 @@ export async function closeSharedBrowser(): Promise<void> {
   const target = sharedBrowser;
   sharedBrowser = null;
   launchPromise = null;
+  identity = null;
   if (target) {
     await target.close().catch(() => undefined);
   }

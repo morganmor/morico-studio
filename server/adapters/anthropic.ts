@@ -165,6 +165,7 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
     systemSegments: [],
     toolDefsChars: 0,
     messages,
+    contextLimit: params.contextLimit,
   });
   {
     const { stable, volatile } = buildSystemSegments(params);
@@ -259,6 +260,7 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
     onEvent({ type: 'context_tools', chars: defsChars });
     meter.addToolChars(defsChars);
   }
+  meter.flush(onEvent);
 
   
   const usageAcc = createTurnUsageAccumulator();
@@ -290,7 +292,7 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
 
   for (;;) {
     if (signal?.aborted) {
-      if (meter.hasUsage()) meter.flush(onEvent);
+      meter.flush(onEvent);
       flushUsage();
       onEvent({ type: 'done', finishReason: 'aborted' });
       return;
@@ -385,12 +387,16 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
         }
         case 'content_block_start': {
           if (event.content_block?.type === 'tool_use' && event.index !== undefined) {
+            reasoningBlocks.end();
+            const blockName = event.content_block.name ?? '';
             toolBlocks.set(event.index, {
               id: event.content_block.id ?? `tool_${event.index}`,
-              name: event.content_block.name ?? '',
+              name: blockName,
               arguments: '',
               opened: true,
             });
+            buildTracker.ingest(event.index, blockName, '');
+            buildTracker.maybeEmit(onEvent, true);
           }
           break;
         }
@@ -410,9 +416,8 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
             if (block) {
               const partial = coerceText(delta.partial_json);
               if (partial) block.arguments += partial;
-              const isFirst = !buildTracker.sawAnyFragment;
-              buildTracker.ingest(event.index, isFirst ? block.name : '', partial ?? '');
-              buildTracker.maybeEmit(onEvent, isFirst);
+              buildTracker.ingest(event.index, '', partial ?? '');
+              buildTracker.maybeEmit(onEvent);
             }
           } else if (delta?.text !== undefined) {
             const textDelta = coerceText(delta.text);
@@ -489,8 +494,8 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
         meter.recordUsage(roundUsage);
         usageAcc.record(roundUsage, anthropicBilled);
         onEvent({ type: 'context_telemetry', ...guard.telemetry() });
-        meter.flush(onEvent);
       }
+      meter.flush(onEvent);
       flushUsage();
       onEvent({ type: 'done', finishReason: forcedStop ?? (stopReason ?? 'end_turn') });
       return;
@@ -518,7 +523,7 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
     convo.push({ role: 'assistant', content: assistantBlocks });
 
     if (signal?.aborted) {
-      if (meter.hasUsage()) meter.flush(onEvent);
+      meter.flush(onEvent);
       flushUsage();
       onEvent({ type: 'done', finishReason: 'aborted' });
       return;
@@ -559,7 +564,7 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
               );
               if (result && result.type === 'tool_result' && result.ok) {
                 choiceMade = true;
-                if (meter.hasUsage()) meter.flush(onEvent);
+                meter.flush(onEvent);
                 flushUsage();
                 onEvent({ type: 'done', finishReason: 'harness_stopped' });
                 return;
@@ -664,7 +669,7 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
       return;
     }
     } catch (error) {
-      if (meter.hasUsage()) meter.flush(onEvent);
+      meter.flush(onEvent);
       flushUsage();
       throw error;
     } finally {

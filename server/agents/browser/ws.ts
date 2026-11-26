@@ -1,6 +1,7 @@
 import type { Server } from 'node:http';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { browserManager, normalizeSessionId, WS_OPEN, type PanelSubscriber } from './manager.js';
+import { swallow } from './stealth.js';
 import { browserRTC } from './webrtc.js';
 
 export function shutdownBrowserPanels(reason: string, sessionId?: string): void {
@@ -27,7 +28,20 @@ export function attachBrowserPanelWs(server: Server): void {
     maxPayload: 32 * 1024 * 1024,
   });
 
-  wss.on('connection', async (ws: WebSocket, req) => {
+  wss.on('connection', (ws: WebSocket, req) => {
+    // Never let a rejected handshake (tab/context closed mid-connect) crash the server.
+    void handleConnection(ws, req).catch((error: unknown) => {
+      console.warn(
+        `[browser] panel connection failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      try {
+        ws.close(1011, 'panel-error');
+      } catch {
+      }
+    });
+  });
+
+  async function handleConnection(ws: WebSocket, req: import('node:http').IncomingMessage): Promise<void> {
     const url = new URL(req.url ?? '/api/browser/ws', 'http://localhost');
     const sessionId = normalizeSessionId(url.searchParams.get('session') ?? undefined);
 
@@ -84,7 +98,7 @@ export function attachBrowserPanelWs(server: Server): void {
       }),
     );
 
-    void browserRTC.startForPanel(sessionId, sub);
+    swallow(browserRTC.startForPanel(sessionId, sub));
 
     ws.on('message', (raw) => {
       if (browserManager.isWebAccessOn(sessionId) === false) {
@@ -101,19 +115,19 @@ export function attachBrowserPanelWs(server: Server): void {
       } catch {
         return;
       }
-      void handlePanelMessage(sessionId, ws, sub, msg);
+      swallow(handlePanelMessage(sessionId, ws, sub, msg));
     });
 
     ws.on('close', () => {
       browserManager.unsubscribe(sub, sessionId);
-      void browserRTC.stopForPanel(sessionId, sub);
+      swallow(browserRTC.stopForPanel(sessionId, sub));
     });
 
     ws.on('error', () => {
       browserManager.unsubscribe(sub, sessionId);
-      void browserRTC.stopForPanel(sessionId, sub);
+      swallow(browserRTC.stopForPanel(sessionId, sub));
     });
-  });
+  }
 }
 
 async function handlePanelMessage(
@@ -129,15 +143,15 @@ async function handlePanelMessage(
       return;
     }
     case 'rtc-answer': {
-      if (typeof msg.sdp === 'string') void browserRTC.answer(sessionId, msg.sdp);
+      if (typeof msg.sdp === 'string') swallow(browserRTC.answer(sessionId, msg.sdp));
       return;
     }
     case 'rtc-ice': {
-      if (msg.candidate) void browserRTC.ice(sessionId, msg.candidate);
+      if (msg.candidate) swallow(browserRTC.ice(sessionId, msg.candidate));
       return;
     }
     case 'rtc-restart': {
-      void browserRTC.startForPanel(sessionId, sub);
+      swallow(browserRTC.startForPanel(sessionId, sub));
       return;
     }
     case 'takeover': {
@@ -264,7 +278,7 @@ async function handlePanelMessage(
       const y = Number(msg.y);
       const btn = msg.button === 'right' || msg.button === 'middle' ? msg.button : 'left';
       if (Number.isFinite(x) && Number.isFinite(y)) {
-        void browserManager.forwardMouseDown(x, y, btn, sessionId);
+        swallow(browserManager.forwardMouseDown(x, y, btn, sessionId));
       }
       return;
     }
@@ -273,7 +287,7 @@ async function handlePanelMessage(
       const y = Number(msg.y);
       const btn = msg.button === 'right' || msg.button === 'middle' ? msg.button : 'left';
       if (Number.isFinite(x) && Number.isFinite(y)) {
-        void browserManager.forwardMouseUp(x, y, btn, sessionId);
+        swallow(browserManager.forwardMouseUp(x, y, btn, sessionId));
       }
       return;
     }
@@ -282,19 +296,19 @@ async function handlePanelMessage(
       const y = Number(msg.y);
       const btn = msg.button === 'right' || msg.button === 'middle' ? msg.button : 'left';
       if (Number.isFinite(x) && Number.isFinite(y)) {
-        void browserManager.forwardMouseClick(x, y, btn, sessionId);
+        swallow(browserManager.forwardMouseClick(x, y, btn, sessionId));
       }
       return;
     }
     case 'scroll': {
       const dx = Number(msg.deltaX) || 0;
       const dy = Number(msg.deltaY) || 0;
-      void browserManager.forwardScroll(dx, dy, sessionId);
+      swallow(browserManager.forwardScroll(dx, dy, sessionId));
       return;
     }
     case 'keyboardType': {
       const text = typeof msg.text === 'string' ? msg.text : '';
-      if (text) void browserManager.forwardKeyboardType(text, sessionId);
+      if (text) swallow(browserManager.forwardKeyboardType(text, sessionId));
       return;
     }
     case 'keyboardPress': {
@@ -306,12 +320,12 @@ async function handlePanelMessage(
         shiftKey: msg.shiftKey === true,
         metaKey: msg.metaKey === true,
       };
-      void browserManager.forwardKeyboardPress(key, modifiers, sessionId);
+      swallow(browserManager.forwardKeyboardPress(key, modifiers, sessionId));
       return;
     }
     case 'paste': {
       const text = typeof msg.text === 'string' ? msg.text : '';
-      if (text) void browserManager.forwardPaste(text, sessionId);
+      if (text) swallow(browserManager.forwardPaste(text, sessionId));
       return;
     }
     case 'clipboard-copy-req': {

@@ -7,15 +7,18 @@ import {
   compilePattern, globToRegExp, truncateOutput,
   requireWorkspace, resolveWithPermission,
   MAX_SCAN_BYTES,
-  MAX_LINE_CHARS, MAX_MATCHES_PER_FILE,
+  MAX_LINE_CHARS,
 } from './shared.js';
 import { walkFiles } from './list.js';
-import { recordRead } from '../read-policy.js';
+import { recordReadRanges } from '../read-policy.js';
 import { sha256 } from '../edit-diagnostics.js';
 import { enclosingSymbol } from '../ts-ast.js';
 
 
 const GREP_BUDGET_CHARS = 48_000;
+// No scope-based quota: the caller's maxMatches is the only match cap.
+const DEFAULT_GREP_MATCHES = 500;
+const MAX_GREP_MATCHES = 10_000;
 
 const GENERIC_KEYWORDS = new Set([
   'done', 'error', 'finish', 'end', 'start', 'stop', 'run', 'ok', 'test',
@@ -216,39 +219,15 @@ export async function grepTool(rawArgs: Record<string, unknown>, ctx: AgentToolC
     };
   }
 
-  const clampBudget = (value: number | undefined, fallback: number, max: number): number =>
-    Math.min(Math.max(Math.trunc(value ?? fallback), 1), max);
+  // The old single-folder/multi-folder budgets (20/40/100 matches, 10 files) are
+  // gone: they hid cross-monorepo impact. maxMatches is honoured as given, and
+  // files are only capped when the caller explicitly asks for maxFiles.
   const requestedMatches = num(args, 'maxMatches');
   const requestedFiles = num(args, 'maxFiles');
-  const walkedDirs = new Set(fileOrder.map((entry) => path.posix.dirname(entry.displayPath)));
-  const flatFolder = walkedDirs.size <= 1;
-  let mode: 'single_file' | 'multi_file' | 'single_folder' | 'multi_folder';
-  let maxResults: number;
-  let maxFilesCap: number;
-  let perFileCap: number;
-  if (roots.length === 0 && explicitFiles.length === 1) {
-    mode = 'single_file';
-    maxResults = clampBudget(requestedMatches, 200, 200);
-    maxFilesCap = 1;
-    perFileCap = maxResults;
-  } else if (roots.length === 0 && explicitFiles.length > 1) {
-    mode = 'multi_file';
-    perFileCap = clampBudget(requestedMatches, 100, 100);
-    maxFilesCap = explicitFiles.length;
-    maxResults = perFileCap * explicitFiles.length;
-  } else if (
-    roots.length === 1 && roots[0].relative !== '.' && explicitFiles.length === 0 && flatFolder
-  ) {
-    mode = 'single_folder';
-    maxFilesCap = clampBudget(requestedFiles, 10, 10);
-    perFileCap = clampBudget(requestedMatches, 20, 20);
-    maxResults = perFileCap;
-  } else {
-    mode = 'multi_folder';
-    maxFilesCap = clampBudget(requestedFiles, 10, 10);
-    maxResults = clampBudget(requestedMatches, 100, 100);
-    perFileCap = Math.min(MAX_MATCHES_PER_FILE, maxResults);
-  }
+  const maxResults = Math.min(Math.max(Math.trunc(requestedMatches ?? DEFAULT_GREP_MATCHES), 1), MAX_GREP_MATCHES);
+  const maxFilesCap =
+    requestedFiles !== undefined && requestedFiles > 0 ? Math.max(Math.trunc(requestedFiles), 1) : Number.POSITIVE_INFINITY;
+  const perFileCap = maxResults;
 
   interface FileScan {
     displayPath: string;
@@ -287,7 +266,7 @@ export async function grepTool(rawArgs: Record<string, unknown>, ctx: AgentToolC
     catch {  }
   }
 
-  const fileCapGated = mode === 'single_folder' || mode === 'multi_folder';
+  const fileCapGated = Number.isFinite(maxFilesCap);
   scan: for (let fileIdx = resumeFileIdx; fileIdx < fileOrder.length; fileIdx += 1) {
     if (totalMatches >= maxResults || (fileCapGated && matchedFiles.size >= maxFilesCap)) {
       stopFileIdx = fileIdx;
@@ -372,8 +351,12 @@ export async function grepTool(rawArgs: Record<string, unknown>, ctx: AgentToolC
   const matches: string[] = [];
   let budget = GREP_BUDGET_CHARS;
   let budgetStopped = false;
-  let receiptCount = 0;
-  const receiptFooters: string[] = [];
+  const renderedRanges = new Map<FileScan, Array<{ from: number; to: number }>>();
+  const addRendered = (scan: FileScan, from: number, to: number): void => {
+    const ranges = renderedRanges.get(scan);
+    if (ranges) ranges.push({ from, to });
+    else renderedRanges.set(scan, [{ from, to }]);
+  };
   
   const flatLine = (displayPath: string, lineNo: number, text: string): string => {
     const trimmed = text.trim();
@@ -415,6 +398,7 @@ export async function grepTool(rawArgs: Record<string, unknown>, ctx: AgentToolC
           const row = flatLine(scan.displayPath, hit.lineNo, scan.view[hit.lineNo - 1] ?? '') + enclosingSuffix(scan, hit.lineNo);
           if (row.length + 1 <= groupBudget) {
             rows.push(row);
+            addRendered(scan, hit.lineNo, hit.lineNo);
             groupBudget -= row.length + 1;
           } else {
             droppedText += 1;
@@ -435,6 +419,7 @@ export async function grepTool(rawArgs: Record<string, unknown>, ctx: AgentToolC
           break;
         }
         matches.push(row);
+        addRendered(scan, hit.lineNo, hit.lineNo);
         budget -= row.length + 1;
       }
       if (budgetStopped) break;
@@ -454,8 +439,6 @@ export async function grepTool(rawArgs: Record<string, unknown>, ctx: AgentToolC
           windows.push({ from, to, hits: 1 });
         }
       }
-      let firstReceipt: { from: number; to: number; rev: number } | null = null;
-      let lastReceipt: { from: number; to: number; rev: number } | null = null;
       for (const window of windows) {
         if (budgetStopped) break;
         const mergedNote = window.hits > 1 ? ` (${window.hits} hits merged)` : '';
@@ -466,6 +449,7 @@ export async function grepTool(rawArgs: Record<string, unknown>, ctx: AgentToolC
         }
         matches.push(header);
         budget -= header.length + 1;
+        let lastRendered = window.from - 1;
         for (let n = window.from; n <= window.to; n += 1) {
           const row = `${String(n).padStart(5)}${scan.hits.some((h) => h.lineNo === n) ? '*' : '|'} ${scan.view[n - 1]}`;
           if (row.length + 1 > budget) {
@@ -474,18 +458,30 @@ export async function grepTool(rawArgs: Record<string, unknown>, ctx: AgentToolC
           }
           matches.push(row);
           budget -= row.length + 1;
+          lastRendered = n;
         }
-        const receiptEntry = recordRead(ctx.sessionId, scan.absolute, scan.content, scan.mtimeMs, window.from, window.to);
-        const receipt = { from: window.from, to: window.to, rev: receiptEntry?.rev ?? 1 };
-        if (!firstReceipt) firstReceipt = receipt;
-        lastReceipt = receipt;
-        receiptCount += 1;
+        if (lastRendered >= window.from) addRendered(scan, window.from, lastRendered);
       }
-      receiptFooters.push(
-        `[${scan.displayPath} | sha256:${sha256(scan.content).slice(0, 12)} | ${windows.length} window(s); receipts retained for lines ` +
-          `${firstReceipt ? `${firstReceipt.from}–${lastReceipt?.to}` : '?'} (read#${lastReceipt?.rev ?? 1})]`,
-      );
     }
+  }
+
+  // Receipts cover EVERY file whose lines were actually rendered — flat hits
+  // included — not just the first handful of files.
+  const receiptFooters: string[] = [];
+  let receiptCount = 0;
+  for (const scan of scans) {
+    const ranges = renderedRanges.get(scan);
+    if (!ranges || ranges.length === 0) continue;
+    const entry = recordReadRanges(ctx.sessionId, scan.absolute, scan.content, scan.mtimeMs, ranges);
+    receiptCount += ranges.length;
+    const label =
+      ranges.length <= 4
+        ? ranges.map((range) => `${range.from}–${range.to}`).join(', ')
+        : `${ranges[0].from}–${ranges[ranges.length - 1].to} (${ranges.length} windows)`;
+    receiptFooters.push(
+      `[${scan.displayPath} | sha256:${sha256(scan.content).slice(0, 12)} | ${ranges.length} window(s); receipts retained for lines ` +
+        `${label} (read#${entry?.rev ?? 1})]`,
+    );
   }
 
   if (totalMatches === 0) {
@@ -534,8 +530,32 @@ export async function grepTool(rawArgs: Record<string, unknown>, ctx: AgentToolC
   }
 
   const notes: string[] = [];
-  if (maxStopped) notes.push(`stopped at ${maxResults} matches (${mode} budget)`);
-  if (fileCapStopped) notes.push(`stopped at ${maxFilesCap} files (${mode} budget)`);
+  if (maxStopped) {
+    const remaining: string[] = [];
+    if (stopFileIdx >= 0) {
+      const stopTarget = fileOrder[stopFileIdx];
+      try {
+        const stopContent = readFileSync(stopTarget.absolute, 'utf8');
+        const stopLines = stopContent.split('\n');
+        const stopView =
+          stopLines.length > 1 && stopLines[stopLines.length - 1] === '' ? stopLines.slice(0, -1) : stopLines;
+        let more = 0;
+        for (let index = Math.max(0, stopLine - 1); index < stopView.length; index += 1) {
+          if (regexes.some((entry) => entry.re.test(stopView[index]))) more += 1;
+        }
+        if (more > 0) remaining.push(`${stopTarget.displayPath}: ~${more} more match(es)`);
+      } catch {  }
+      const unscanned = fileOrder.length - stopFileIdx - 1;
+      if (unscanned > 0) remaining.push(`${unscanned} file(s) not scanned`);
+    }
+    notes.push(
+      `stopped at maxMatches=${maxResults}` +
+        (remaining.length > 0
+          ? ` — ${remaining.join(', ')}; raise maxMatches or page with continueFrom`
+          : ' — raise maxMatches or page with continueFrom'),
+    );
+  }
+  if (fileCapStopped) notes.push(`stopped at maxFiles=${maxFilesCap} (caller-supplied file cap)`);
   if (walkTruncated) notes.push('file walk truncated');
   if (binarySkipped > 0) {
     notes.push(
@@ -570,7 +590,6 @@ export async function grepTool(rawArgs: Record<string, unknown>, ctx: AgentToolC
     }
   }
   if (budgetStopped) notes.push('stopped at the output budget — narrow the pattern or lower context');
-  if (multiPattern && receiptMode) notes.push('read receipts require a single pattern — multi-pattern renders flat lines');
 
   if (stopFileIdx >= 0 && !density) {
     notes.push(`pagination: next "g:${stopFileIdx}:${stopLine}" — pass back as continueFrom for the next page`);

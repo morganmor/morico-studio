@@ -4,21 +4,36 @@ import type {
   CompactionCheckpoint,
   Conversation,
   ConversationCompaction,
-  MessageContentPart,
+  LiveContextTelemetry,
   ModelCapabilitySource,
   Turn,
-  TurnToolCall,
+  TurnSteer,
 } from '../types';
 import type { ResolvedModelCapability } from './modelCapability';
-import { attachmentRefWireUrl } from './api';
 import {
   apportionBuckets,
-  CHARS_PER_TOKEN,
+  estimateTokens as sharedEstimateTokens,
   FRAME_CHAR_WEIGHT,
   measureMessageWeights,
   type PriceMessage,
 } from '../../shared/contextAccounting';
-import type { LiveContextTelemetry } from '../types';
+import {
+  allCoveredTurnIds as sharedAllCoveredTurnIds,
+  appendWireTurnStop,
+  contextPlan as sharedContextPlan,
+  formatCumulativeSummary as sharedFormatCumulativeSummary,
+  getCompactionCheckpoints as sharedGetCompactionCheckpoints,
+  reasoningFootprint as sharedReasoningFootprint,
+  steerIdsInSegments,
+  steerPartsToContent as sharedSteerPartsToContent,
+  stripReasoning as sharedStripReasoning,
+  TOOL_ARGS_CHARS,
+  unemittedTurnSteers as sharedUnemittedTurnSteers,
+  wireMessages as sharedWireMessages,
+  wireTurnText,
+  wireUserContent as sharedWireUserContent,
+  type ContextPlan as SharedContextPlan,
+} from '../../shared/contextPlan.js';
 
 
 type LiveContextBuckets = NonNullable<LiveContextTelemetry['buckets']>;
@@ -40,105 +55,33 @@ export interface ContextStats {
 
 export type ContextLimitSource = ModelCapabilitySource | 'manual';
 
-export function estimateTokens(text: string): number {
-  return Math.ceil(text.length / CHARS_PER_TOKEN);
-}
-
+export const estimateTokens = sharedEstimateTokens;
 
 export function reasoningFootprint(
   conversation: Pick<Conversation, 'turns' | 'compaction'>,
 ): { turns: number; tokens: number } {
-  const covered = new Set(conversation.compaction?.coveredTurnIds ?? []);
-  let turns = 0;
-  let tokens = 0;
-  for (const turn of conversation.turns) {
-    if (covered.has(turn.id) || turn.kind === 'compaction' || turn.kind === 'restore') continue;
-    const reasoningSegments = (turn.segments ?? []).filter(
-      (segment) => segment.type === 'reasoning' && segment.text.trim(),
-    );
-    if (reasoningSegments.length > 0) {
-      turns += 1;
-      for (const segment of reasoningSegments) {
-        if (segment.type !== 'reasoning') continue;
-        tokens += estimateTokens(segment.text);
-      }
-      continue;
-    }
-    const legacy = turn.reasoning?.trim() ?? '';
-    if (!legacy) continue;
-    turns += 1;
-    tokens += estimateTokens(legacy);
-  }
-  return { turns, tokens };
+  return sharedReasoningFootprint(conversation);
 }
 
-
-export function stripReasoning(turns: Turn[]): { turns: Turn[]; trimmed: number } {
-  let trimmed = 0;
-  const next = turns.map((turn) => {
-    const segments = turn.segments ?? [];
-    const kept = segments.filter((segment) => segment.type !== 'reasoning');
-    const hadReasoning = Boolean(turn.reasoning?.trim()) || kept.length !== segments.length;
-    if (!hadReasoning) return turn;
-    trimmed += 1;
-    return {
-      ...turn,
-      reasoning: '',
-      ...(turn.segments ? { segments: kept } : {}),
-    };
-  });
-  return { turns: trimmed === 0 ? turns : next, trimmed };
+export function stripReasoning(
+  turns: Turn[],
+  coveredTurnIds?: readonly string[],
+): { turns: Turn[]; trimmed: number } {
+  return sharedStripReasoning(turns, coveredTurnIds);
 }
-
 
 export function getCompactionCheckpoints(
   compaction: ConversationCompaction | undefined,
 ): CompactionCheckpoint[] {
-  if (!compaction) return [];
-  if (Array.isArray(compaction.checkpoints) && compaction.checkpoints.length > 0) {
-    return compaction.checkpoints;
-  }
-  if (!compaction.summary) return [];
-  return [
-    {
-      id: 'checkpoint-1',
-      index: 1,
-      summary: compaction.summary,
-      coveredTurnIds: compaction.coveredTurnIds ?? [],
-      trigger: compaction.trigger,
-      createdAt: compaction.createdAt,
-    },
-  ];
+  return sharedGetCompactionCheckpoints(compaction);
 }
 
 export function allCoveredTurnIds(compaction: ConversationCompaction | undefined): string[] {
-  if (!compaction) return [];
-  const checkpoints = getCompactionCheckpoints(compaction);
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const cp of checkpoints) {
-    for (const id of cp.coveredTurnIds) {
-      if (!seen.has(id)) {
-        seen.add(id);
-        out.push(id);
-      }
-    }
-  }
-  for (const id of compaction.coveredTurnIds ?? []) {
-    if (!seen.has(id)) {
-      seen.add(id);
-      out.push(id);
-    }
-  }
-  return out;
+  return sharedAllCoveredTurnIds(compaction);
 }
 
 export function formatCumulativeSummary(checkpoints: readonly CompactionCheckpoint[]): string {
-  if (checkpoints.length === 0) return '';
-  if (checkpoints.length === 1) return checkpoints[0].summary;
-  return checkpoints
-    .map((cp) => `[Checkpoint ${cp.index}.0]\n${cp.summary}`)
-    .join('\n\n---\n\n');
+  return sharedFormatCumulativeSummary(checkpoints);
 }
 
 
@@ -543,443 +486,32 @@ export function contextBreakdown(
 
 
 
-export const TOOL_ARGS_CHARS = 160;
-
-function toolSegmentState(segment: { summary?: string; ok?: boolean }): string {
-  return segment.summary === undefined ? 'running' : segment.ok === false ? 'failed' : 'done';
-}
-
-function shortArgs(args: string | undefined): string {
-  const trimmed = args?.trim() ?? '';
-  if (!trimmed) return '';
-  const oneLine = trimmed.replace(/\s+/g, ' ');
-  return oneLine.length > TOOL_ARGS_CHARS ? `${oneLine.slice(0, TOOL_ARGS_CHARS)}…` : oneLine;
-}
-
-
-function repairPartialArgs(raw: string): string {
-  let work = raw.trim();
-  if (!work || work === '{}') return '{}';
-  try {
-    JSON.parse(work);
-    return work;
-  } catch {
-  }
-  if (!work.startsWith('{')) return '{}';
-  let inString = false;
-  let escaped = false;
-  let lastCompleteValueEnd = -1;
-  for (let i = 1; i < work.length; i += 1) {
-    const char = work[i];
-    if (escaped) { escaped = false; continue; }
-    if (char === '\\') { escaped = true; continue; }
-    if (char === '"') { inString = !inString; continue; }
-    if (!inString && (char === ',' || char === '}' || char === ']')) lastCompleteValueEnd = i;
-  }
-  if (lastCompleteValueEnd > 0) work = work.slice(0, lastCompleteValueEnd + 1);
-  work = work.replace(/,\s*$/, '');
-  let depth = 0;
-  const stack: string[] = [];
-  let inner = false;
-  for (let i = 1; i < work.length; i += 1) {
-    const char = work[i];
-    if (char === '"') inner = !inner;
-    if (inner) continue;
-    if (char === '{' || char === '[') { depth += 1; stack.push(char === '{' ? '}' : ']'); }
-    else if (char === '}' || char === ']') { depth -= 1; stack.pop(); }
-  }
-  try {
-    const parsed = JSON.parse(work + stack.reverse().join('')) as unknown;
-    return parsed && typeof parsed === 'object' ? JSON.stringify(parsed) : '{}';
-  } catch {
-    return '{}';
-  }
-}
-
-
-function wireToolSegment(segment: { toolName: string; args?: string; summary?: string; ok?: boolean }): string {
-  const args = shortArgs(segment.args);
-  const header = `[tool ${segment.toolName}${args ? ` ${args}` : ''} — ${toolSegmentState(segment)}]`;
-  const summary = segment.summary?.trim() ?? '';
-  return summary ? `${header}\n${summary}` : header;
-}
-
-
-export function wireTurnText(turn: Pick<Turn, 'content' | 'reasoning' | 'segments'>): string {
-  if (turn.segments?.length) {
-    const parts: string[] = [];
-    for (const segment of turn.segments) {
-      if (segment.type === 'text' && segment.text.trim()) {
-        parts.push(segment.text);
-      } else if (segment.type === 'reasoning') {
-        continue;
-      } else if (segment.type === 'steer') {
-        if (segment.text.trim()) parts.push(`User (steered mid-run): ${segment.text.trim()}`);
-      } else if (segment.type === 'tool') {
-        parts.push(wireToolSegment(segment));
-      }
-    }
-    if (parts.length) return parts.join('\n');
-  }
-  return turn.content;
-}
-
-
-export function appendWireTurnStop(turn: Pick<Turn, 'finishReason'>): string {
-  return turn.finishReason === 'user_stop'
-    ? '\n[The generation above was stopped by the user. That task is ENDED — do not resume or continue it. Respond to the newest user message only.]'
-    : '';
-}
-
+export { TOOL_ARGS_CHARS, wireTurnText, appendWireTurnStop, steerIdsInSegments };
 
 export function wireMessages(
   turn: Pick<Turn, 'content' | 'reasoning' | 'segments' | 'steers' | 'finishReason'>,
 ): ChatMessage[] {
-  const segments = turn.segments;
-  if (!segments || segments.length === 0) {
-    const reasoning = (turn.reasoning ?? '').trim();
-    return [
-      {
-        role: 'assistant',
-        content: wireTurnText(turn),
-        ...(reasoning ? { reasoning_content: reasoning } : {}),
-      },
-    ];
-  }
-
-  const messages: ChatMessage[] = [];
-  let pendingText = '';
-  
-  let pendingReasoning = '';
-  const reasoningField = (): { reasoning_content?: string } => {
-    const reasoning = pendingReasoning.trim();
-    pendingReasoning = '';
-    return reasoning ? { reasoning_content: reasoning } : {};
-  };
-  let pendingCalls: Array<{
-    id: string;
-    wireName: string;
-    args: string;
-    result: string | undefined;
-    images?: TurnToolCall['toolImages'];
-  }> = [];
-  let emittedNative = false;
-  let sawSteer = false;
-
-  const flushRound = (): void => {
-    if (pendingCalls.length === 0) {
-      if (pendingText.trim()) {
-        messages.push({ role: 'assistant', content: pendingText, ...reasoningField() });
-      } else {
-        // BUG #4 FIX (user's specification): a round may carry reasoning but
-        const reasoningOnly = reasoningField();
-        if (reasoningOnly.reasoning_content) {
-          messages.push({ role: 'assistant', content: null, ...reasoningOnly });
-        }
-      }
-      pendingText = '';
-      return;
-    }
-    const native = pendingCalls.every((call) => call.id && call.result !== undefined);
-    if (!native) {
-      const parts: string[] = [];
-      if (pendingText.trim()) parts.push(pendingText.trim());
-      for (const call of pendingCalls) {
-        parts.push(
-          wireToolSegment({ toolName: call.wireName, args: repairPartialArgs(call.args), summary: call.result }),
-        );
-      }
-      if (parts.length) {
-        messages.push({ role: 'assistant', content: parts.join('\n'), ...reasoningField() });
-      } else {
-        const reasoningOnly = reasoningField();
-        if (reasoningOnly.reasoning_content) {
-          messages.push({ role: 'assistant', content: null, ...reasoningOnly });
-        }
-      }
-      pendingText = '';
-      pendingCalls = [];
-      return;
-    }
-    emittedNative = true;
-    messages.push({
-      role: 'assistant',
-      content: pendingText.trim() ? pendingText : null,
-      ...reasoningField(),
-      tool_calls: pendingCalls.map((call) => ({
-        id: call.id,
-        type: 'function' as const,
-        function: { name: call.wireName, arguments: repairPartialArgs(call.args || '{}') },
-      })),
-    });
-    for (const call of pendingCalls) {
-      const images = call.images ?? [];
-      const text = toolResultContent(call.result ?? '');
-      messages.push({
-        role: 'tool',
-        content: images.length
-          ? [
-              { type: 'text', text },
-              ...images.map((image) => ({
-                type: 'image_url' as const,
-                image_url: {
-                  url: image.dataRef
-                    ? attachmentRefWireUrl(image.dataRef.hash, image.dataRef.mime)
-                    : (image.dataUrl ?? ''),
-                },
-              })),
-            ]
-          : text,
-        tool_call_id: call.id,
-      });
-    }
-    pendingText = '';
-    pendingCalls = [];
-  };
-
-  for (const segment of segments) {
-    if (segment.type === 'text') {
-      if (pendingCalls.length > 0) flushRound();
-      pendingText += segment.text;
-    } else if (segment.type === 'reasoning') {
-      if (pendingCalls.length > 0) flushRound();
-      pendingReasoning += segment.text;
-    } else if (segment.type === 'steer') {
-      flushRound();
-      const note = segment.text.trim();
-      if (note) {
-        messages.push({ role: 'user', content: steerWireBody(note) });
-        sawSteer = true;
-      }
-    } else if (segment.type === 'tool') {
-      const wireName = wireNameForSegment(segment);
-      if (!wireName) {
-        pendingText += `${wireToolSegment(segment)}\n`;
-        continue;
-      }
-      pendingCalls.push({
-        id: segment.toolCallId ?? '',
-        wireName,
-        args: segment.args?.trim() || '{}',
-        result: segment.summary === undefined ? undefined : segment.summary,
-        images: segment.toolImages,
-      });
-    }
-  }
-  flushRound();
-
-  if (!emittedNative && !sawSteer) {
-    // BUG #4 FIX: the non-native fallback must ALSO price reasoning — legacy
-    const flat = wireTurnText(turn);
-    const segmentsReasoning = (turn.segments ?? [])
-      .filter((segment) => segment.type === 'reasoning')
-      .map((segment) => segment.text)
-      .join('');
-    const reasoning = (segmentsReasoning || (turn.reasoning ?? '')).trim();
-    return [
-      {
-        role: 'assistant',
-        content: flat + appendWireTurnStop(turn),
-        ...(reasoning ? { reasoning_content: reasoning } : {}),
-      },
-    ];
-  }
-  if (turn.finishReason === 'user_stop') {
-    messages.push({ role: 'assistant', content: appendWireTurnStop(turn).trim() });
-  }
-  return messages;
+  return sharedWireMessages(turn) as ChatMessage[];
 }
-
-
-function steerWireBody(notes: string): string {
-  return [
-    'STEERED MID-RUN — the user sent this while you were working. Treat',
-    'it as their latest, highest-priority instruction; it was already',
-    'honored in the reply above. Keep it in mind going forward.',
-    '',
-    notes,
-  ].join('\n');
-}
-
-
-function toolResultContent(summary: string): string {
-  return summary.trim() ? summary : '(no output)';
-}
-
-
-function wireNameForSegment(segment: {
-  serverName: string;
-  toolName: string;
-}): string | null {
-  if (!segment.toolName) return null;
-  if (segment.serverName === 'Workspace') return `agent__${segment.toolName}`;
-  if (segment.serverName && segment.serverName !== '?') {
-    return `mcp__${segment.serverName}__${segment.toolName}`;
-  }
-  return null;
-}
-
-
 
 export function wireUserContent(turn: Pick<Turn, 'content' | 'attachments'>): ChatMessage['content'] {
-  if (!turn.attachments || turn.attachments.length === 0) return turn.content;
-  const parts: MessageContentPart[] = [];
-  if (turn.content.trim()) parts.push({ type: 'text', text: turn.content });
-  for (const attachment of turn.attachments) {
-    // send the PATH ONLY — no preview, no excerpt. The model reads the file
-    if (attachment.textContent !== undefined) {
-      if (attachment.path) {
-        parts.push({
-          type: 'text',
-          text: `[Attached file: ${attachment.name}]\nPath: ${attachment.path}\n\nThe content is NOT included — use the read tool on the path above when you need it.`,
-        });
-      } else {
-        parts.push({
-          type: 'text',
-          text: `[Attached file: ${attachment.name}]\n${attachment.textContent}`,
-        });
-      }
-    } else if (attachment.mime.startsWith('image/')) {
-      const url = attachment.dataRef
-        ? attachmentRefWireUrl(attachment.dataRef.hash, attachment.dataRef.mime)
-        : attachment.dataUrl;
-      if (url) parts.push({ type: 'image_url', image_url: { url } });
-    } else if (attachment.mime.startsWith('video/')) {
-      
-      const url = attachment.dataRef
-        ? attachmentRefWireUrl(attachment.dataRef.hash, attachment.dataRef.mime)
-        : attachment.dataUrl;
-      if (url) parts.push({ type: 'video_url', video_url: { url } });
-    } else {
-      const data = attachment.dataRef
-        ? attachmentRefWireUrl(attachment.dataRef.hash, attachment.dataRef.mime)
-        : attachment.dataUrl;
-      if (data) {
-        parts.push({
-          type: 'file',
-          file: { filename: attachment.name, file_data: data },
-        });
-      }
-    }
-  }
-  return parts;
+  return sharedWireUserContent(turn) as ChatMessage['content'];
 }
-
 
 export function steerPartsToContent(
-  entry: Pick<import('../types').TurnSteer, 'text' | 'parts'>,
+  entry: Pick<TurnSteer, 'text' | 'parts'>,
 ): ChatMessage['content'] {
-  if (entry.parts && entry.parts.length > 0) {
-    const parts: MessageContentPart[] = [];
-    for (const part of entry.parts) {
-      if (part.type === 'text') {
-        if (part.text) parts.push({ type: 'text', text: part.text });
-      } else if (part.type === 'image_url') {
-        parts.push({ type: 'image_url', image_url: { url: part.image_url.url } });
-      } else if (part.type === 'video_url') {
-        parts.push({ type: 'video_url', video_url: { url: part.video_url.url } });
-      } else {
-        parts.push({
-          type: 'file',
-          file: { filename: part.file.filename, file_data: part.file.file_data },
-        });
-      }
-    }
-    if (parts.length > 0) return parts;
-  }
-  return entry.text;
+  return sharedSteerPartsToContent(entry) as ChatMessage['content'];
 }
 
-export interface ContextPlan {
-  
-  messages: ChatMessage[];
-  
-  tags: Array<string | null>;
-  
-  coveredTurnIds: string[];
-  
-  hasSummary: boolean;
+export function unemittedTurnSteers(turn: Pick<Turn, 'segments' | 'steers'>): TurnSteer[] {
+  return sharedUnemittedTurnSteers(turn);
 }
 
-
-const CHECKPOINT_PREAMBLE =
-  'This is an automatically generated checkpoint condensing an earlier span of the conversation to free up context. Treat the captured context as established background and build on it without restating it. Continue the task directly from the messages that follow, without acknowledging this checkpoint.';
+export type ContextPlan = SharedContextPlan<ChatMessage>;
 
 export function contextPlan(conversation: Conversation): ContextPlan {
-  const compaction = conversation.compaction;
-  const checkpoints = getCompactionCheckpoints(compaction);
-  const coveredList = allCoveredTurnIds(compaction);
-  const covered = new Set(coveredList);
-  const messages: ChatMessage[] = [];
-  const tags: Array<string | null> = [];
-
-  if (checkpoints.length > 0) {
-    const combinedSummary = formatCumulativeSummary(checkpoints);
-    messages.push({
-      role: 'user',
-      content: `${CHECKPOINT_PREAMBLE}\n\n<compacted-summary>\n${combinedSummary}\n</compacted-summary>`,
-    });
-    tags.push(null);
-  }
-
-  const turns = conversation.turns;
-  for (let index = 0; index < turns.length; index += 1) {
-    const turn = turns[index];
-    if (covered.has(turn.id)) continue;
-    if (turn.role !== 'user' && turn.role !== 'assistant') continue;
-    if (turn.kind === 'compaction' || turn.kind === 'restore') continue;
-    const hasWork = Boolean(turn.content.trim() || turn.reasoning?.trim() || turn.segments?.length);
-    if (!hasWork) continue;
-    if (turn.kind === 'probation') continue;
-
-    if (turn.kind === 'harness-event') {
-      const addon = turn.eventAddon ?? 'addon';
-      messages.push({
-        role: 'user',
-        content: `[Harness event · ${addon}] ${turn.content.replace(/^\[[^\]]+\] \[[^\]]+\] /, '')}\n(The line above is an automated addon event, NOT a user message.)`,
-      });
-      tags.push(turn.id);
-      continue;
-    }
-
-    if (turn.role === 'user') {
-      const next = turns[index + 1];
-      const steerEntries = (next && next.role === 'user' ? (next.steers ?? []) : []).filter(
-        (entry) => entry.parts?.length || entry.text.trim(),
-      );
-      if (steerEntries.length > 0) {
-        for (const entry of steerEntries) {
-          messages.push({ role: 'user', content: steerPartsToContent(entry) });
-          tags.push(turn.id);
-        }
-        index += 1;
-        continue;
-      }
-      messages.push({ role: 'user', content: wireUserContent(turn) });
-      tags.push(turn.id);
-      continue;
-    }
-    for (const message of wireMessages(turn)) {
-      messages.push(message);
-      tags.push(turn.id);
-    }
-    const assistantSteers = (turn.steers ?? []).filter(
-      (entry) => entry.parts?.length || entry.text.trim(),
-    );
-    if (assistantSteers.length > 0) {
-      for (const entry of assistantSteers) {
-        messages.push({ role: 'user', content: steerPartsToContent(entry) });
-        tags.push(turn.id);
-      }
-    }
-  }
-
-  return {
-    messages,
-    tags,
-    coveredTurnIds: coveredList,
-    hasSummary: checkpoints.length > 0,
-  };
+  return sharedContextPlan<ChatMessage>(conversation);
 }
 
 

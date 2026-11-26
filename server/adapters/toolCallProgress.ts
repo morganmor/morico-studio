@@ -29,6 +29,15 @@ export function utf8Bytes(text: string): number {
 }
 
 
+export function normalizeBuildingToolName(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return 'tool';
+  if (trimmed.startsWith('agent__') && trimmed.length > 7) {
+    return trimmed.slice(7);
+  }
+  return trimmed;
+}
+
 export function previewTarget(args: string): string | undefined {
   const match = /"(?:path|file_path|target|pattern|query|command|name|text|id|relPath)"\s*:\s*"([^"\\]{1,80})/.exec(args);
   const value = match?.[1]?.trim();
@@ -42,6 +51,7 @@ export class ToolBuildTracker {
   private readonly slots = new Map<number, { name: string; args: string }>();
   private lastEmitAt = 0;
   private emitted = false;
+  private dirtyImmediate = false;
 
   
   get sawAnyFragment(): boolean {
@@ -52,12 +62,20 @@ export class ToolBuildTracker {
     this.slots.clear();
     this.lastEmitAt = 0;
     this.emitted = false;
+    this.dirtyImmediate = false;
   }
 
   
   ingest(index: number, name: string, argsFragment: string): boolean {
-    const slot = this.slots.get(index) ?? { name: '', args: '' };
-    if (name) slot.name += name;
+    const existing = this.slots.get(index);
+    const slot = existing ?? { name: '', args: '' };
+    if (!existing) {
+      this.dirtyImmediate = true;
+    }
+    if (name) {
+      slot.name += name;
+      this.dirtyImmediate = true;
+    }
     if (argsFragment) slot.args += argsFragment;
     this.slots.set(index, slot);
     return Boolean(argsFragment || name);
@@ -70,7 +88,7 @@ export class ToolBuildTracker {
       const target = previewTarget(slot.args);
       tools.push({
         index,
-        name: slot.name || 'tool',
+        name: normalizeBuildingToolName(slot.name),
         bytes: utf8Bytes(slot.args),
         ...(target ? { target } : {}),
       });
@@ -85,9 +103,10 @@ export class ToolBuildTracker {
   
   maybeEmit(onEvent: StreamHandler, force = false): void {
     const now = Date.now();
-    if (!force && this.emitted && now - this.lastEmitAt < BUILD_PROGRESS_INTERVAL_MS) return;
+    if (!force && !this.dirtyImmediate && this.emitted && now - this.lastEmitAt < BUILD_PROGRESS_INTERVAL_MS) return;
     this.lastEmitAt = now;
     this.emitted = true;
+    this.dirtyImmediate = false;
     onEvent({ type: 'tool_building', at: now, ...this.progress() });
   }
 }

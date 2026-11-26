@@ -388,6 +388,7 @@ export type StreamEvent =
       reasoningTokens: number;
       
       totalTokens: number;
+      contextLimit?: number | null;
     }
   | {
       

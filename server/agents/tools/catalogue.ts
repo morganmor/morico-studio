@@ -26,7 +26,7 @@ export function listAgentToolDefs(): AgentToolDef[] {
     },
     {
       wireName: 'agent__grep',
-      description: 'Regex content search ("path:line: text"; pattern or patterns[] in one walk). context: 0-10 or wholeLines: true returns whole-line windows WITH edit read receipts (edit directly without read_file). Scope FIRST via subpath/subpaths and glob/globs (follow concentration hints in footer; anchor broad keywords with \\b); target-aware budgets — single_file: maxMatches ≤200 (default 200); multi_file: ≤100 per file (default 100, total = cap × files); single_folder: ≤20 matches + ≤10 files; multi_folder/root: ≤100 matches + ≤10 files, ≤20 per file; supports caseSensitive, sort "path"|"density" ("density" is not paginable), continueFrom "g:file:line".',
+      description: 'Regex content search ("path:line: text"; pattern or patterns[] in one walk). NO scope quotas: maxMatches is honoured as given (default 500, max 10000) and matched files are never capped to 10/20 unless you pass maxFiles explicitly. context: 0-10 or wholeLines: true returns whole-line windows WITH edit read receipts (edit directly without read_file); every file whose lines are returned gets its read receipt — not only the first 10. Scope with subpath/subpaths and glob/globs (anchor broad keywords with \\b); directory walk covers up to 25000 files. Supports caseSensitive, sort "path"|"density" ("density" is not paginable), continueFrom "g:file:line".',
       inputSchema: {
         type: 'object',
         properties: {
@@ -37,8 +37,8 @@ export function listAgentToolDefs(): AgentToolDef[] {
           subpath: { type: 'string', description: 'File/dir scope (alias "path").' },
           subpaths: { type: 'array', items: { type: 'string' }, description: 'Multiple scopes, merged.' },
           caseSensitive: { type: 'boolean', description: 'Default false.' },
-          maxMatches: { type: 'number', description: 'Match budget, target-aware: 1 explicit file ≤200 (default 200), N explicit files ≤100 PER FILE (default 100), one sub-folder ≤20 (default 20), root/multi-folder ≤100 (default 100). Alias: max_results/maxResults.' },
-          maxFiles: { type: 'number', description: 'File cap for folder/multi-folder scopes (default 10, max 10); explicit files are never capped below their count.' },
+          maxMatches: { type: 'number', description: 'Match cap, honoured as given (default 500, max 10000) — no scope-based budget shrinks it. Alias: max_results/maxResults.' },
+          maxFiles: { type: 'number', description: 'Optional cap on matched files. Omitted = no file cap at all. Alias: max_files.' },
           context: { type: 'number', description: 'Context lines 0-10 (receipt mode).' },
           wholeLines: { type: 'boolean', description: 'Whole match lines (receipt mode).' },
           sort: { type: 'string', enum: ['path', 'density'], description: '"path" (default) or "density".' },
@@ -291,11 +291,13 @@ export function listAgentToolDefs(): AgentToolDef[] {
     },
     {
       wireName: 'agent__todo_create',
-      description: 'Create a standalone todo (not tied to a goal). Use for everyday task tracking.',
+      description:
+        'Create a standalone todo (not tied to a goal). The todo starts in the `in_progress` state immediately — do NOT call todo_update just to set in_progress. Complete it with one todo_update when the work is done.',
       inputSchema: {
         type: 'object',
         properties: {
           text: { type: 'string', description: 'The task to do.' },
+          activeForm: { type: 'string', description: 'Optional present-continuous label of the work happening now (defaults to text).' },
           priority: { type: 'string', enum: ['low', 'medium', 'high'], description: 'Default medium.' },
           notes: { type: 'string', description: 'Optional longer detail.' },
         },
@@ -304,19 +306,20 @@ export function listAgentToolDefs(): AgentToolDef[] {
     },
     {
       wireName: 'agent__todo_update',
-      description: 'Move a standalone todo through pending/in_progress/completed, or change text/priority/notes.',
+      description:
+        'Mark standalone todos completed, or change text/priority/notes. Pass todoId for one todo or todoIds[] to complete several in one call. Any state moves directly to completed — no in_progress step is required, and there is no single-in_progress limit. Do NOT use this for cleanup: completed todos are purged automatically at turn end.',
       inputSchema: {
         type: 'object',
         properties: {
           todoId: { type: 'string', description: 'Todo id.' },
-          state: { type: 'string', enum: ['pending', 'in_progress', 'completed'], description: 'Explicit state. pending to completed is allowed (the build gate still applies); in_progress requires activeForm.' },
-          activeForm: { type: 'string', description: 'REQUIRED for in_progress: present-continuous description of the work happening now.' },
+          todoIds: { type: 'array', items: { type: 'string' }, description: 'Several todo ids — same patch applied to each.' },
+          state: { type: 'string', enum: ['pending', 'in_progress', 'completed'], description: 'Explicit state. pending/in_progress to completed is allowed in one call; activeForm is optional.' },
+          activeForm: { type: 'string', description: 'Optional present-continuous label (defaults to the todo text).' },
           text: { type: 'string', description: 'New text.' },
-          done: { type: 'boolean', description: 'Legacy shorthand: true = completed, false = pending (same invariants apply).' },
+          done: { type: 'boolean', description: 'Legacy shorthand: true = completed, false = pending.' },
           priority: { type: 'string', enum: ['low', 'medium', 'high'], description: 'New priority.' },
           notes: { type: 'string', description: 'Notes (empty string clears).' },
         },
-        required: ['todoId'],
       },
     },
     {
@@ -326,7 +329,8 @@ export function listAgentToolDefs(): AgentToolDef[] {
     },
     {
       wireName: 'agent__todo_delete',
-      description: 'Delete a standalone todo by id.',
+      description:
+        'Optional: cancel a standalone todo you created by mistake. NEVER needed for cleanup — completed todos are purged automatically when the turn ends. Calling it on an unknown or already-purged id is a safe no-op.',
       inputSchema: {
         type: 'object',
         properties: { todoId: { type: 'string', description: 'Todo id.' } },
@@ -543,20 +547,26 @@ export function listAgentToolDefs(): AgentToolDef[] {
     {
       wireName: 'agent__batch_read',
       description:
-        'Read ANY number of files in one call. Every entry MUST carry its own maxLines limit (same per-file cap as read_file) — there is no default, no clamp, no file-count cap and no output truncation. Each file returns its numbered window, sha footer and read receipt.',
+        'Read ANY number of files in one call. Each entry reads from line 1 for maxLines, from offsetLine for maxLines, or exactly the requested ranges ([[81,105]] returns lines 81–105 with the range header and a per-range read receipt usable by edit_file/multi_edit). There is no file-count cap and no output truncation; an entry needs either ranges or maxLines.',
       inputSchema: {
         type: 'object',
         properties: {
           files: {
             type: 'array',
-            description: 'Files to read — unlimited count. One maxLines per file (required).',
+            description: 'Files to read — unlimited count. Each entry needs ranges or maxLines.',
             items: {
               type: 'object',
               properties: {
                 path: { type: 'string', description: 'File path.' },
-                maxLines: { type: 'number', description: 'REQUIRED per-file line limit — caller-chosen, no default or cap.' },
+                maxLines: { type: 'number', description: 'Per-file line limit (required unless ranges is given; default 400 with offsetLine).' },
+                offsetLine: { type: 'number', description: '1-based first line (default 1). Alias: offset_line/start_line.' },
+                ranges: {
+                  type: 'array',
+                  items: { type: 'array', items: { type: 'number' } },
+                  description: 'Disjoint regions [[from,to],...] (max 6, 2000 lines) — reads exactly these lines, same as read_file ranges.',
+                },
               },
-              required: ['path', 'maxLines'],
+              required: ['path'],
             },
           },
         },
@@ -608,7 +618,7 @@ export function listAgentToolDefs(): AgentToolDef[] {
     },
     {
       wireName: 'agent__glob',
-      description: 'Flat file-path finder by pattern or patterns[] (OR), scoped via subpath, sorted by name|modified, maxResults default 200 (max 1000; heavy dirs skipped).',
+      description: 'Flat file-path finder by pattern or patterns[] (OR), scoped via subpath, sorted by name|modified, maxResults default 200 (max 1000). Walk covers up to 25000 files; heavy dirs (node_modules, .git, dist, build, .next, .turbo, coverage) are skipped.',
       inputSchema: {
         type: 'object',
         properties: {

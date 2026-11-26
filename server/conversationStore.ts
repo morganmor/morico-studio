@@ -1,7 +1,8 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs';
 import path from 'node:path';
 
-import { atomicWriteJson } from './atomicWrite.js';
+import { allCoveredTurnIds, stripReasoning, type PlanCompaction, type PlanTurn } from '../shared/contextPlan.js';
+import { atomicWriteJson, atomicWriteJsonAsync } from './atomicWrite.js';
 import { appDataDir, conversationDir, conversationIndexFile, conversationManifestFile } from './paths.js';
 import { migrateAttachmentDataUrls, stripAttachmentDataUrls, stripTurnPayloads, INLINE_DATA_URL_LIMIT, putBytes } from './attachmentStore.js';
 
@@ -322,6 +323,8 @@ export interface ConversationConfigPatch {
   settings?: Record<string, unknown>;
   compaction?: unknown;
   hasCompaction?: boolean;
+  trust?: unknown;
+  hasTrust?: boolean;
   providerId?: string;
   model?: string;
   liveContext?: unknown;
@@ -346,6 +349,7 @@ export function patchConversationConfig(
       typeof base.settings === 'object' && base.settings !== null
         ? (base.settings as Record<string, unknown>)
         : {};
+    const baseAt = typeof base.updatedAt === 'number' && Number.isFinite(base.updatedAt) ? base.updatedAt : 0;
     const created: StoredConversation = {
       ...(base as StoredConversation),
       ...(patch.settings
@@ -359,14 +363,19 @@ export function patchConversationConfig(
       ...(patch.hasCompaction
         ? { compaction: patch.compaction === null ? undefined : patch.compaction }
         : {}),
+      ...(patch.hasTrust
+        ? { trust: patch.trust === null ? undefined : patch.trust }
+        : {}),
       ...(patch.providerId !== undefined ? { providerId: patch.providerId } : {}),
       ...(patch.model !== undefined ? { model: patch.model } : {}),
       ...(patch.liveContext !== undefined
         ? { liveContext: patch.liveContext === null ? undefined : patch.liveContext }
         : {}),
       rev: Math.max(1, typeof base.rev === 'number' && Number.isFinite(base.rev) ? base.rev : 1),
+      updatedAt: Math.max(Date.now(), baseAt),
     };
     if (patch.hasCompaction && patch.compaction === null) delete created.compaction;
+    if (patch.hasTrust && patch.trust === null) delete created.trust;
     if (patch.liveContext === null) delete created.liveContext;
     if (JSON.stringify(created).length > MAX_RECORD_JSON) return null;
     map.set(id, created);
@@ -389,6 +398,13 @@ export function patchConversationConfig(
       next.compaction = patch.compaction;
     }
   }
+  if (patch.hasTrust) {
+    if (patch.trust === null || patch.trust === undefined) {
+      delete next.trust;
+    } else {
+      next.trust = patch.trust;
+    }
+  }
   if (patch.providerId !== undefined) next.providerId = patch.providerId;
   if (patch.model !== undefined) next.model = patch.model;
   if (patch.liveContext !== undefined) {
@@ -396,7 +412,9 @@ export function patchConversationConfig(
     else next.liveContext = patch.liveContext;
   }
   const prevRev = typeof existing.rev === 'number' && Number.isFinite(existing.rev) ? existing.rev : 0;
+  const prevAt = typeof existing.updatedAt === 'number' && Number.isFinite(existing.updatedAt) ? existing.updatedAt : 0;
   next.rev = prevRev + 1;
+  next.updatedAt = Math.max(Date.now(), prevAt + 1);
   if (JSON.stringify(next).length > MAX_RECORD_JSON) return null;
   map.set(id, next);
   scheduleFlush(new Set([id]), []);
@@ -480,6 +498,69 @@ export function setStoredLiveContext(id: string, liveContext: unknown, flush = f
   if (flush) scheduleFlush(new Set([id]), []);
 }
 
+export function replaceStoredLiveContext(
+  id: string,
+  liveContext: Record<string, unknown> | undefined,
+  flush = true,
+): Record<string, unknown> | undefined {
+  if (!id) return undefined;
+  const map = ensureLoaded();
+  const existing = map.get(id);
+  if (!existing) return undefined;
+  if (!liveContext) {
+    delete existing.liveContext;
+    if (flush) scheduleFlush(new Set([id]), []);
+    return undefined;
+  }
+  const prevAt = liveContextMeta(existing.liveContext)?.at ?? 0;
+  const rawAt = typeof liveContext.at === 'number' && Number.isFinite(liveContext.at) ? liveContext.at : Date.now();
+  const nextLive = { ...liveContext, at: Math.max(Date.now(), rawAt, prevAt + 1) };
+  existing.liveContext = nextLive;
+  if (flush) scheduleFlush(new Set([id]), []);
+  return nextLive;
+}
+
+export function trimConversationReasoning(
+  id: string,
+  options?: { initialConversation?: StoredConversation },
+): { conversation: StoredConversation; trimmed: number } | null {
+  if (!id || id.length > 96) return null;
+  const map = ensureLoaded();
+  let existing = map.get(id);
+  if (!existing) {
+    if (!options?.initialConversation || !Array.isArray(options.initialConversation.turns)) {
+      return null;
+    }
+    const base = { ...options.initialConversation, id } as StoredConversation;
+    stripAttachmentDataUrls(base);
+    if (JSON.stringify(base).length > MAX_RECORD_JSON) return null;
+    map.set(id, base);
+    existing = base;
+  }
+  const turns = Array.isArray(existing.turns) ? (existing.turns as PlanTurn[]) : [];
+  const compaction =
+    typeof existing.compaction === 'object' && existing.compaction !== null
+      ? (existing.compaction as PlanCompaction)
+      : undefined;
+  const covered = allCoveredTurnIds(compaction);
+  const { turns: nextTurns, trimmed } = stripReasoning(turns, covered);
+  if (trimmed === 0) {
+    return { conversation: existing, trimmed: 0 };
+  }
+  const prevRev = typeof existing.rev === 'number' && Number.isFinite(existing.rev) ? existing.rev : 0;
+  const prevAt = typeof existing.updatedAt === 'number' && Number.isFinite(existing.updatedAt) ? existing.updatedAt : 0;
+  const next: StoredConversation = {
+    ...existing,
+    turns: nextTurns,
+    rev: prevRev + 1,
+    updatedAt: Math.max(Date.now(), prevAt + 1),
+  };
+  if (JSON.stringify(next).length > MAX_RECORD_JSON) return null;
+  map.set(id, next);
+  scheduleFlush(new Set([id]), []);
+  return { conversation: next, trimmed };
+}
+
 export function listStoredConversations(): StoredConversation[] {
   return [...ensureLoaded().values()];
 }
@@ -556,6 +637,34 @@ export function ensureChatDirFor(sessionId: string): string | null {
 }
 
 
+/**
+ * Append turns the stored record does not have yet, keeping the stored body
+ * authoritative for turns it already knows. A client body can be rejected as
+ * stale (older `updatedAt`/`rev`) while still carrying the newest user +
+ * partial assistant turn — dropping it wholesale is how a stop-response turn
+ * disappeared from disk and was gone after a refresh.
+ */
+function appendMissingTurns(target: StoredConversation, incoming: StoredConversation): boolean {
+  const existingTurns = Array.isArray(target.turns) ? (target.turns as unknown[]) : [];
+  const incomingTurns = Array.isArray(incoming.turns) ? (incoming.turns as unknown[]) : [];
+  if (incomingTurns.length === 0) return false;
+  const known = new Set<string>();
+  for (const turn of existingTurns) {
+    const id = typeof turn === 'object' && turn !== null ? (turn as { id?: unknown }).id : null;
+    if (typeof id === 'string') known.add(id);
+  }
+  const missing: unknown[] = [];
+  for (const turn of incomingTurns) {
+    const id = typeof turn === 'object' && turn !== null ? (turn as { id?: unknown }).id : null;
+    if (typeof id !== 'string' || known.has(id)) continue;
+    known.add(id);
+    missing.push({ ...(turn as Record<string, unknown>) });
+  }
+  if (missing.length === 0) return false;
+  target.turns = [...existingTurns, ...missing];
+  return true;
+}
+
 export function syncStoredConversations(
   upsert: unknown[],
   removeIds: unknown[],
@@ -613,7 +722,10 @@ export function syncStoredConversations(
       changed.add(entry.id);
       continue;
     }
-    if (!shouldAcceptSyncedEntry(entry, existing)) continue;
+    if (!shouldAcceptSyncedEntry(entry, existing)) {
+      if (appendMissingTurns(existing, entry)) changed.add(entry.id);
+      continue;
+    }
     map.set(entry.id, mergeSyncedConversation(entry, existing));
     changed.add(entry.id);
   }
@@ -730,10 +842,15 @@ function moveToTrash(folder: string): void {
 }
 
 
+const pendingFlushIds = new Set<string>();
+const pendingRemovedFolders = new Set<string>();
+let flushScheduled = false;
+
 function scheduleFlush(changed: Set<string>, removedFolders: string[]): void {
   const active = manifest!;
   mkdirSync(conversationDir, { recursive: true });
   for (const id of changed) {
+    pendingFlushIds.add(id);
     if (active.folders[id] || !cache?.has(id)) continue;
     const record = cache.get(id);
     const seq = active.nextSeq;
@@ -744,37 +861,50 @@ function scheduleFlush(changed: Set<string>, removedFolders: string[]): void {
     );
     active.order.push(id);
   }
-
-  const upserts = [...changed]
-    .filter((id) => !removedFolders.includes(id) && active.folders[id])
-    .map((id) => [id, active.folders[id]] as [id: string, folder: string]);
-  const nextSeq = active.nextSeq;
-  const order = [...active.order];
-  const folders = Object.fromEntries(order.map((id) => [id, active.folders[id]]));
-
+  for (const folder of removedFolders) {
+    pendingRemovedFolders.add(folder);
+  }
+  if (flushScheduled || (pendingFlushIds.size === 0 && pendingRemovedFolders.size === 0)) {
+    return;
+  }
+  flushScheduled = true;
   writeChain = writeChain
-    .then(() => {
-      for (const [id, folder] of upserts) {
+    .then(async () => {
+      flushScheduled = false;
+      const batchIds = [...pendingFlushIds];
+      const batchFolders = [...pendingRemovedFolders];
+      pendingFlushIds.clear();
+      pendingRemovedFolders.clear();
+      const activeManifest = manifest!;
+      const nextSeq = activeManifest.nextSeq;
+      const order = [...activeManifest.order];
+      const folders = Object.fromEntries(order.map((id) => [id, activeManifest.folders[id]]));
+      for (const id of batchIds) {
+        const folder = folders[id];
+        if (!folder) continue;
         const record = cache?.get(id);
         if (!record) continue;
         try {
-          atomicWriteJson(path.join(conversationDir, folder, 'chat-data.json'), record);
+          await atomicWriteJsonAsync(path.join(conversationDir, folder, 'chat-data.json'), record);
         } catch {
         }
       }
-      for (const folder of removedFolders) {
+      for (const folder of batchFolders) {
         moveToTrash(folder);
       }
-      atomicWriteJson(MANIFEST_FILE, { version: 1, nextSeq, order, folders });
-      atomicWriteJson(INDEX_FILE, buildIndex());
+      await atomicWriteJsonAsync(MANIFEST_FILE, { version: 1, nextSeq, order, folders });
+      await atomicWriteJsonAsync(INDEX_FILE, buildIndex());
     })
     .catch(() => {
     });
 }
 
 
-export function flushConversationWrites(): Promise<void> {
-  return writeChain;
+export async function flushConversationWrites(): Promise<void> {
+  while (flushScheduled) {
+    await writeChain;
+  }
+  await writeChain;
 }
 
 

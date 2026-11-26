@@ -17,7 +17,8 @@
     "sync:diffusion": "node scripts/sync-diffusion-metadata.mjs",
     "sync": "node scripts/sync-model-metadata.mjs && node scripts/sync-diffusion-metadata.mjs",
     "sync:if-stale": "node scripts/sync-if-stale.mjs",
-    "typecheck": "tsc -b tsconfig.app.json tsconfig.node.json"
+    "typecheck": "tsc -b tsconfig.app.json tsconfig.node.json",
+    "test": "node --import tsx --test test/*.test.ts"
   },
   "dependencies": {
     "compression": "^1.7.5",

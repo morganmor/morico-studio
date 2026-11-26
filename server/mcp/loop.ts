@@ -1,4 +1,4 @@
-import { callAgentTool, isTerminalTool, isWebTool, listAgentToolDefs, type AgentToolDef, type ToolImage } from '../agents/tools/index.js';
+import { callAgentTool, isTerminalTool, isWebTool, listAgentToolDefs, MCP_RESOURCE_WIRE_TOOLS, type AgentToolDef, type ToolImage } from '../agents/tools/index.js';
 import type { HarnessFreezeState } from '../agents/tools/shared.js';
 import { toolByName } from '../agents/tools/registry.js';
 import type { VisualPayload } from '../agents/tools/visual.js';
@@ -339,14 +339,18 @@ export async function prepareTools(
   }
 
   const catalogue: CatalogueTool[] = [];
+  let mcpActive = false;
   if (settings.useMcp && enforcementLevel !== 2) {
-    catalogue.push(...(await listWireTools()).tools);
+    const mcp = await listWireTools();
+    catalogue.push(...mcp.tools);
+    mcpActive = Object.values(mcp.statuses).some((entry) => entry.status === 'connected');
   }
   if (settings.agentMode && enforcementLevel < 2) {
     catalogue.push(
       ...listAgentToolDefs()
         .filter((def) => !isTerminalTool(def.wireName) || settings.terminalMode !== 'off')
-        .filter((def) => settings.webAccess === true || !isWebTool(def.wireName)),
+        .filter((def) => settings.webAccess === true || !isWebTool(def.wireName))
+        .filter((def) => mcpActive || !MCP_RESOURCE_WIRE_TOOLS.has(def.wireName)),
     );
   }
   const byName = new Map(catalogue.map((tool) => [tool.wireName, tool]));
@@ -787,7 +791,22 @@ export async function executeCalls(
     emitPointAsync('round.start', { sessionId, plannedCalls: calls.length, tools: calls.map((c) => c.wireName) });
   } catch {  }
 
+  const emitToolCall = (call: PendingToolCall, serverName: string, toolName: string): void => {
+    if (streamedCalls.has(call.id)) return;
+    streamedCalls.add(call.id);
+    onEvent?.({
+      type: 'tool_call',
+      toolCallId: call.id,
+      serverName,
+      toolName,
+      args: call.rawArgs,
+      __streamed: true,
+    });
+  };
+  const streamedCalls = new Set<string>();
+
   const emitResult = (entry: NonNullable<typeof settled[number]>): void => {
+    emitToolCall(entry.call, entry.serverName, entry.toolName);
     const clientImages = entry.images?.length
       ? entry.images.map((image) => {
           if (image.dataUrl.length < INLINE_DATA_URL_LIMIT) return image;
@@ -879,17 +898,11 @@ export async function executeCalls(
             images: replayed.images,
             replayed: true,
           };
+          emitResult(settled[index]!);
           continue;
         }
         const started = Date.now();
-        onEvent?.({
-          type: 'tool_call',
-          toolCallId: call.id,
-          serverName,
-          toolName,
-          args: call.rawArgs,
-          __streamed: true,
-        } as ToolLoopEvent);
+        emitToolCall(call, serverName, toolName);
         const result = await runOne(call);
         if (!result) continue;
         jobStore.recordCall({
@@ -948,6 +961,7 @@ export async function executeCalls(
           images: replayed.images,
           replayed: true,
         };
+        emitResult(settled[item.index]!);
         continue;
       }
       toRun.push(item);
@@ -956,22 +970,13 @@ export async function executeCalls(
       if (signal?.aborted) break;
       const chunk = toRun.slice(start, start + MAX_PARALLEL);
       for (const item of chunk) {
-        onEvent?.({
-          type: 'tool_call',
-          toolCallId: item.call.id,
-          serverName: (() => {
-            const tool = byName.get(item.call.wireName);
-            const isAgent = item.call.wireName.startsWith('agent__');
-            return isAgent ? 'Workspace' : tool && 'serverName' in tool ? tool.serverName : '?';
-          })(),
-          toolName: (() => {
-            const tool = byName.get(item.call.wireName);
-            const isAgent = item.call.wireName.startsWith('agent__');
-            return isAgent ? item.call.wireName.replace(/^agent__/, '') : tool && 'toolName' in tool ? tool.toolName : item.call.wireName;
-          })(),
-          args: item.call.rawArgs,
-          __streamed: true,
-        } as ToolLoopEvent);
+        const tool = byName.get(item.call.wireName);
+        const isAgent = item.call.wireName.startsWith('agent__');
+        emitToolCall(
+          item.call,
+          isAgent ? 'Workspace' : tool && 'serverName' in tool ? tool.serverName : '?',
+          isAgent ? item.call.wireName.replace(/^agent__/, '') : tool && 'toolName' in tool ? tool.toolName : item.call.wireName,
+        );
       }
       await Promise.all(
         chunk.map(async (item) => {
@@ -1033,7 +1038,7 @@ export async function executeCalls(
         serverName: entry.serverName,
         toolName: entry.toolName,
         args: entry.call.rawArgs,
-        __streamed: true,
+        ...(streamedCalls.has(entry.call.id) ? { __streamed: true } : {}),
       });
       const clientImages = entry.images?.length
         ? entry.images.map((image) => {

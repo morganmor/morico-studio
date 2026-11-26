@@ -24,9 +24,9 @@ let resting = false;
 let lastLiveAt = 0;
 
 
-const ACTIVE_MS = 2_000;
+const ACTIVE_MS = 1_000;
 
-const COOLDOWN_MS = 4_000;
+const COOLDOWN_MS = 2_000;
 
 const REST_AFTER_MS = 30_000;
 

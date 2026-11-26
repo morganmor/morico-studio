@@ -126,7 +126,7 @@ export function listTodos(sessionId: string): Todo[] {
 
 export function createTodo(
   sessionId: string,
-  input: { text?: unknown; priority?: unknown; notes?: unknown },
+  input: { text?: unknown; priority?: unknown; notes?: unknown; activeForm?: unknown },
 ): Todo {
   const todos = loadSession(sessionId);
   if (todos.length >= MAX_TODOS) {
@@ -138,12 +138,15 @@ export function createTodo(
   const todo: Todo = {
     id: randomUUID().slice(0, 8),
     text,
-    state: 'pending',
+    // Todos begin life as the active work item: no pending → in_progress round-trip.
+    state: 'in_progress',
     done: false,
     priority: normalizePriority(input.priority),
     createdAt: now,
     updatedAt: now,
   };
+  const activeForm = cleanText(input.activeForm, MAX_ACTIVE_FORM) || text;
+  if (activeForm) todo.activeForm = activeForm;
   const notes = cleanText(input.notes, MAX_NOTES);
   if (notes) todo.notes = notes;
   store.set(sessionId, [...todos, todo]);
@@ -173,32 +176,9 @@ export function targetStateOf(todo: Todo, patch: TodoPatch): TodoState {
 }
 
 
-function assertTransition(todos: Todo[], todo: Todo, next: TodoState, activeForm: string): void {
-  if (next === todo.state) return;
-
-  if (next === 'in_progress') {
-    if (!activeForm) {
-      throw new Error(
-        'Moving ' + todo.id + ' to in_progress needs activeForm — one present-continuous sentence ' +
-          'describing the work happening now (e.g. Rewriting the skills frontmatter parser). ' +
-          'Without it the panel shows a task nobody is doing.',
-      );
-    }
-    const holder = todos.find((entry) => entry.id !== todo.id && entry.state === 'in_progress');
-    if (holder) {
-      const label = holder.activeForm || holder.text;
-      throw new Error(
-        'Single active focus: ' + holder.id + ' is already in_progress (' + label + '). ' +
-          'Finish it (state completed) or park it (state pending) before starting ' + todo.id + '.',
-      );
-    }
-    return;
-  }
-
-  if (next === 'completed' && todo.state === 'pending') {
-    return;
-  }
-}
+// Any state may move directly to any other state: pending → completed and
+// in_progress → completed are both one call, and several todos may be
+// in_progress at once (they are work items, not a single-focus lock).
 
 export function updateTodo(sessionId: string, todoId: string, patch: TodoPatch): Todo {
   const todos = loadSession(sessionId);
@@ -218,11 +198,10 @@ export function updateTodo(sessionId: string, todoId: string, patch: TodoPatch):
 
   const next = targetStateOf(todo, patch);
   const activeForm = cleanText(patch.activeForm, MAX_ACTIVE_FORM);
-  assertTransition(todos, todo, next, activeForm);
 
   if (next !== todo.state) {
     if (next === 'in_progress') {
-      todo.activeForm = activeForm;
+      todo.activeForm = activeForm || todo.text;
     } else if (next === 'pending') {
       if (activeForm) todo.activeForm = activeForm;
       else delete todo.activeForm;
@@ -255,6 +234,19 @@ export function sweepTodos(sessionId: string): { todos: Todo[]; swept: number } 
   }
   persistSession(sessionId);
   return { todos: listTodos(sessionId), swept: todos.length };
+}
+
+// End-of-turn cleanup hook: completed todos never survive the turn that
+// finished them, so no todo_delete round-trip is ever needed.
+export function purgeCompletedTodos(sessionId: string): { todos: Todo[]; removed: number } {
+  const todos = loadSession(sessionId);
+  const remaining = todos.filter((todo) => todo.state !== 'completed');
+  const removed = todos.length - remaining.length;
+  if (removed > 0) {
+    store.set(sessionId, remaining);
+    persistSession(sessionId);
+  }
+  return { todos: listTodos(sessionId), removed };
 }
 
 export function deleteTodo(sessionId: string, todoId: string): boolean {

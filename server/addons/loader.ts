@@ -1,6 +1,7 @@
 
 
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, watch } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type {
@@ -30,11 +31,6 @@ import { morikoHome } from '../paths.js';
 
 const ADDONS_DIR = () => path.join(morikoHome, 'addons');
 
-let watcher: ReturnType<typeof watch> | null = null;
-let reloadDebounce: ReturnType<typeof setTimeout> | null = null;
-
-const pendingReload = new Set<string>();
-
 function parseManifest(dir: string): AddonManifest | null {
   const manifestPath = path.join(dir, 'addon.json');
   if (!existsSync(manifestPath)) return null;
@@ -60,16 +56,6 @@ function createEventRegistrar(addonId: string) {
     if (!fn) return { catch() {}, dispose() {} };
     return registerAddonHook(addonId, event, matcher, fn);
   };
-}
-
-
-function addonIdForPath(changed: string): string | null {
-  const root = ADDONS_DIR();
-  const abs = path.resolve(root, changed);
-  if (!abs.startsWith(root + path.sep)) return null;
-  const id = abs.slice(root.length + 1).split(path.sep)[0] ?? null;
-  if (id && (id.startsWith('.') || id.includes('.bak'))) return null;
-  return id;
 }
 
 
@@ -147,8 +133,31 @@ async function loadOneAddon(dir: string): Promise<LoadedAddon | null> {
     : existsSync(registerPath) ? registerPath : existsSync(registerJsPath) ? registerJsPath : null;
   if (entryPath) {
     try {
-      const url = pathToFileURL(entryPath).href + `?v=${statSync(entryPath).mtimeMs}`;
-      const mod = await import(url) as Record<string, unknown>;
+      // Content hash, not mtime: two writes inside the same millisecond kept the
+      // ESM module cache and the reload registered the previous tools only.
+      const version = createHash('sha1').update(readFileSync(entryPath)).digest('hex').slice(0, 12);
+      // tsx caches transformed sources per filename (a `?v=` query is ignored), so
+      // the entry is loaded from a content-addressed sibling copy and cleaned up.
+      const copyPath = path.join(
+        path.dirname(entryPath),
+        `.moriko-entry-${version}${path.extname(entryPath) || '.js'}`,
+      );
+      let loadPath = entryPath;
+      try {
+        writeFileSync(copyPath, readFileSync(entryPath));
+        loadPath = copyPath;
+      } catch {
+        loadPath = entryPath;
+      }
+      const url = pathToFileURL(loadPath).href + `?v=${version}`;
+      let mod: Record<string, unknown>;
+      try {
+        mod = await import(url) as Record<string, unknown>;
+      } finally {
+        if (loadPath !== entryPath) {
+          try { unlinkSync(loadPath); } catch {  }
+        }
+      }
       const pick = (v: unknown): AddonRegisterFn | undefined =>
         typeof v === 'function' ? (v as AddonRegisterFn) : undefined;
       const fromObj = (obj: unknown): AddonRegisterFn | undefined => {
@@ -252,30 +261,4 @@ export async function reloadAddon(id: string, enabledOverride?: boolean): Promis
   registerAddon(addon.manifest.id, addon);
   addonLifecycleLog(id, `reloaded (${enabledOverride === false ? 'disabled by user' : addon.status})`, Date.now() - t0);
   return true;
-}
-
-export function startAddonWatcher(onChange: (reloaded: string[]) => void): void {
-  const dir = ADDONS_DIR();
-  if (!existsSync(dir)) return;
-  if (watcher) return;
-  try {
-    watcher = watch(dir, { recursive: true }, (_event, filename) => {
-      const rel = typeof filename === 'string' ? filename : '';
-      const id = rel ? addonIdForPath(rel) : null;
-      if (id) pendingReload.add(id);
-      if (reloadDebounce) clearTimeout(reloadDebounce);
-      reloadDebounce = setTimeout(() => {
-        const ids = [...pendingReload];
-        pendingReload.clear();
-        void Promise.all(ids.map((addonId) => reloadAddon(addonId)))
-          .then(() => onChange(ids))
-          .catch(() => onChange(ids));
-      }, 300);
-    });
-  } catch {
-  }
-}
-
-export function stopAddonWatcher(): void {
-  if (watcher) { watcher.close(); watcher = null; }
 }

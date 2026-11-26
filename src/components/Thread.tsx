@@ -2,7 +2,6 @@ import {
   memo,
   startTransition,
   useCallback,
-  useDeferredValue,
   useEffect,
   useId,
   useLayoutEffect,
@@ -57,6 +56,7 @@ import { useStore } from '../store/useStore';
 import { brandCatSvgUrl, brandLoadingSvgUrl, brandReasoningLoopSvg } from '../lib/brandAssets';
 import { diffStat, diffStatLabel, statFromEditArgs } from '../lib/diffStat';
 import { isGhostTurn, nextSegmentId, reasoningDisclosureOpen } from '../lib/turns';
+import { unemittedTurnSteers } from '../lib/compaction';
 import { flushUiStateBeacon, storage } from '../lib/storage';
 
 
@@ -406,11 +406,16 @@ export const Thread = memo(function Thread({ turns, streaming, compaction, botto
     if (!turn) return;
     const keptReasoning = (turn.segments ?? []).filter((segment) => segment.type === 'reasoning');
     if (turn.reasoning || keptReasoning.length) {
-      state.updateTurn(conversation.id, turnId, {
-        content: '',
-        segments: keptReasoning,
-        error: undefined,
-      });
+      state.updateTurn(
+        conversation.id,
+        turnId,
+        {
+          content: '',
+          segments: keptReasoning,
+          error: undefined,
+        },
+        { syncNow: true },
+      );
     } else {
       state.deleteTurn(conversation.id, turnId);
     }
@@ -422,14 +427,19 @@ export const Thread = memo(function Thread({ turns, streaming, compaction, botto
       const state = useStore.getState();
       const conversation = state.activeConversation();
       if (!conversation) return;
-      state.updateTurn(conversation.id, turnId, {
-        content,
-        segments:
-          segments && segments.length
-            ? segments
-            : [{ id: nextSegmentId('text'), type: 'text', text: content }],
-        error: undefined,
-      });
+      state.updateTurn(
+        conversation.id,
+        turnId,
+        {
+          content,
+          segments:
+            segments && segments.length
+              ? segments
+              : [{ id: nextSegmentId('text'), type: 'text', text: content }],
+          error: undefined,
+        },
+        { syncNow: true },
+      );
     },
     [],
   );
@@ -444,16 +454,19 @@ export const Thread = memo(function Thread({ turns, streaming, compaction, botto
     if (!turn.content && !kept.length) {
       state.deleteTurn(conversation.id, turnId);
     } else {
-      state.updateTurn(conversation.id, turnId, {
-        reasoning: '',
-        segments: kept,
-      });
+      state.updateTurn(
+        conversation.id,
+        turnId,
+        {
+          reasoning: '',
+          segments: kept,
+        },
+        { syncNow: true },
+      );
     }
   }, []);
 
-  const threadContent = useMemo(() => ({ id: activeId, turns }), [activeId, turns]);
-  const deferredContent = useDeferredValue(threadContent);
-  const deferredTurns = deferredContent.id === activeId ? deferredContent.turns : turns;
+  const deferredTurns = turns;
   const streamSignature = threadStreamSignature(deferredTurns);
   const { endRef, navigateTo, jumpToTurnStart, jumpToTurnEnd, reanchorToEdge, teleportTo, pinnedRef } = useStickToBottom(streamSignature);
 
@@ -1489,7 +1502,7 @@ const MessageRow = memo(function MessageRow({
 
           return (
             <>
-              {rows.length > 0 || (isLast && streaming && turn.building !== undefined) ? (
+              {rows.length > 0 || (isLast && streaming && (turn.building !== undefined || turn.inFlightTool !== undefined)) ? (
                 <RunPill
                   activity={rows}
                   running={isLast && streaming}
@@ -1573,11 +1586,9 @@ const MessageRow = memo(function MessageRow({
       ) : null}
 
       {}
-      {(turn.steers ?? [])
-        .filter((entry) => !(turn.segments ?? []).some((segment) => segment.type === 'steer' && segment.id === entry.id))
-        .map((entry, index) => (
-          <SteerBubble key={entry.id} entry={entry} offset={index * 2} />
-        ))}
+      {unemittedTurnSteers(turn).map((entry, index) => (
+        <SteerBubble key={entry.id} entry={entry} offset={index * 2} />
+      ))}
 
       {}
       {(turn.harnessEvents ?? []).map((entry) => (
@@ -2713,11 +2724,24 @@ function runToolStatus(segment: Extract<TurnSegment, { type: 'tool' }>, running:
 }
 
 
-function PendingToolRow({ name }: { name: string }) {
+function PendingToolRow({
+  name,
+  target,
+  bytes,
+}: {
+  name: string;
+  target?: string;
+  bytes?: number;
+}) {
   return (
-    <div className="call s-run pending">
+    <div className="call pending w-full">
       <Loader2 className="ic spin" aria-hidden="true" />
       <span className="cn">{name}</span>
+      {bytes !== undefined && bytes > 0 ? (
+        <span className="sz">{formatPayloadBytes(bytes)}</span>
+      ) : null}
+      <span className="tg">{target ? `'${target}'` : 'Preparing tool call…'}</span>
+      <span className="tag pending-tag">calling</span>
     </div>
   );
 }
@@ -3021,13 +3045,13 @@ function RunPill({
   
   inFlightTool?: Turn['inFlightTool'];
   }) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(running);
   
   useEffect(() => {
     if (running) setOpen(true);
   }, [running]);
   const [wordIndex, setWordIndex] = useState(0);
-  const [contentMounted, setContentMounted] = useState(false);
+  const [contentMounted, setContentMounted] = useState(running);
   
   const { scrollRef, onScroll, scrollToBottom } = usePanelFollowScroll(open);
 
@@ -3040,7 +3064,15 @@ function RunPill({
   const word = ACTIVITY_WORDS[wordIndex % ACTIVITY_WORDS.length];
   
   const buildingNow = running && building !== undefined && building.tools.length > 0 ? building : null;
-  const canExpand = activity.length > 0 || buildingNow !== null;
+  const pendingTools: Array<{ index?: number; name: string; bytes: number; target?: string }> = (() => {
+    if (!running) return [];
+    if (buildingNow) return buildingNow.tools;
+    if (inFlightTool && inFlightTool.status === 'streaming') {
+      return [{ name: inFlightTool.name, bytes: 0 }];
+    }
+    return [];
+  })();
+  const canExpand = activity.length > 0 || pendingTools.length > 0 || (running && inFlightTool !== undefined);
   
   const waiting = Boolean(waitingPermission);
 
@@ -3061,10 +3093,19 @@ function RunPill({
     return null;
   })();
   const errCount = toolRows.filter((row) => row.segment.ok === false).length;
+  const pendingHead = !currentTool && pendingTools.length > 0 ? pendingTools[pendingTools.length - 1] : null;
   const headWord = currentTool
     ? (RUN_TOOL_VERB[currentTool.toolName] ?? currentTool.toolName)
-    : word;
-  const headTarget = currentTool ? runToolTarget(currentTool) : '';
+    : pendingHead
+      ? 'Calling'
+      : (inFlightTool && running ? 'Calling' : word);
+  const headTarget = currentTool
+    ? runToolTarget(currentTool)
+    : pendingHead
+      ? (pendingTools.length > 1
+          ? pendingTools.map((tool) => tool.name).join(', ')
+          : (pendingHead.target ? `${pendingHead.name} · ${pendingHead.target}` : pendingHead.name))
+      : (inFlightTool && running ? inFlightTool.name : '');
   const durLabel = typeof processingMs === 'number' && processingMs >= 0
     ? `${(processingMs / 1000).toFixed(1)}s`
     : null;
@@ -3127,20 +3168,22 @@ function RunPill({
 
   
   const executingSegment = (() => {
-    const lastPhase = phases[phases.length - 1];
-    if (!running || !lastPhase) return null;
-    const tools = lastPhase.items
-      .filter((row) => row.kind === 'activity' && row.segment.type === 'tool')
-      .map((row) => row.segment as Extract<TurnSegment, { type: 'tool' }>);
-    const tail = tools[tools.length - 1];
-    return tail && tail.summary === undefined ? tail : null;
+    if (!running) return null;
+    for (let i = phases.length - 1; i >= 0; i--) {
+      const tools = phases[i].items
+        .filter((row) => row.kind === 'activity' && row.segment.type === 'tool')
+        .map((row) => row.segment as Extract<TurnSegment, { type: 'tool' }>);
+      const openTool = [...tools].reverse().find((tool) => tool.summary === undefined);
+      if (openTool) return openTool;
+    }
+    return null;
   })();
   
-  const liveToolRow = (() => {
-    if (executingSegment) return null;
-    if (inFlightTool) return inFlightTool.name;
-    if (buildingNow) return buildingNow.tools[buildingNow.tools.length - 1]?.name ?? null;
-    return null;
+  const livePendingTools: Array<{ index?: number; name: string; bytes?: number; target?: string }> = (() => {
+    if (!running || executingSegment) return [];
+    if (pendingTools.length > 0) return pendingTools;
+    if (inFlightTool) return [{ name: inFlightTool.name }];
+    return [];
   })();
 
   {}
@@ -3294,6 +3337,13 @@ function RunPill({
                 <span key={item.key}>{item.cell}</span>
               ),
             )}
+            {livePendingTools.map((tool, index) => (
+              <span
+                key={`rb-pend-${tool.index ?? index}-${tool.name}`}
+                className="cell pending"
+                aria-label={`Preparing ${tool.name}`}
+              />
+            ))}
             {running ? <span className="cell head" aria-hidden="true" /> : null}
           </div>
         ) : null}
@@ -3393,9 +3443,16 @@ function RunPill({
                           * it. `liveToolRow` resolves both: one name, one row, and
                           * nothing at all when the call already owns a segment row.
                           */}
-                        {liveToolRow ? (
+                        {livePendingTools.length > 0 ? (
                           <li className="phs">
-                            <PendingToolRow name={liveToolRow} />
+                            {livePendingTools.map((tool, toolIndex) => (
+                              <PendingToolRow
+                                key={`pend-${tool.index ?? toolIndex}-${tool.name}`}
+                                name={tool.name}
+                                target={tool.target}
+                                bytes={tool.bytes}
+                              />
+                            ))}
                           </li>
                         ) : null}
                       </ol>

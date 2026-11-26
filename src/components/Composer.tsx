@@ -1388,13 +1388,37 @@ function ContextChip({ streaming }: { streaming: boolean }) {
   }, [open]);
   const [throttledConversation, setThrottledConversation] = useState(activeConversation);
   const lastComputeRef = useRef(0);
+  const trailingTimerRef = useRef<number | null>(null);
+  const recomputedMissingRef = useRef(new Set<string>());
   useEffect(() => {
+    if (trailingTimerRef.current !== null) {
+      window.clearTimeout(trailingTimerRef.current);
+      trailingTimerRef.current = null;
+    }
+    if (open || !activeConversation || throttledConversation?.id !== activeConversation.id) {
+      lastComputeRef.current = Date.now();
+      setThrottledConversation(activeConversation);
+      return;
+    }
     const now = Date.now();
-    if (open || now - lastComputeRef.current >= 500) {
+    const elapsed = now - lastComputeRef.current;
+    if (elapsed >= 150) {
       lastComputeRef.current = now;
       setThrottledConversation(activeConversation);
+      return;
     }
-  }, [activeConversation, open]);
+    trailingTimerRef.current = window.setTimeout(() => {
+      trailingTimerRef.current = null;
+      lastComputeRef.current = Date.now();
+      setThrottledConversation(activeConversation);
+    }, 150 - elapsed);
+    return () => {
+      if (trailingTimerRef.current !== null) {
+        window.clearTimeout(trailingTimerRef.current);
+        trailingTimerRef.current = null;
+      }
+    };
+  }, [activeConversation, open, streaming, throttledConversation?.id]);
   const providers = useStore((state) => state.providers);
   const modelMeta = useStore((state) => state.modelMeta);
   const effectiveProviderId = activeConversation?.providerId || providerId;
@@ -1408,11 +1432,22 @@ function ContextChip({ streaming }: { streaming: boolean }) {
     () => resolveCapability(effectiveProviderId, effectiveModel),
     [effectiveProviderId, effectiveModel, providers, modelMeta],
   );
-  const conversation = throttledConversation ?? activeConversation;
-  
+  const conversation =
+    activeConversation && throttledConversation?.id === activeConversation.id
+      ? throttledConversation
+      : activeConversation;
+
   const live = useStore((state) =>
-    conversation ? (state.liveContext[conversation.id] ?? conversation.liveContext) : undefined,
+    activeConversation
+      ? (state.liveContext[activeConversation.id] ?? activeConversation.liveContext)
+      : undefined,
   );
+  useEffect(() => {
+    if (!activeConversation || activeConversation.turnsLoaded === false || streaming || live) return;
+    if (recomputedMissingRef.current.has(activeConversation.id)) return;
+    recomputedMissingRef.current.add(activeConversation.id);
+    void useStore.getState().recomputeContext(activeConversation.id);
+  }, [activeConversation, streaming, live]);
   const breakdown = useMemo(
     () => (conversation ? contextBreakdown(conversation, capability, live) : null),
     [conversation, capability, live],

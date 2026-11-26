@@ -7,7 +7,7 @@ import {
   globToRegExp, truncateOutput,
   resolveWithPermission,
 } from './shared.js';
-import { walkFiles } from './list.js';
+import { walkFiles, WALK_FILE_LIMIT } from './list.js';
 
 export async function globTool(args: Record<string, unknown>, ctx: AgentToolContext): Promise<HarnessToolResult> {
   const singlePattern = str(args, 'pattern').trim();
@@ -58,7 +58,7 @@ export async function globTool(args: Record<string, unknown>, ctx: AgentToolCont
   const rootRelative = resolved.relative === '.' ? '' : `${resolved.relative}/`;
   const lines = capped.map((entry) => `${rootRelative}${entry.rel}`);
 
-  const header = `${total} file${total === 1 ? '' : 's'} matched${truncated ? ' (walk truncated at 2000 files — narrow your subpath for completeness)' : ''}${total > maxResults ? ` · showing first ${maxResults}` : ''}`;
+  const header = `${total} file${total === 1 ? '' : 's'} matched${truncated ? ` (walk truncated at ${WALK_FILE_LIMIT} files — narrow your subpath for completeness)` : ''}${total > maxResults ? ` · showing first ${maxResults}` : ''}`;
   const footer = patterns.length > 1 ? `\n\nPatterns: ${patterns.map((p) => `"${p}"`).join(', ')}` : '';
   const text = truncateOutput(`${header}\n${lines.join('\n')}${footer}`);
 

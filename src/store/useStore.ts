@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 
 import { makeNotice, reduceNotices, type MessageId, type MessageTone, type NoticeEntry } from '../lib/messageCatalog';
+import { keepLocalFullBody } from './syncMerge';
 import type {
   AgentPermissionRequest,
   AskAnswer,
@@ -33,7 +34,7 @@ import type {
 } from '../types';
 import { transitionAppearance } from '../lib/appearance';
 import { clearLegacyConversations, readLegacyConversations, storage, uid } from '../lib/storage';
-import { abortCompaction, stripReasoning } from '../lib/compaction';
+import { abortCompaction, allCoveredTurnIds, stripReasoning } from '../lib/compaction';
 import { lookupModelMeta } from '../lib/modelMeta';
 import { resolveForProvider, type ResolvedModelCapability } from '../lib/modelCapability';
 import { setWebAccessRemote } from '../lib/api';
@@ -43,7 +44,9 @@ import {
   fetchConversationDetail,
   fetchConversationSummaries,
   patchConversationConfig,
+  recomputeConversationContextApi,
   syncConversations,
+  trimConversationReasoningApi,
   type ConversationConfigPatchPayload,
 } from '../lib/api';
 
@@ -323,17 +326,24 @@ interface AppState {
   
   branchFromTurn: (conversationId: string, turnId: string) => void;
   clearAllConversations: () => void;
-  replaceConversations: (conversations: Conversation[]) => void;  
+  replaceConversations: (conversations: Conversation[], options?: { fromServerSync?: boolean }) => void;  
   hydrateConversation: (id: string) => Promise<void>;
   
-  adoptFetchedBody: (fetched: Conversation) => void;
+  adoptFetchedBody: (fetched: Conversation, options?: { preferServerLive?: boolean }) => void;
 
   appendTurn: (conversationId: string, turn: Turn) => void;
   
   upsertHarnessEvent: (conversationId: string, turn: Turn) => void;
-  updateTurn: (conversationId: string, turnId: string, patch: Partial<Turn>) => void;
+  updateTurn: (
+    conversationId: string,
+    turnId: string,
+    patch: Partial<Turn>,
+    options?: { syncNow?: boolean },
+  ) => void;
   
   trimReasoning: (conversationId: string) => number;
+  recomputeContext: (conversationId: string) => Promise<LiveContextTelemetry | null>;
+  adoptServerSummary: (summary: ConversationSummary) => void;
   
   patchConversation: (conversationId: string, patch: Partial<Conversation>) => void;
   
@@ -396,7 +406,7 @@ interface AppState {
   
   setCompacting: (id: string | null) => void;
   
-  setLiveContext: (conversationId: string, telemetry: LiveContextTelemetry | null) => void;
+  setLiveContext: (conversationId: string, telemetry: LiveContextTelemetry | null, force?: boolean) => void;
   
   settleLiveContext: (conversationId: string, tokens?: number) => void;
   
@@ -551,53 +561,192 @@ const settingsDirtyIds = new Set<string>();
 const configuredConversationIds = new Set<string>();
 const configSyncInFlight = new Map<string, Promise<void>>();
 const configEpoch = new Map<string, number>();
+const trimEpoch = new Map<string, number>();
+const pendingConfigPayloads = new Map<string, ConversationConfigPatchPayload>();
+const pendingConfigTimers = new Map<string, number>();
+const pendingConfigWaiters = new Map<string, Array<() => void>>();
+const CONFIG_COALESCE_MS = 180;
 
-function commitConfigToServer(
+function mergeConfigPayload(
+  prev: ConversationConfigPatchPayload | undefined,
+  next: ConversationConfigPatchPayload,
+): ConversationConfigPatchPayload {
+  if (!prev) return next;
+  return {
+    ...prev,
+    ...next,
+    ...(prev.settings || next.settings
+      ? { settings: { ...(prev.settings ?? {}), ...(next.settings ?? {}) } }
+      : {}),
+  };
+}
+
+function resolveConfigWaiters(conversationId: string): void {
+  const waiters = pendingConfigWaiters.get(conversationId);
+  if (!waiters || waiters.length === 0) return;
+  pendingConfigWaiters.delete(conversationId);
+  for (const resolve of waiters) resolve();
+}
+
+function applyServerSummaryMeta(
   conversationId: string,
-  payload: ConversationConfigPatchPayload,
-): Promise<void> {
-  const nextEpoch = (configEpoch.get(conversationId) ?? 0) + 1;
-  configEpoch.set(conversationId, nextEpoch);
-  configuredConversationIds.add(conversationId);
+  summary: ConversationSummary,
+  options?: { prePatchTurnsRef?: Turn[]; markSyncedIfClean?: boolean },
+): void {
+  serverKnownIds.add(summary.id);
+  syncedTurnCount.set(summary.id, summary.turnCount);
+  const state = useStore.getState();
+  const current = state.conversations.find((entry) => entry.id === conversationId);
+  if (!current) return;
+  const turnsUnchanged =
+    options?.prePatchTurnsRef === undefined ||
+    current.turns === options.prePatchTurnsRef;
+  const serverLive = summary.liveContext as LiveContextTelemetry | undefined;
+  const nextLive = serverLive
+    ? (pickNewerLiveContext(state.liveContext[conversationId] ?? current.liveContext, serverLive) ??
+        serverLive)
+    : undefined;
+
+  let updatedEntry: Conversation | undefined;
+  useStore.setState((prev) => {
+    const nextConversations = prev.conversations.map((entry) => {
+      if (entry.id !== conversationId) return entry;
+      const baseRev = entry.rev ?? 0;
+      const serverRev = summary.rev ?? 0;
+      const resolvedRev = turnsUnchanged ? Math.max(baseRev, serverRev) : Math.max(baseRev, serverRev + 1);
+      const nextEntry: Conversation = {
+        ...entry,
+        rev: resolvedRev,
+        updatedAt: Math.max(entry.updatedAt, summary.updatedAt ?? 0),
+        ...(nextLive ? { liveContext: nextLive } : {}),
+      };
+      updatedEntry = nextEntry;
+      return nextEntry;
+    });
+    const nextLiveMap =
+      nextLive !== undefined
+        ? { ...prev.liveContext, [conversationId]: nextLive }
+        : prev.liveContext;
+    return {
+      conversations: nextConversations,
+      ...(nextLiveMap !== prev.liveContext ? { liveContext: nextLiveMap } : {}),
+    };
+  });
+  if (updatedEntry && turnsUnchanged && options?.markSyncedIfClean) {
+    syncedJson.set(conversationId, JSON.stringify(updatedEntry));
+  }
+}
+
+function dispatchQueuedConfig(conversationId: string): Promise<void> {
+  const timer = pendingConfigTimers.get(conversationId);
+  if (timer !== undefined) {
+    window.clearTimeout(timer);
+    pendingConfigTimers.delete(conversationId);
+  }
   const prev = configSyncInFlight.get(conversationId) ?? Promise.resolve();
   const task = prev
     .catch(() => undefined)
     .then(async () => {
-      const snapshot = !serverKnownIds.has(conversationId)
-        ? useStore
-            .getState()
-            .conversations.find((entry) => entry.id === conversationId)
-        : undefined;
-      const summary = await patchConversationConfig(
-        conversationId,
-        snapshot && !payload.initialConversation
-          ? { ...payload, initialConversation: snapshot }
-          : payload,
-      );
-      if (!summary) return;
-      serverKnownIds.add(summary.id);
-      syncedTurnCount.set(summary.id, summary.turnCount);
-      if (configEpoch.get(conversationId) === nextEpoch) {
-        settingsDirtyIds.delete(conversationId);
-        const current = useStore
+      while (pendingConfigPayloads.has(conversationId)) {
+        const queued = pendingConfigPayloads.get(conversationId)!;
+        pendingConfigPayloads.delete(conversationId);
+        const dispatchEpoch = configEpoch.get(conversationId) ?? 0;
+        const preSnapshot = useStore
           .getState()
           .conversations.find((entry) => entry.id === conversationId);
-        if (current) {
-          syncedJson.set(conversationId, JSON.stringify(current));
+        const prePatchTurnsRef = preSnapshot?.turns;
+        const sentInitial = !serverKnownIds.has(conversationId) ? preSnapshot : undefined;
+        const payload =
+          sentInitial && !queued.initialConversation
+            ? { ...queued, initialConversation: sentInitial }
+            : queued;
+        const summary = await patchConversationConfig(conversationId, payload);
+        if (!summary) continue;
+        const isLatestEpoch =
+          configEpoch.get(conversationId) === dispatchEpoch &&
+          !pendingConfigPayloads.has(conversationId);
+        if (isLatestEpoch) {
+          settingsDirtyIds.delete(conversationId);
         }
+        const turnsAlreadySyncedBefore =
+          Boolean(queued.initialConversation || sentInitial) || syncedJson.has(conversationId);
+        applyServerSummaryMeta(conversationId, summary, {
+          prePatchTurnsRef,
+          markSyncedIfClean: isLatestEpoch && turnsAlreadySyncedBefore,
+        });
       }
     })
     .finally(() => {
       if (configSyncInFlight.get(conversationId) === task) {
         configSyncInFlight.delete(conversationId);
       }
+      if (!pendingConfigPayloads.has(conversationId) && !pendingConfigTimers.has(conversationId)) {
+        resolveConfigWaiters(conversationId);
+      }
     });
   configSyncInFlight.set(conversationId, task);
   return task;
 }
 
+function commitConfigToServer(
+  conversationId: string,
+  payload: ConversationConfigPatchPayload,
+  options?: { immediate?: boolean },
+): Promise<void> {
+  const nextEpoch = (configEpoch.get(conversationId) ?? 0) + 1;
+  configEpoch.set(conversationId, nextEpoch);
+  configuredConversationIds.add(conversationId);
+  settingsDirtyIds.add(conversationId);
+  pendingConfigPayloads.set(
+    conversationId,
+    mergeConfigPayload(pendingConfigPayloads.get(conversationId), payload),
+  );
+  if (options?.immediate || typeof window === 'undefined') {
+    return dispatchQueuedConfig(conversationId);
+  }
+  const existingTimer = pendingConfigTimers.get(conversationId);
+  if (existingTimer !== undefined) {
+    window.clearTimeout(existingTimer);
+  }
+  return new Promise<void>((resolve) => {
+    const waiters = pendingConfigWaiters.get(conversationId) ?? [];
+    waiters.push(resolve);
+    pendingConfigWaiters.set(conversationId, waiters);
+    const handle = window.setTimeout(() => {
+      pendingConfigTimers.delete(conversationId);
+      void dispatchQueuedConfig(conversationId);
+    }, CONFIG_COALESCE_MS);
+    pendingConfigTimers.set(conversationId, handle);
+  });
+}
+
+export async function flushConfigSync(conversationId: string): Promise<void> {
+  const timer = pendingConfigTimers.get(conversationId);
+  if (timer !== undefined) {
+    window.clearTimeout(timer);
+    pendingConfigTimers.delete(conversationId);
+  }
+  if (pendingConfigPayloads.has(conversationId)) {
+    await dispatchQueuedConfig(conversationId);
+  } else {
+    await (configSyncInFlight.get(conversationId) ?? Promise.resolve());
+  }
+  resolveConfigWaiters(conversationId);
+}
+
 export function awaitConfigSync(conversationId: string): Promise<void> {
-  return configSyncInFlight.get(conversationId) ?? Promise.resolve();
+  return flushConfigSync(conversationId);
+}
+
+/**
+ * Push the current conversation state to the server now instead of waiting for
+ * the debounce. Used when a run ends (especially a user Stop) so the newest
+ * user turn and the partial assistant turn are already on disk before the UI
+ * state can be reloaded.
+ */
+export function flushServerSync(): Promise<void> {
+  flushPersist();
+  return runServerSync();
 }
 
 function mergeServerSettings(raw?: ChatSettings | null): ChatSettings {
@@ -680,9 +829,9 @@ function isTurnTombstoned(turnId: string): boolean {
 }
 
 
-const SYNC_DEBOUNCE_MS = 1500;
+const SYNC_DEBOUNCE_MS = 800;
 
-const SYNC_STEADY_CAP_MS = 5_000;
+const SYNC_STEADY_CAP_MS = 3_000;
 
 let syncCycleStreak = 0;
 
@@ -823,7 +972,7 @@ async function doServerSync(): Promise<void> {
     syncCycleStreak += 1;
     return;
   }
-  syncCycleStreak += 1;
+  syncCycleStreak = 0;
   syncDirty = false;
   for (const { conversationId, turnId } of batch.turnDeletions) {
     consumeTurnDeletions(conversationId, [turnId]);
@@ -862,17 +1011,6 @@ function localIsNewer(local: Conversation, summary: ConversationSummary): boolea
 
 function keepLocalBody(local: Conversation, summary: ConversationSummary): boolean {
   return localMatchesSummary(local, summary) || localIsNewer(local, summary);
-}
-
-
-function keepLocalFullBody(local: Conversation, fetched: Conversation): boolean {
-  if (local.updatedAt > fetched.updatedAt) return true;
-  if (local.updatedAt < fetched.updatedAt) return false;
-  const localRev = local.rev ?? null;
-  const fetchedRev = fetched.rev ?? null;
-  if (localRev !== null && fetchedRev !== null && localRev !== fetchedRev) return localRev > fetchedRev;
-  if (local.turns.length !== fetched.turns.length) return local.turns.length > fetched.turns.length;
-  return JSON.stringify(local) === JSON.stringify(fetched);
 }
 
 
@@ -927,7 +1065,12 @@ async function foldServerSummaries(
     }
     const editedAfterSend =
       sentJson.has(summary.id) && JSON.stringify(localEntry) !== sentJson.get(summary.id);
-    if (editedAfterSend || keepLocalBody(localEntry, summary)) {
+    const configPending =
+      settingsDirtyIds.has(summary.id) ||
+      configSyncInFlight.has(summary.id) ||
+      pendingConfigPayloads.has(summary.id) ||
+      pendingConfigTimers.has(summary.id);
+    if (live.has(summary.id) || configPending || editedAfterSend || keepLocalBody(localEntry, summary)) {
       const mergedLive = pickNewerLiveContext(
         localEntry.liveContext,
         summary.liveContext as LiveContextTelemetry | undefined,
@@ -980,7 +1123,7 @@ async function foldServerSummaries(
   const merged = livePhantoms.length > 0 ? [...livePhantoms, ...next] : next;
   const changed =
     merged.length !== local.length || merged.some((entry, index) => entry !== local[index]);
-  if (changed) useStore.getState().replaceConversations(merged);
+  if (changed) useStore.getState().replaceConversations(merged, { fromServerSync: true });
 }
 
 
@@ -1307,15 +1450,22 @@ export const useStore = create<AppState>((set, get) => ({
     storage.saveModel(nextModel);
     const conversation = get().activeConversation();
     if (conversation) {
+      const now = Date.now();
       const next = get().conversations.map((entry) =>
         entry.id === conversation.id
-          ? { ...entry, providerId, model: nextModel, rev: (entry.rev ?? 0) + 1 }
+          ? {
+              ...entry,
+              providerId,
+              model: nextModel,
+              rev: (entry.rev ?? 0) + 1,
+              updatedAt: Math.max(now, entry.updatedAt + 1),
+            }
           : entry,
       );
       settingsDirtyIds.add(conversation.id);
       set({ conversations: next });
       persist(next);
-      void commitConfigToServer(conversation.id, { providerId, model: nextModel });
+      void commitConfigToServer(conversation.id, { providerId, model: nextModel }, { immediate: true });
     }
   },
 
@@ -1947,15 +2097,21 @@ export const useStore = create<AppState>((set, get) => ({
     storage.saveModel(model);
     const conversation = get().activeConversation();
     if (conversation) {
+      const now = Date.now();
       const next = get().conversations.map((entry) =>
         entry.id === conversation.id
-          ? { ...entry, model, rev: (entry.rev ?? 0) + 1 }
+          ? {
+              ...entry,
+              model,
+              rev: (entry.rev ?? 0) + 1,
+              updatedAt: Math.max(now, entry.updatedAt + 1),
+            }
           : entry,
       );
       settingsDirtyIds.add(conversation.id);
       set({ conversations: next });
       persist(next);
-      void commitConfigToServer(conversation.id, { model });
+      void commitConfigToServer(conversation.id, { model }, { immediate: true });
     }
   },
 
@@ -2071,13 +2227,18 @@ export const useStore = create<AppState>((set, get) => ({
   setCompaction: (id, compaction) => {
     const next = get().conversations.map((conversation) =>
       conversation.id === id
-        ? { ...conversation, compaction, rev: (conversation.rev ?? 0) + 1 }
+        ? {
+            ...conversation,
+            compaction,
+            rev: (conversation.rev ?? 0) + 1,
+            updatedAt: Math.max(Date.now(), conversation.updatedAt + 1),
+          }
         : conversation,
     );
     settingsDirtyIds.add(id);
     set({ conversations: next });
     persist(next);
-    void commitConfigToServer(id, { compaction: compaction ?? null });
+    void commitConfigToServer(id, { hasCompaction: true, compaction: compaction ?? null });
   },
 
   deleteTurn: (conversationId, turnId) => {
@@ -2120,18 +2281,20 @@ export const useStore = create<AppState>((set, get) => ({
     // on every sync (the reported hapus→muncul-lagi bug).
     const next = get().conversations.map((entry) =>
       entry.id === conversationId
-        ? { ...entry, turns, rev: (entry.rev ?? 0) + 1 }
+        ? {
+            ...entry,
+            turns,
+            rev: (entry.rev ?? 0) + 1,
+            updatedAt: Math.max(Date.now(), entry.updatedAt + 1),
+          }
         : entry,
     );
     set({ conversations: next });
     persist(next);
-    // regenerate bug). syncedJson is cleared so the FIRST non-generating
     syncedTurnCount.set(conversationId, turns.length);
     syncedJson.delete(conversationId);
     get().setLiveContext(conversationId, null);
-    if (serverKnownIds.has(conversationId)) {
-      void patchConversationConfig(conversationId, { liveContext: null });
-    }
+    void runServerSync().then(() => get().recomputeContext(conversationId));
   },
 
   branchFromTurn: (conversationId, turnId) => {
@@ -2177,7 +2340,7 @@ export const useStore = create<AppState>((set, get) => ({
     storage.saveActiveId(null);
   },
 
-  replaceConversations: (conversations) => {
+  replaceConversations: (conversations, options) => {
     // "open a new chat, get thrown into the oldest one" bug: the phantom
     const current = get().activeId;
     const activeId =
@@ -2190,7 +2353,9 @@ export const useStore = create<AppState>((set, get) => ({
       activeId,
       ...(nextLive !== get().liveContext ? { liveContext: nextLive } : {}),
     });
-    persist(conversations);
+    if (!options?.fromServerSync) {
+      persist(conversations);
+    }
     storage.saveActiveId(activeId);
   },
 
@@ -2206,7 +2371,11 @@ export const useStore = create<AppState>((set, get) => ({
       if (!fullRaw || !current) return;
       if (current.turnsLoaded !== false) return;
       // never enter the render path (the stale-DOM ghosts bug).
-      const preserveLocalConfig = settingsDirtyIds.has(id) || configSyncInFlight.has(id);
+      const preserveLocalConfig =
+        settingsDirtyIds.has(id) ||
+        configSyncInFlight.has(id) ||
+        pendingConfigPayloads.has(id) ||
+        pendingConfigTimers.has(id);
       const mergedLive = pickNewerLiveContext(current.liveContext, fullRaw.liveContext);
       const full: Conversation = {
         ...fullRaw,
@@ -2244,13 +2413,16 @@ export const useStore = create<AppState>((set, get) => ({
     return load;
   },
 
-  adoptFetchedBody: (fetchedRaw) => {
+  adoptFetchedBody: (fetchedRaw, options) => {
     const fetchedClean = { ...fetchedRaw, turns: dedupeTurns(fetchedRaw.turns) };
     const current = get().conversations.find((conversation) => conversation.id === fetchedClean.id);
     if (!current) return;
-    if (keepLocalFullBody(current, fetchedClean)) return;
+    if (keepLocalFullBody(current, fetchedClean, Boolean(options?.preferServerLive))) return;
     const preserveLocalConfig =
-      settingsDirtyIds.has(fetchedClean.id) || configSyncInFlight.has(fetchedClean.id);
+      settingsDirtyIds.has(fetchedClean.id) ||
+      configSyncInFlight.has(fetchedClean.id) ||
+      pendingConfigPayloads.has(fetchedClean.id) ||
+      pendingConfigTimers.has(fetchedClean.id);
     const mergedLive = pickNewerLiveContext(current.liveContext, fetchedClean.liveContext);
     const fetched: Conversation = preserveLocalConfig
       ? {
@@ -2337,15 +2509,15 @@ export const useStore = create<AppState>((set, get) => ({
     persist(next);
   },
 
-  updateTurn: (conversationId, turnId, patch) => {
-    // dead turn (second half of the hapus→muncul-lagi bug).
+  updateTurn: (conversationId, turnId, patch, options) => {
     if (isTurnTombstoned(turnId)) return;
+    const syncNow = options?.syncNow === true;
     const next = get().conversations.map((conversation) =>
       conversation.id === conversationId
         ? {
             ...conversation,
-            // NOTE: `updatedAt` is intentionally NOT touched here. This fires
             rev: (conversation.rev ?? 0) + 1,
+            ...(syncNow ? { updatedAt: Math.max(Date.now(), conversation.updatedAt + 1) } : {}),
             turns: conversation.turns.map((turn) =>
               turn.id === turnId ? { ...turn, ...patch } : turn,
             ),
@@ -2354,13 +2526,19 @@ export const useStore = create<AppState>((set, get) => ({
     );
     set({ conversations: next });
     persist(next);
+    if (syncNow) {
+      void runServerSync().then(() => get().recomputeContext(conversationId));
+    }
   },
 
   trimReasoning: (conversationId) => {
     const conversation = get().conversations.find((entry) => entry.id === conversationId);
     if (!conversation) return 0;
-    const { turns, trimmed } = stripReasoning(conversation.turns);
+    const covered = allCoveredTurnIds(conversation.compaction);
+    const { turns, trimmed } = stripReasoning(conversation.turns, covered);
     if (trimmed === 0) return 0;
+    const nextRev = (conversation.rev ?? 0) + 1;
+    const nextUpdatedAt = Math.max(Date.now(), conversation.updatedAt + 1);
     const existingLive = get().liveContext[conversationId] ?? conversation.liveContext;
     const adjustedLive: LiveContextTelemetry | undefined =
       existingLive && existingLive.buckets && existingLive.buckets.reasoningTokens > 0
@@ -2376,7 +2554,7 @@ export const useStore = create<AppState>((set, get) => ({
                 reasoningTokens: 0,
                 totalTokens: nextTotal,
               },
-              at: Date.now(),
+              at: Math.max(Date.now(), existingLive.at + 1),
             };
           })()
         : existingLive;
@@ -2384,7 +2562,8 @@ export const useStore = create<AppState>((set, get) => ({
       entry.id === conversationId
         ? {
             ...entry,
-            rev: (entry.rev ?? 0) + 1,
+            rev: nextRev,
+            updatedAt: nextUpdatedAt,
             turns,
             ...(adjustedLive ? { liveContext: adjustedLive } : {}),
           }
@@ -2399,20 +2578,107 @@ export const useStore = create<AppState>((set, get) => ({
       ...(nextLiveMap !== get().liveContext ? { liveContext: nextLiveMap } : {}),
     });
     persist(next);
-    if (adjustedLive && adjustedLive !== existingLive && serverKnownIds.has(conversationId)) {
-      void patchConversationConfig(conversationId, { liveContext: adjustedLive });
-    }
+    const epoch = (trimEpoch.get(conversationId) ?? 0) + 1;
+    trimEpoch.set(conversationId, epoch);
+    void (configSyncInFlight.get(conversationId) ?? Promise.resolve())
+      .catch(() => undefined)
+      .then(() => runServerSync())
+      .catch(() => undefined)
+      .then(async () => {
+        const currentBeforeTrim = get().conversations.find((entry) => entry.id === conversationId);
+        const result = await trimConversationReasoningApi(conversationId, currentBeforeTrim);
+        if (!result) {
+          await get().recomputeContext(conversationId);
+          return;
+        }
+        serverKnownIds.add(result.summary.id);
+        syncedTurnCount.set(result.summary.id, result.summary.turnCount);
+        get().setLiveContext(conversationId, result.liveContext, true);
+        if (trimEpoch.get(conversationId) !== epoch) return;
+        let adopted: Conversation | undefined;
+        let canMarkSynced = false;
+        useStore.setState((prev) => ({
+          conversations: prev.conversations.map((entry) => {
+            if (entry.id !== conversationId) return entry;
+            const untouchedSinceTrim =
+              entry.rev === nextRev && entry.turns.length === result.conversation.turns.length;
+            canMarkSynced = untouchedSinceTrim;
+            adopted = {
+              ...entry,
+              ...(untouchedSinceTrim ? { turns: result.conversation.turns } : {}),
+              rev: untouchedSinceTrim
+                ? Math.max(entry.rev ?? 0, result.summary.rev ?? 0)
+                : Math.max(entry.rev ?? 0, (result.summary.rev ?? 0) + 1),
+              updatedAt: Math.max(entry.updatedAt, result.summary.updatedAt ?? 0),
+              liveContext: result.liveContext,
+            };
+            return adopted;
+          }),
+        }));
+        if (adopted && canMarkSynced) {
+          syncedJson.set(conversationId, JSON.stringify(adopted));
+        }
+      });
     return trimmed;
   },
 
+  recomputeContext: async (conversationId) => {
+    try {
+      await (configSyncInFlight.get(conversationId) ?? Promise.resolve());
+      await runServerSync();
+    } catch {
+    }
+    const latest = get().conversations.find((entry) => entry.id === conversationId);
+    if (!latest) return null;
+    const result = await recomputeConversationContextApi(
+      conversationId,
+      !serverKnownIds.has(conversationId) ? { initialConversation: latest } : undefined,
+    );
+    if (!result?.liveContext) return null;
+    if (result.summary) {
+      applyServerSummaryMeta(conversationId, {
+        ...result.summary,
+        liveContext: result.liveContext,
+      });
+    }
+    get().setLiveContext(conversationId, result.liveContext, true);
+    return result.liveContext;
+  },
+
+  adoptServerSummary: (summary) => {
+    applyServerSummaryMeta(summary.id, summary);
+  },
+
   patchConversation: (conversationId, patch) => {
+    const now = Date.now();
     const next = get().conversations.map((conversation) =>
       conversation.id === conversationId
-        ? { ...conversation, ...patch, rev: (conversation.rev ?? 0) + 1 }
+        ? {
+            ...conversation,
+            ...patch,
+            rev: (conversation.rev ?? 0) + 1,
+            updatedAt: Math.max(now, conversation.updatedAt + 1),
+          }
         : conversation,
     );
+    if (
+      'settings' in patch ||
+      'trust' in patch ||
+      'compaction' in patch ||
+      'providerId' in patch ||
+      'model' in patch
+    ) {
+      settingsDirtyIds.add(conversationId);
+    }
     set({ conversations: next });
     persist(next);
+    if ('trust' in patch) {
+      void commitConfigToServer(
+        conversationId,
+        { trust: patch.trust ?? null },
+        { immediate: true },
+      );
+    }
     // 2026-10 BUGFIX: "Move to workspace" dari pill TopBar dulu hanya mem-
     if (patch.workspaceId) {
       void get().setActiveAgentWorkspace(patch.workspaceId, conversationId).catch(() => {});
@@ -2452,10 +2718,16 @@ export const useStore = create<AppState>((set, get) => ({
       return;
     }
 
+    const now = Date.now();
     const nextSettings: ChatSettings = { ...conversation.settings, ...patch };
     const next = get().conversations.map((entry) =>
       entry.id === conversation.id
-        ? { ...entry, settings: nextSettings, rev: (entry.rev ?? 0) + 1 }
+        ? {
+            ...entry,
+            settings: nextSettings,
+            rev: (entry.rev ?? 0) + 1,
+            updatedAt: Math.max(now, entry.updatedAt + 1),
+          }
         : entry,
     );
     settingsDirtyIds.add(conversation.id);
@@ -2464,11 +2736,20 @@ export const useStore = create<AppState>((set, get) => ({
       pendingSettings: nextPending,
     });
     persist(next);
-    void commitConfigToServer(conversation.id, {
-      settings: nextSettings,
-      providerId: conversation.providerId,
-      model: conversation.model,
-    });
+    const hasHighFreqPatch =
+      'systemInstruction' in patch ||
+      'temperature' in patch ||
+      'topP' in patch ||
+      'maxOutputTokens' in patch;
+    void commitConfigToServer(
+      conversation.id,
+      {
+        settings: nextSettings,
+        providerId: conversation.providerId,
+        model: conversation.model,
+      },
+      { immediate: !hasHighFreqPatch },
+    );
 
     if ('webAccess' in patch) {
       void setWebAccessRemote(patch.webAccess === true, conversation.id);
@@ -2611,14 +2892,16 @@ export const useStore = create<AppState>((set, get) => ({
     set((state) => ({ noticeHistoryExpanded: !state.noticeHistoryExpanded })),
   clearNoticeHistory: () => set({ noticeHistory: [], noticeHistoryExpanded: false }),
   setCompacting: (id) => set({ compactingId: id }),
-  setLiveContext: (conversationId, telemetry) =>
+  setLiveContext: (conversationId, telemetry, force = false) =>
     set((state) => {
       const conv = state.conversations.find((entry) => entry.id === conversationId);
       const currentLive = state.liveContext[conversationId] ?? conv?.liveContext;
       const nextLiveMap = { ...state.liveContext };
       let resolved: LiveContextTelemetry | undefined;
       if (telemetry) {
-        resolved = pickNewerLiveContext(currentLive, telemetry) ?? telemetry;
+        resolved = force
+          ? telemetry
+          : (pickNewerLiveContext(currentLive, telemetry) ?? telemetry);
         nextLiveMap[conversationId] = resolved;
       } else {
         delete nextLiveMap[conversationId];
@@ -2639,10 +2922,10 @@ export const useStore = create<AppState>((set, get) => ({
       const current = state.liveContext[conversationId] ?? conv?.liveContext;
       if (!current) return {};
       const fallbackTotal =
-        current.promptTokens + current.completionTokens > 0
-          ? current.promptTokens + current.completionTokens
-          : (current.buckets?.totalTokens ?? 0) > 0
-            ? current.buckets!.totalTokens
+        (current.buckets?.totalTokens ?? 0) > 0
+          ? current.buckets!.totalTokens
+          : current.promptTokens + current.completionTokens > 0
+            ? current.promptTokens + current.completionTokens
             : current.liveContextTokens;
       const settled =
         typeof tokens === 'number' ? Math.max(0, tokens) : Math.max(0, fallbackTotal);

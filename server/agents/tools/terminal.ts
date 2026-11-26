@@ -8,6 +8,7 @@ import { toolByName } from './registry.js';
 import './registered.js';
 import { requestApproval } from '../permissions.js';
 import { formatRunOutcome, runShellCommand } from '../exec.js';
+import { runTrackedCommand } from './bg-task.js';
 import { auditToolCall } from '../audit.js';
 
 const GIT_ALWAYS_ASK = new Set(['clone', 'push', 'reset', 'clean', 'rebase']);
@@ -349,8 +350,12 @@ export async function runTool(args: Record<string, unknown>, ctx: AgentToolConte
     workspaceRoot: requireWorkspace(ctx).root,
     policy: 'workspace-write' as const,
   };
-  const outcome = await runShellCommand(rawCommand, {
+  // Registered in the shared process registry while it runs: the PROCESSES
+  // panel lists it and its Stop button kills the whole tree.
+  const outcome = await runTrackedCommand(rawCommand, {
     cwd: cwd.absolute,
+    cwdLabel: cwd.relative,
+    sessionId: ctx.sessionId,
     timeoutMs: timeoutSec ? timeoutSec * 1000 : undefined,
     signal: ctx.signal,
     sandbox: sandboxOptions,

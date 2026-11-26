@@ -68,16 +68,22 @@ function mistralWireMessage(
   canReason: boolean,
 ): Record<string, unknown> {
   const { reasoning_content: reasoningContent, content, ...rest } = message;
+  const safeContent =
+    content === null ||
+    content === undefined ||
+    (Array.isArray(content) && content.length === 0)
+      ? ''
+      : content;
 
-  if (message.role === 'assistant' && (content === null || typeof content === 'string')) {
+  if (message.role === 'assistant' && typeof safeContent === 'string') {
     const reasoning = typeof reasoningContent === 'string' ? reasoningContent : '';
     if (thinking || (canReason && reasoning.trim() !== '')) {
-      return { ...rest, content: toMistralChunks(content, reasoning) ?? content };
+      return { ...rest, content: toMistralChunks(safeContent || null, reasoning) ?? safeContent };
     }
-    return { ...rest, content };
+    return { ...rest, content: safeContent };
   }
 
-  return { ...rest, content };
+  return { ...rest, content: safeContent };
 }
 
 
@@ -101,6 +107,7 @@ export async function streamMistral(
     toolDefsChars: 0,
     messages,
     replayReasoning: thinking || canReason,
+    contextLimit: params.contextLimit,
   });
   const prepared: PreparedTools = await prepareTools(settings, (tools) =>
     tools.map((tool) => ({
@@ -164,6 +171,7 @@ export async function streamMistral(
     onEvent({ type: 'context_tools', chars: defsChars });
     meter.addToolChars(defsChars);
   }
+  meter.flush(onEvent);
 
   
   const usageAcc = createTurnUsageAccumulator();
@@ -182,7 +190,7 @@ export async function streamMistral(
 
   for (let iteration = 0; ; iteration += 1) {
     if (signal?.aborted) {
-      if (meter.hasUsage()) meter.flush(onEvent);
+      meter.flush(onEvent);
       flushUsage();
       onEvent({ type: 'done', finishReason: 'aborted' });
       return;
@@ -381,8 +389,8 @@ export async function streamMistral(
         meter.recordUsage(sawUsage);
         usageAcc.record(sawUsage);
         onEvent({ type: 'context_telemetry', ...guard.telemetry() });
-        meter.flush(onEvent);
       }
+      meter.flush(onEvent);
       flushUsage();
       onEvent({ type: 'done', finishReason: forcedStop ?? (finishReason ?? 'stop') });
       return;
@@ -423,13 +431,13 @@ export async function streamMistral(
       role: 'assistant',
       content:
         thinking || assistantReasoning !== ''
-          ? toMistralChunks(text || null, turnReasoning || null) ?? null
-          : text,
+          ? toMistralChunks(text || null, turnReasoning || null) ?? (text || '')
+          : text || '',
       ...(toolRequests.length > 0 ? { tool_calls: toolRequests } : {}),
     });
 
     if (signal?.aborted) {
-      if (meter.hasUsage()) meter.flush(onEvent);
+      meter.flush(onEvent);
       flushUsage();
       onEvent({ type: 'done', finishReason: 'aborted' });
       return;
@@ -493,7 +501,7 @@ export async function streamMistral(
               );
               if (result && result.type === 'tool_result' && result.ok) {
                 choiceMade = true;
-                if (meter.hasUsage()) meter.flush(onEvent);
+                meter.flush(onEvent);
                 flushUsage();
                 onEvent({ type: 'done', finishReason: 'harness_stopped' });
                 return;
@@ -571,7 +579,7 @@ export async function streamMistral(
       return;
     }
     } catch (error) {
-      if (meter.hasUsage()) meter.flush(onEvent);
+      meter.flush(onEvent);
       flushUsage();
       throw error;
     } finally {

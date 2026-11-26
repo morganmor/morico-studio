@@ -98,13 +98,21 @@ export async function streamOpenAiCompatible(
   const imageCapable = await imageCapableFor(params.model, params.providerId, params.capability);
   
   const videoCapable = params.capability?.videoIn === true;
+  const canReason =
+    params.capability && params.capability.source === 'user'
+      ? params.capability.reasoning
+      : Boolean(params.capability?.reasoning) || modelReasons(model, params.providerId);
   
-  const thinkingOn = thinkingActive(params.settings.thinkingLevel, model, params.providerId);
+  const thinkingOn =
+    thinkingActive(params.settings.thinkingLevel, model, params.providerId) ||
+    (Boolean(settings.thinkingLevel && settings.thinkingLevel !== 'off') && canReason);
   
   const replayReasoning =
-    thinkingOn || (prepared.count > 0 && modelReasons(model, params.providerId));
+    thinkingOn || (prepared.count > 0 && canReason);
   
-  const requiresReasoningContent = replaysReasoningContent(model, params.providerId, baseUrl);
+  const requiresReasoningContent =
+    replaysReasoningContent(model, params.providerId, baseUrl) ||
+    (canReason && /deepseek|dpsk/i.test(`${params.providerId ?? ''} ${model} ${baseUrl ?? ''}`));
 
   const meter: ContextMeter = createContextMeter({
     systemInstruction,
@@ -112,6 +120,7 @@ export async function streamOpenAiCompatible(
     toolDefsChars: 0,
     messages,
     replayReasoning,
+    contextLimit: params.contextLimit,
   });
   
   const omitSampling = thinkingSuppressesSampling(
@@ -122,15 +131,22 @@ export async function streamOpenAiCompatible(
   );
   const toWireMessage = (message: ChatMessage): Record<string, unknown> => {
     const { reasoning_content: reasoningContent, ...rest } = message;
+    const normalizedContent =
+      rest.content === null ||
+      rest.content === undefined ||
+      (Array.isArray(rest.content) && rest.content.length === 0)
+        ? ''
+        : rest.content;
+    const safeRest = { ...rest, content: normalizedContent };
     const stored =
       typeof reasoningContent === 'string' && reasoningContent.trim() ? reasoningContent : null;
     const withReasoning =
       replayReasoning && stored !== null
-        ? { ...rest, reasoning_content: stored }
+        ? { ...safeRest, reasoning_content: stored }
         : message.role === 'assistant' && requiresReasoningContent
           ?
-            { ...rest, reasoning_content: '' }
-          : rest;
+            { ...safeRest, reasoning_content: '' }
+          : safeRest;
     if (imageCapable && videoCapable) return { ...withReasoning };
     if (!Array.isArray(withReasoning.content)) return { ...withReasoning };
     
@@ -169,6 +185,7 @@ export async function streamOpenAiCompatible(
     onEvent({ type: 'context_tools', chars: defsChars });
     meter.addToolChars(defsChars);
   }
+  meter.flush(onEvent);
 
   
   const usageAcc = createTurnUsageAccumulator();
@@ -187,7 +204,7 @@ export async function streamOpenAiCompatible(
 
   for (let iteration = 0; ; iteration += 1) {
     if (signal?.aborted) {
-      if (meter.hasUsage()) meter.flush(onEvent);
+      meter.flush(onEvent);
       flushUsage();
       onEvent({ type: 'done', finishReason: 'aborted' });
       return;
@@ -332,7 +349,11 @@ export async function streamOpenAiCompatible(
             argsScrub.set(index, argScrub);
           }
           const scrubbed = scrubThinkingFragment(argsFragment, argScrub);
-          if (scrubbed.text) pending.arguments += scrubbed.text;
+          if (scrubbed.text) {
+            pending.arguments += scrubbed.text;
+            meter.addStreamingToolChars(scrubbed.text.length);
+            meter.maybeEmit(onEvent);
+          }
         }
         callsByIndex.set(index, pending);
         const isFirst = !buildTracker.sawAnyFragment;
@@ -406,8 +427,8 @@ export async function streamOpenAiCompatible(
         meter.recordUsage(sawUsage);
         usageAcc.record(sawUsage);
         onEvent({ type: 'context_telemetry', ...guard.telemetry() });
-        meter.flush(onEvent);
       }
+      meter.flush(onEvent);
       flushUsage();
       onEvent({ type: 'done', finishReason: forcedStop ?? (finishReason ?? 'stop') });
       return;
@@ -446,13 +467,13 @@ export async function streamOpenAiCompatible(
     
     convo.push({
       role: 'assistant',
-      ...(text ? { content: text } : { content: null }),
+      content: text || '',
       ...(toolRequests.length > 0 ? { tool_calls: toolRequests } : {}),
       ...(assistantReasoning !== undefined ? { reasoning_content: assistantReasoning } : {}),
     });
 
     if (signal?.aborted) {
-      if (meter.hasUsage()) meter.flush(onEvent);
+      meter.flush(onEvent);
       flushUsage();
       onEvent({ type: 'done', finishReason: 'aborted' });
       return;
@@ -516,7 +537,7 @@ export async function streamOpenAiCompatible(
               );
               if (result && result.type === 'tool_result' && result.ok) {
                 choiceMade = true;
-                if (meter.hasUsage()) meter.flush(onEvent);
+                meter.flush(onEvent);
                 flushUsage();
                 onEvent({ type: 'done', finishReason: 'harness_stopped' });
                 return;
@@ -594,7 +615,7 @@ export async function streamOpenAiCompatible(
       return;
     }
     } catch (error) {
-      if (meter.hasUsage()) meter.flush(onEvent);
+      meter.flush(onEvent);
       flushUsage();
       throw error;
     } finally {

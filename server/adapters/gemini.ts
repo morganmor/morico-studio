@@ -25,6 +25,7 @@ import {
   type LoopStopReason,
 } from '../mcp/loop.js';
 import { createContextMeter, createTurnUsageAccumulator, type ContextMeter, type RoundUsageInput } from '../mcp/contextMeter.js';
+import { ToolBuildTracker } from './toolCallProgress.js';
 import { geminiToolName, toGeminiDeclaration, toGeminiDeclarationLegacy } from './geminiSchema.js';
 
 
@@ -130,6 +131,7 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
     systemSegments: params.harnessInjections.map((injection) => injection.content),
     toolDefsChars: 0,
     messages,
+    contextLimit: params.contextLimit,
   });
 
   
@@ -210,6 +212,7 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
     onEvent({ type: 'context_tools', chars: defsChars });
     meter.addToolChars(defsChars);
   }
+  meter.flush(onEvent);
 
   
   const usageAcc = createTurnUsageAccumulator();
@@ -228,7 +231,7 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
 
   for (;;) {
     if (signal?.aborted) {
-      if (meter.hasUsage()) meter.flush(onEvent);
+      meter.flush(onEvent);
       flushUsage();
       onEvent({ type: 'done', finishReason: 'aborted' });
       return;
@@ -330,6 +333,7 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
     const contentScrub = createThinkingScrubState();
     
     const nativeScrub = createThinkingScrubState('native');
+    const buildTracker = new ToolBuildTracker();
 
     for await (const payload of iterateSse(response.body, () => streamIdle.reset())) {
       let chunk: GeminiChunk;
@@ -355,12 +359,16 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
           reasoningBlocks.end();
           const declared = coerceText(part.functionCall.name) ?? part.functionCall.name;
           const name = declToWire.get(declared) ?? declared;
+          const callIndex = calls.length;
+          const argsObj = part.functionCall.args ?? {};
           calls.push({
-            id: part.functionCall.id ?? `${name}_${calls.length}`,
+            id: part.functionCall.id ?? `${name}_${callIndex}`,
             name,
-            args: part.functionCall.args ?? {},
+            args: argsObj,
             ...(part.thoughtSignature ? { signature: part.thoughtSignature } : {}),
           });
+          buildTracker.ingest(callIndex, name, Object.keys(argsObj).length > 0 ? JSON.stringify(argsObj) : '');
+          buildTracker.maybeEmit(onEvent, true);
           continue;
         }
         if (part.text === undefined) continue;
@@ -433,8 +441,8 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
         meter.recordUsage(roundUsage);
         usageAcc.record(roundUsage);
         onEvent({ type: 'context_telemetry', ...guard.telemetry() });
-        meter.flush(onEvent);
       }
+      meter.flush(onEvent);
       flushUsage();
       onEvent({ type: 'done', finishReason: forcedStop ?? (finishReason ?? 'stop') });
       return;
@@ -455,7 +463,7 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
     convo.push({ role: 'model', parts: modelParts });
 
     if (signal?.aborted) {
-      if (meter.hasUsage()) meter.flush(onEvent);
+      meter.flush(onEvent);
       flushUsage();
       onEvent({ type: 'done', finishReason: 'aborted' });
       return;
@@ -496,7 +504,7 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
               );
               if (result && result.type === 'tool_result' && result.ok) {
                 choiceMade = true;
-                if (meter.hasUsage()) meter.flush(onEvent);
+                meter.flush(onEvent);
                 flushUsage();
                 onEvent({ type: 'done', finishReason: 'harness_stopped' });
                 return;
@@ -587,7 +595,7 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
       return;
     }
     } catch (error) {
-      if (meter.hasUsage()) meter.flush(onEvent);
+      meter.flush(onEvent);
       flushUsage();
       throw error;
     } finally {

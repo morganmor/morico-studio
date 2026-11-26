@@ -3,7 +3,15 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { morikoHome } from '../../paths.js';
 import { assertAllowedTarget } from '../spatial-runtime.js';
-import { getSharedBrowser } from './engine.js';
+import { getBrowserIdentity, getSharedBrowser } from './engine.js';
+import {
+  STEALTH_INIT_SCRIPT,
+  applyStealthToPage,
+  readStorageStateFile,
+  storageStateFileFor,
+  writeStorageStateFile,
+  type UserAgentOverride,
+} from './stealth.js';
 import { TAB_CAPTURE_SCRIPT } from './tab-capture.js';
 
 type BrowserContext = import('playwright-core').BrowserContext;
@@ -14,6 +22,21 @@ export const WS_OPEN = 1;
 export const DEFAULT_BROWSER_SESSION = 'default';
 export const DEFAULT_VIEWPORT = { width: 1280, height: 720 } as const;
 export const BROWSER_VIEWPORT = DEFAULT_VIEWPORT;
+
+/** Human-paced pointer forwarding while the user drives the takeover panel. */
+const TAKEOVER_MOVE_INTERVAL_MS = 48;
+const TAKEOVER_MOVE_STEPS_MIN = 6;
+const TAKEOVER_MOVE_STEPS_MAX = 12;
+const TAKEOVER_HOLD_MIN_MS = 45;
+const TAKEOVER_HOLD_MAX_MS = 85;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function takeoverHoldMs(): number {
+  return TAKEOVER_HOLD_MIN_MS + Math.floor(Math.random() * (TAKEOVER_HOLD_MAX_MS - TAKEOVER_HOLD_MIN_MS + 1));
+}
 
 export function normalizeSessionId(sessionId?: string): string {
   if (typeof sessionId !== 'string') return DEFAULT_BROWSER_SESSION;
@@ -142,6 +165,8 @@ interface SessionState {
   moveLoopActive: boolean;
   pendingScroll: { deltaX: number; deltaY: number } | null;
   scrollLoopActive: boolean;
+  uaOverride: UserAgentOverride | null;
+  mouseDownAt: Map<'left' | 'right' | 'middle', number>;
 }
 
 function matchHostGlob(host: string, pattern: string): boolean {
@@ -214,6 +239,8 @@ class BrowserManager {
         moveLoopActive: false,
         pendingScroll: null,
         scrollLoopActive: false,
+        uaOverride: null,
+        mouseDownAt: new Map(),
       };
       this.sessions.set(sid, state);
     }
@@ -389,13 +416,20 @@ class BrowserManager {
 
     s.ensuring = (async () => {
       const browser = await getSharedBrowser();
+      // Restore the persisted profile so a Cloudflare clearance earned once is
+      // reused on later sessions instead of starting from an empty cookie jar.
+      const restored = readStorageStateFile(this.storageStateFile(s.sessionId));
       const context = await browser.newContext({
         viewport: { ...s.viewport },
         deviceScaleFactor: 1,
         acceptDownloads: true,
+        locale: 'en-US',
+        ...(restored ? { storageState: restored } : {}),
       });
 
       s.context = context;
+      s.uaOverride = getBrowserIdentity()?.ua ?? null;
+      await context.addInitScript(STEALTH_INIT_SCRIPT).catch(() => undefined);
       s.tabs.clear();
       s.activeTabId = '';
       s.nextTabNumber = 1;
@@ -453,6 +487,7 @@ class BrowserManager {
 
   private async registerTabPage(s: SessionState, page: Page, activate: boolean): Promise<BrowserTab> {
     s.knownPages.add(page);
+    if (s.context) await applyStealthToPage(s.context, page, s.uaOverride);
     const id = `tab-${s.nextTabNumber}`;
     s.nextTabNumber += 1;
     const tab: BrowserTab = { id, page, loading: false };
@@ -554,6 +589,7 @@ class BrowserManager {
     s.internalPageCreates += 1;
     try {
       const page = await session.context.newPage();
+      await applyStealthToPage(session.context, page, s.uaOverride);
       await page.setViewportSize(s.viewport).catch(() => undefined);
       return page;
     } finally {
@@ -747,6 +783,7 @@ class BrowserManager {
     const markIdle = () => {
       if (!tab.loading) return;
       tab.loading = false;
+      this.schedulePersistStorage(s);
       this.notifyTabsChanged(s.sessionId);
       if (s.activeTabId === tab.id) {
         this.broadcast({ type: 'nav-state', loading: false, url: page.url() }, s.sessionId);
@@ -759,6 +796,7 @@ class BrowserManager {
 
     page.on('framenavigated', (frame) => {
       if (frame !== page.mainFrame()) return;
+      this.schedulePersistStorage(s);
       this.notifyTabsChanged(s.sessionId);
       if (s.activeTabId === tab.id) {
         this.broadcast({ type: 'nav-state', loading: tab.loading, url: page.url() }, s.sessionId);
@@ -1169,6 +1207,8 @@ class BrowserManager {
     s.activeTabId = '';
     s.cursor.visible = false;
     s.mouseButtonsDown.clear();
+    s.mouseDownAt.clear();
+    s.uaOverride = null;
     s.pendingMove = null;
     s.pendingScroll = null;
     s.domCache.clear();
@@ -1192,6 +1232,7 @@ class BrowserManager {
       await this.stopTransportSession(sid).catch(() => undefined);
     }
     const ctx = s.context;
+    if (ctx) await this.persistStorage(s);
     this.cleanupSessionContext(s);
     if (ctx) {
       await ctx.close().catch(() => undefined);
@@ -1456,6 +1497,8 @@ class BrowserManager {
     s.takeoverActive = false;
     s.takeoverBy = '';
     s.handoverMessage = '';
+    // Clearance cookies are usually minted during takeover — flush them now.
+    void this.persistStorage(s);
     this.broadcast({ type: 'statusChange', mode: 'agent', message: '' }, s.sessionId);
   }
 
@@ -1487,7 +1530,49 @@ class BrowserManager {
     );
   }
 
-  private enqueueInput(s: SessionState, fn: () => Promise<void>): Promise<void> {
+  private storageTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+  private storageStateFile(sessionId: string): string {
+    return storageStateFileFor(browserProfileDir(), sessionId);
+  }
+
+  /** Snapshot cookies + localStorage for the session's persistent profile. */
+  private async persistStorage(s: SessionState): Promise<void> {
+    const context = s.context;
+    if (!context) return;
+    try {
+      const state = await context.storageState();
+      writeStorageStateFile(this.storageStateFile(s.sessionId), state);
+    } catch {
+      // Context already closed — the previous debounced snapshot is still valid.
+    }
+  }
+
+  /** Debounced profile save triggered by page loads and navigations. */
+  private schedulePersistStorage(s: SessionState, delayMs = 1200): void {
+    if (!s.context) return;
+    const existing = this.storageTimers.get(s.sessionId);
+    if (existing) clearTimeout(existing);
+    const timer = setTimeout(() => {
+      this.storageTimers.delete(s.sessionId);
+      void this.persistStorage(s);
+    }, delayMs);
+    timer.unref?.();
+    this.storageTimers.set(s.sessionId, timer);
+  }
+
+  /** Flushes the persistent browser profile immediately (takeover end, shutdown, tests). */
+  async flushStorageState(sessionId?: string): Promise<void> {
+    const s = this.getOrCreateState(sessionId);
+    const timer = this.storageTimers.get(s.sessionId);
+    if (timer) {
+      clearTimeout(timer);
+      this.storageTimers.delete(s.sessionId);
+    }
+    await this.persistStorage(s);
+  }
+
+  private async enqueueInput(s: SessionState, fn: () => Promise<void>): Promise<void> {
     const next = s.inputChain.then(fn, fn);
     s.inputChain = next.catch(() => undefined);
     return next;
@@ -1513,12 +1598,28 @@ class BrowserManager {
           s.pendingMove = null;
           const page = await this.getActivePage(s.sessionId).catch(() => null);
           if (!page || page.isClosed()) break;
-          await page.mouse.move(target.x, target.y).catch(() => undefined);
+          s.cursor = { x: target.x, y: target.y, visible: true };
+          await page.mouse.move(target.x, target.y, { steps: 2 }).catch(() => undefined);
+          // Pace the stream to human speed (40–60ms) so Turnstile sees a real
+          // trajectory instead of a single teleporting pointer event.
+          if (s.pendingMove) await sleep(TAKEOVER_MOVE_INTERVAL_MS);
         }
       } finally {
         s.moveLoopActive = false;
       }
     })();
+  }
+
+  /**
+   * Glides the virtual pointer along an interpolated path (6–12 steps) — a
+   * single instantaneous jump is the main Turnstile mousemove heuristic.
+   */
+  private async glideCursor(page: Page, x: number, y: number): Promise<void> {
+    if (page.isClosed()) return;
+    const steps =
+      TAKEOVER_MOVE_STEPS_MIN +
+      Math.floor(Math.random() * (TAKEOVER_MOVE_STEPS_MAX - TAKEOVER_MOVE_STEPS_MIN + 1));
+    await page.mouse.move(x, y, { steps }).catch(() => undefined);
   }
 
   forwardMouseDown(x: number, y: number, button: 'left' | 'right' | 'middle' = 'left', sessionId?: string): Promise<void> {
@@ -1529,9 +1630,13 @@ class BrowserManager {
     s.pendingMove = null;
     return this.enqueueInput(s, async () => {
       const page = await this.getActivePage(s.sessionId);
-      await page.mouse.move(cx, cy);
+      await this.glideCursor(page, cx, cy);
+      await sleep(20 + Math.random() * 35);
       await page.mouse.down({ button });
       s.mouseButtonsDown.add(button);
+      s.mouseDownAt.set(button, Date.now());
+      s.cursor = { x: cx, y: cy, visible: true };
+      s.userCursor = { x: cx, y: cy, visible: true };
       this.pushRecordedStep(s, { type: 'click', x: cx, y: cy, button });
     });
   }
@@ -1544,9 +1649,20 @@ class BrowserManager {
     s.pendingMove = null;
     return this.enqueueInput(s, async () => {
       const page = await this.getActivePage(s.sessionId);
-      await page.mouse.move(cx, cy);
+      const downAt = s.mouseDownAt.get(button);
+      // Hold the button for a human 45–85ms; an instant down/up pair is flagged.
+      if (downAt) {
+        const remaining = takeoverHoldMs() - (Date.now() - downAt);
+        if (remaining > 0) await sleep(remaining);
+      }
+      if (Math.abs(cx - s.cursor.x) > 1 || Math.abs(cy - s.cursor.y) > 1) {
+        await this.glideCursor(page, cx, cy);
+      }
       await page.mouse.up({ button });
       s.mouseButtonsDown.delete(button);
+      s.mouseDownAt.delete(button);
+      s.cursor = { x: cx, y: cy, visible: true };
+      s.userCursor = { x: cx, y: cy, visible: true };
     });
   }
 
@@ -1560,10 +1676,17 @@ class BrowserManager {
     if (!s.takeoverActive) return;
     const cx = Math.max(0, Math.min(s.viewport.width, x));
     const cy = Math.max(0, Math.min(s.viewport.height, y));
+    s.pendingMove = null;
     return this.enqueueInput(s, async () => {
       const page = await this.getActivePage(s.sessionId);
-      await page.mouse.move(cx, cy);
-      await page.mouse.click(cx, cy, { button });
+      await this.glideCursor(page, cx, cy);
+      await sleep(15 + Math.random() * 30);
+      await page.mouse.down({ button });
+      await sleep(takeoverHoldMs());
+      await page.mouse.up({ button });
+      s.mouseButtonsDown.delete(button);
+      s.cursor = { x: cx, y: cy, visible: true };
+      s.userCursor = { x: cx, y: cy, visible: true };
       this.pushRecordedStep(s, { type: 'click', x: cx, y: cy, button });
     });
   }

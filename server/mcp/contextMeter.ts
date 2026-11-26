@@ -1,6 +1,7 @@
 
 import {
   CALL_FRAME_CHAR_WEIGHT,
+  CHARS_PER_TOKEN,
   MESSAGE_FRAME_TOKENS,
   apportionBuckets,
   measureMessageWeights,
@@ -11,7 +12,7 @@ import {
 import type { ContextBucketsSnapshot, StreamEvent } from '../contracts.js';
 
 
-const EMIT_INTERVAL_MS = 1_000;
+const EMIT_INTERVAL_MS = 250;
 
 export interface RoundUsageInput {
   promptTokens?: number;
@@ -34,6 +35,8 @@ export interface ContextMeter {
   addOutputChars(chars: number): void;
   
   addReasoningChars(chars: number): void;
+  
+  addStreamingToolChars(chars: number): void;
   
   addCompletionToolChars(chars: number): void;
   
@@ -60,9 +63,8 @@ export function createContextMeter(input: {
   toolDefsChars: number;
   messages: PriceMessage[];
   replayReasoning?: boolean;
+  contextLimit?: number | null;
 }): ContextMeter {
-  // Structural char-equivalent weights used strictly as proportional shares inside
-  // provider-authoritative promptTokens and completionTokens; never emitted independently.
   let systemWeight = (input.systemInstruction ?? '').length;
   for (const segment of input.systemSegments ?? []) systemWeight += segment.length;
 
@@ -82,25 +84,71 @@ export function createContextMeter(input: {
 
   const totals: BucketTotals = { system: 0, tools: 0, input: 0, output: 0, reasoning: 0, total: 0 };
   let hasProviderUsage = false;
+  let usageCoversCurrentRound = false;
   let pendingOutputChars = 0;
   let pendingReasoningChars = 0;
+  let streamingToolChars = 0;
   let pendingCompletionToolChars = 0;
+  let toolsDeltaSinceUsage = 0;
+  let inputDeltaSinceUsage = 0;
+  let lastRoundReasoningTokens = 0;
+  let droppedRoundReasoningTokens = 0;
   let lastEmit = 0;
 
-  const toBucketsSnapshot = (): ContextBucketsSnapshot => ({
-    systemTokens: totals.system,
-    toolsTokens: totals.tools,
-    inputTokens: totals.input,
-    outputTokens: totals.output,
-    reasoningTokens: totals.reasoning,
-    totalTokens: totals.total,
-  });
+  const estTokens = (chars: number): number => (chars > 0 ? Math.ceil(chars / CHARS_PER_TOKEN) : 0);
+
+  const toBucketsSnapshot = (): ContextBucketsSnapshot => {
+    if (!hasProviderUsage) {
+      const systemTokens = estTokens(systemWeight);
+      const toolsTokens = estTokens(toolsWeight + Math.max(streamingToolChars, pendingCompletionToolChars));
+      const inputTokens = estTokens(inputWeight);
+      const outputTokens = estTokens(historyOutputWeight + pendingOutputChars);
+      const reasoningTokens = estTokens(historyReasoningWeight + pendingReasoningChars);
+      return {
+        systemTokens,
+        toolsTokens,
+        inputTokens,
+        outputTokens,
+        reasoningTokens,
+        totalTokens: systemTokens + toolsTokens + inputTokens + outputTokens + reasoningTokens,
+      };
+    }
+    if (usageCoversCurrentRound) {
+      return {
+        systemTokens: totals.system,
+        toolsTokens: totals.tools,
+        inputTokens: totals.input,
+        outputTokens: totals.output,
+        reasoningTokens: totals.reasoning,
+        totalTokens: totals.total,
+      };
+    }
+    const systemTokens = totals.system;
+    const toolsTokens =
+      totals.tools +
+      estTokens(toolsDeltaSinceUsage + Math.max(streamingToolChars, pendingCompletionToolChars));
+    const inputTokens = totals.input + estTokens(inputDeltaSinceUsage);
+    const outputTokens = totals.output + estTokens(pendingOutputChars);
+    const reasoningTokens =
+      Math.max(0, totals.reasoning - droppedRoundReasoningTokens) + estTokens(pendingReasoningChars);
+    return {
+      systemTokens,
+      toolsTokens,
+      inputTokens,
+      outputTokens,
+      reasoningTokens,
+      totalTokens: systemTokens + toolsTokens + inputTokens + outputTokens + reasoningTokens,
+    };
+  };
 
   const emit = (onEvent: (event: StreamEvent) => void): void => {
-    if (!hasProviderUsage) return;
+    const snap = toBucketsSnapshot();
     onEvent({
       type: 'context_live',
-      ...toBucketsSnapshot(),
+      ...snap,
+      ...(typeof input.contextLimit === 'number' && input.contextLimit > 0
+        ? { contextLimit: input.contextLimit }
+        : {}),
     });
     lastEmit = Date.now();
   };
@@ -110,19 +158,28 @@ export function createContextMeter(input: {
       systemWeight += (text ?? '').length;
     },
     repriceToolMessages(count) {
-      toolsWeight += Math.max(0, count) * CALL_FRAME_CHAR_WEIGHT;
+      const delta = Math.max(0, count) * CALL_FRAME_CHAR_WEIGHT;
+      toolsWeight += delta;
+      if (hasProviderUsage) toolsDeltaSinceUsage += delta;
     },
     addToolChars(chars) {
-      toolsWeight += Math.max(0, chars);
+      const delta = Math.max(0, chars);
+      toolsWeight += delta;
+      if (hasProviderUsage) toolsDeltaSinceUsage += delta;
     },
     addInputChars(chars) {
-      inputWeight += Math.max(0, chars);
+      const delta = Math.max(0, chars);
+      inputWeight += delta;
+      if (hasProviderUsage) inputDeltaSinceUsage += delta;
     },
     addOutputChars(chars) {
       pendingOutputChars += Math.max(0, chars);
     },
     addReasoningChars(chars) {
       pendingReasoningChars += Math.max(0, chars);
+    },
+    addStreamingToolChars(chars) {
+      streamingToolChars += Math.max(0, chars);
     },
     addCompletionToolChars(chars) {
       pendingCompletionToolChars += Math.max(0, chars);
@@ -135,6 +192,10 @@ export function createContextMeter(input: {
       if (providerPrompt === 0 && providerCompletion === 0) return;
 
       hasProviderUsage = true;
+      usageCoversCurrentRound = true;
+      toolsDeltaSinceUsage = 0;
+      inputDeltaSinceUsage = 0;
+      droppedRoundReasoningTokens = 0;
 
       const promptShares = apportionBuckets(
         providerPrompt,
@@ -151,13 +212,14 @@ export function createContextMeter(input: {
       let roundReasoning = 0;
       let roundOutput = 0;
       let roundTools = 0;
+      const effToolChars = Math.max(streamingToolChars, pendingCompletionToolChars);
       if (providerReasoning > 0) {
         roundReasoning = Math.min(providerCompletion, providerReasoning);
         const remainder = Math.max(0, providerCompletion - roundReasoning);
         const remShares = apportionBuckets(
           remainder,
-          { output: pendingOutputChars, tools: pendingCompletionToolChars },
-          pendingCompletionToolChars > 0 && pendingOutputChars === 0 ? 'tools' : 'output',
+          { output: pendingOutputChars, tools: effToolChars },
+          effToolChars > 0 && pendingOutputChars === 0 ? 'tools' : 'output',
         );
         roundOutput = remShares.output;
         roundTools = remShares.tools;
@@ -167,9 +229,9 @@ export function createContextMeter(input: {
           {
             output: pendingOutputChars,
             reasoning: pendingReasoningChars,
-            tools: pendingCompletionToolChars,
+            tools: effToolChars,
           },
-          pendingCompletionToolChars > 0 && pendingOutputChars === 0 && pendingReasoningChars === 0
+          effToolChars > 0 && pendingOutputChars === 0 && pendingReasoningChars === 0
             ? 'tools'
             : 'output',
         );
@@ -184,20 +246,26 @@ export function createContextMeter(input: {
       totals.output = promptShares.output + roundOutput;
       totals.reasoning = promptShares.reasoning + roundReasoning;
       totals.total = sumTotals(totals);
+      lastRoundReasoningTokens = roundReasoning;
     },
     advanceRound(options) {
       historyOutputWeight += pendingOutputChars;
-      toolsWeight += pendingCompletionToolChars;
+      toolsWeight += Math.max(streamingToolChars, pendingCompletionToolChars);
       if (options?.keepReasoning) historyReasoningWeight += pendingReasoningChars;
+      else if (hasProviderUsage && lastRoundReasoningTokens > 0) {
+        droppedRoundReasoningTokens += lastRoundReasoningTokens;
+      }
+      lastRoundReasoningTokens = 0;
       pendingOutputChars = 0;
       pendingReasoningChars = 0;
+      streamingToolChars = 0;
       pendingCompletionToolChars = 0;
+      usageCoversCurrentRound = false;
     },
     hasUsage() {
       return hasProviderUsage;
     },
     maybeEmit(onEvent) {
-      if (!hasProviderUsage) return;
       const now = Date.now();
       if (now - lastEmit >= EMIT_INTERVAL_MS) emit(onEvent);
     },
@@ -205,14 +273,15 @@ export function createContextMeter(input: {
       emit(onEvent);
     },
     snapshot() {
+      const snap = toBucketsSnapshot();
       return {
-        system: totals.system,
-        tools: totals.tools,
-        input: totals.input,
-        output: totals.output,
-        reasoning: totals.reasoning,
-        total: totals.total,
-        liveContextTokens: totals.total,
+        system: snap.systemTokens,
+        tools: snap.toolsTokens,
+        input: snap.inputTokens,
+        output: snap.outputTokens,
+        reasoning: snap.reasoningTokens,
+        total: snap.totalTokens,
+        liveContextTokens: snap.totalTokens,
       };
     },
     snapshotBuckets() {

@@ -15,6 +15,7 @@ AGENTS.md
 .data-test/
 
 # Tool caches kept inside the workspace
+.tipolink/
 .npm-cache/
 .pnpm-store/
 .pnpm-state/

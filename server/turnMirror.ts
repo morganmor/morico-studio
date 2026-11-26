@@ -4,7 +4,7 @@ import { applyTurnPatches, getStoredConversation, setStoredLiveContext } from '.
 import { recordUsage } from './usageLedger.js';
 
 
-export const MIRROR_FLUSH_MS = 1_500;
+export const MIRROR_FLUSH_MS = 400;
 
 export interface MirrorLiveContext {
   promptTokens: number;
@@ -203,7 +203,7 @@ export function applyMirrorEvent(
         totalTokens: event.totalTokens ?? 0,
       };
       const prev = state.liveContext;
-      const limit = prev?.contextLimit ?? null;
+      const limit = event.contextLimit ?? prev?.contextLimit ?? null;
       state.liveContext = {
         promptTokens: prev?.promptTokens ?? 0,
         completionTokens: prev?.completionTokens ?? 0,
@@ -237,7 +237,10 @@ export function applyMirrorEvent(
       });
       break;
     case 'error':
-      state.error = event.message ?? 'Unknown provider error.';
+      state.error =
+        event.detail && event.detail !== event.message
+          ? `${event.message ?? 'Unknown provider error.'}\nProvider: ${event.detail}`
+          : (event.message ?? 'Unknown provider error.');
       state.terminal = true;
       break;
     case 'done':
@@ -290,6 +293,8 @@ export interface TurnMirrorHandle {
   apply(event: StreamEvent): void;
   
   flushFinal(): void;
+  
+  stopStopped(): void;
 }
 
 
@@ -329,14 +334,20 @@ export function startTurnMirror(options: {
   return {
     apply(event: StreamEvent): void {
       applyMirrorEvent(state, event, { suppressText: options.suppressText });
-      if (event.type === 'tool_result' && event.visual) flush();
-      if (state.terminal) {
+      if (event.type === 'tool_call' || event.type === 'tool_result' || state.terminal) {
         flush();
         return;
       }
       if (Date.now() - lastFlushAt >= interval) flush();
     },
     flushFinal(): void {
+      flush();
+    },
+    
+    stopStopped(): void {
+      if (state.terminal) return;
+      state.finishReason = 'user_stop';
+      state.terminal = true;
       flush();
     },
   };

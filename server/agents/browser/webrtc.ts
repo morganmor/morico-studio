@@ -276,9 +276,11 @@ function scheduleGeometrySync(session: ActiveSession): void {
       const dw = Math.abs(settings.width - target.width);
       const dh = Math.abs(settings.height - target.height);
       if ((dw > RESIZE_TOLERANCE_PX || dh > RESIZE_TOLERANCE_PX) && latest.lastResizedRetargetKey !== sizeKey) {
-        void startForPanel(sid, latest.panel, { retryCount: 0, retargetKey: sizeKey });
+        void startForPanel(sid, latest.panel, { retryCount: 0, retargetKey: sizeKey }).catch(
+          () => undefined,
+        );
       }
-    })();
+    })().catch(() => undefined);
   }, RESIZE_SETTLE_MS);
 }
 

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Braces,
   Check,
@@ -60,7 +60,7 @@ import {
   pixelsValid,
 } from '../lib/imageOutput';
 import { storage, uid } from '../lib/storage';
-import { useChatController } from '../hooks/useChatController';
+import { applyConversationEnforcement, applyConversationProbation } from '../hooks/useChatController';
 import { DEFAULT_SETTINGS, useEffectiveSettings, useStore } from '../store/useStore';
 import type { ChatSettings, ImageSizeMode, SavedPrompt, ThinkingLevel, TrustTier } from '../types';
 import { EffortSlider } from './EffortSlider';
@@ -192,6 +192,93 @@ export function SettingsPanel({ onOpenProviders, onNavigate, onClose, width }: S
     setKeyDraft('');
     setKeyDialogOpen(true);
   };
+
+  const activeConversationId = activeConversation?.id ?? '';
+  const [promptDraft, setPromptDraft] = useState(settings.systemInstruction);
+  const promptDirtyRef = useRef(false);
+  const promptTimerRef = useRef<number | null>(null);
+  const promptLatestRef = useRef(settings.systemInstruction);
+  const promptConvRef = useRef(activeConversationId);
+
+  const commitPromptExternal = useCallback((nextValue: string) => {
+    if (promptTimerRef.current !== null) {
+      window.clearTimeout(promptTimerRef.current);
+      promptTimerRef.current = null;
+    }
+    promptDirtyRef.current = false;
+    promptLatestRef.current = nextValue;
+    setPromptDraft(nextValue);
+    updateSettings({ systemInstruction: nextValue });
+  }, [updateSettings]);
+
+  const flushPromptDraft = useCallback(() => {
+    if (promptTimerRef.current !== null) {
+      window.clearTimeout(promptTimerRef.current);
+      promptTimerRef.current = null;
+    }
+    if (!promptDirtyRef.current) return;
+    promptDirtyRef.current = false;
+    useStore.getState().updateSettings(
+      { systemInstruction: promptLatestRef.current },
+      promptConvRef.current || undefined,
+    );
+  }, []);
+
+  const handlePromptChange = (nextValue: string) => {
+    promptDirtyRef.current = true;
+    promptLatestRef.current = nextValue;
+    setPromptDraft(nextValue);
+    if (promptTimerRef.current !== null) {
+      window.clearTimeout(promptTimerRef.current);
+    }
+    promptTimerRef.current = window.setTimeout(() => {
+      promptTimerRef.current = null;
+      if (!promptDirtyRef.current) return;
+      promptDirtyRef.current = false;
+      useStore.getState().updateSettings(
+        { systemInstruction: promptLatestRef.current },
+        promptConvRef.current || undefined,
+      );
+    }, 220);
+  };
+
+  useEffect(() => {
+    if (promptConvRef.current !== activeConversationId) {
+      if (promptDirtyRef.current && promptConvRef.current) {
+        if (promptTimerRef.current !== null) {
+          window.clearTimeout(promptTimerRef.current);
+          promptTimerRef.current = null;
+        }
+        useStore.getState().updateSettings(
+          { systemInstruction: promptLatestRef.current },
+          promptConvRef.current,
+        );
+      }
+      promptDirtyRef.current = false;
+      promptConvRef.current = activeConversationId;
+      promptLatestRef.current = settings.systemInstruction;
+      setPromptDraft(settings.systemInstruction);
+      return;
+    }
+    if (!promptDirtyRef.current && settings.systemInstruction !== promptLatestRef.current) {
+      promptLatestRef.current = settings.systemInstruction;
+      setPromptDraft(settings.systemInstruction);
+    }
+  }, [activeConversationId, settings.systemInstruction]);
+
+  useEffect(() => () => {
+    if (promptTimerRef.current !== null) {
+      window.clearTimeout(promptTimerRef.current);
+      promptTimerRef.current = null;
+    }
+    if (promptDirtyRef.current) {
+      promptDirtyRef.current = false;
+      useStore.getState().updateSettings(
+        { systemInstruction: promptLatestRef.current },
+        promptConvRef.current || undefined,
+      );
+    }
+  }, []);
 
   return (
 	  <aside
@@ -588,7 +675,7 @@ export function SettingsPanel({ onOpenProviders, onNavigate, onClose, width }: S
                       role="menuitem"
                       className="mi"
                       onClick={() => {
-                        updateSettings({ systemInstruction: preset.prompt });
+                        commitPromptExternal(preset.prompt);
                         setPresetsOpen(false);
                         showNotice('settings.presetApplied', { label: preset.label });
                       }}
@@ -608,16 +695,17 @@ export function SettingsPanel({ onOpenProviders, onNavigate, onClose, width }: S
           <textarea
             id="system-prompt"
             rows={4}
-            value={settings.systemInstruction}
-            onChange={(event) => updateSettings({ systemInstruction: event.target.value })}
+            value={promptDraft}
+            onChange={(event) => handlePromptChange(event.target.value)}
+            onBlur={flushPromptDraft}
             placeholder="You are Moriko, a helpful pixel cat…"
             className="field"
             style={{ fontSize: 12.5, lineHeight: 1.625 }}
           />
 
           <div style={{ marginTop: 8, display: 'flex', alignItems: 'center', gap: 10, fontSize: 12, color: 'var(--faint)' }}>
-            <span>{settings.systemInstruction.trim().length} chars</span>
-            <span>~{Math.max(0, Math.round(settings.systemInstruction.trim().length / 4))} tokens</span>
+            <span>{promptDraft.trim().length} chars</span>
+            <span>~{Math.max(0, Math.round(promptDraft.trim().length / 4))} tokens</span>
             <span className="saved">
               <Check className="ic" aria-hidden="true" />
               Saved
@@ -626,6 +714,7 @@ export function SettingsPanel({ onOpenProviders, onNavigate, onClose, width }: S
             <button
               type="button"
               onClick={() => {
+                flushPromptDraft();
                 setSavedOpen(true);
               }}
               className="btn ghost xs"
@@ -634,8 +723,8 @@ export function SettingsPanel({ onOpenProviders, onNavigate, onClose, width }: S
             </button>
             <button
               type="button"
-              onClick={() => updateSettings({ systemInstruction: '' })}
-              disabled={!settings.systemInstruction}
+              onClick={() => commitPromptExternal('')}
+              disabled={!promptDraft}
               className="btn ghost xs"
             >
               Clear
@@ -756,6 +845,7 @@ export function SettingsPanel({ onOpenProviders, onNavigate, onClose, width }: S
             <button
               type="button"
               onClick={() => {
+                commitPromptExternal(DEFAULT_SETTINGS.systemInstruction);
                 updateSettings({ ...DEFAULT_SETTINGS });
                 showNotice('settings.reset');
               }}
@@ -790,7 +880,8 @@ export function SettingsPanel({ onOpenProviders, onNavigate, onClose, width }: S
       <SavedPromptsModal
         open={savedOpen}
         onClose={() => setSavedOpen(false)}
-        currentPrompt={settings.systemInstruction}
+        currentPrompt={promptDraft}
+        onApplyPrompt={commitPromptExternal}
       />
 
       {}
@@ -1052,12 +1143,13 @@ function SavedPromptsModal({
   open,
   onClose,
   currentPrompt,
+  onApplyPrompt,
 }: {
   open: boolean;
   onClose: () => void;
   currentPrompt: string;
+  onApplyPrompt: (prompt: string) => void;
 }) {
-  const updateSettings = useStore((state) => state.updateSettings);
   const showNotice = useStore((state) => state.showNotice);
 
   const [prompts, setPrompts] = useState<SavedPrompt[]>(() => storage.loadSavedPrompts());
@@ -1145,7 +1237,7 @@ function SavedPromptsModal({
               <button
                 type="button"
                 onClick={() => {
-                  updateSettings({ systemInstruction: entry.prompt });
+                  onApplyPrompt(entry.prompt);
                   onClose();
                   showNotice('settings.promptApplied', { name: entry.name });
                 }}
@@ -1186,7 +1278,7 @@ function ProbationSection({
   const enabled = settings.probation.enabled === true;
   const level = trust?.level ?? 1;
   const frozen = trust?.outputFrozen === true;
-  const { setProbation } = useChatController();
+  const setProbation = applyConversationProbation;
   const [open, setOpen] = useState(false);
 
   const TIER_LABELS: Record<TrustTier, string> = {
@@ -1343,7 +1435,7 @@ function EnforcementSection({
   settings: ChatSettings;
   updateSettings: (patch: Partial<ChatSettings>) => void;
 }) {
-  const { setEnforcement } = useChatController();
+  const setEnforcement = applyConversationEnforcement;
   const enforcement = settings.enforcement ?? { level: 0, mode: 'manual', message: '' };
   const level = enforcement.level;
   const [askOpen, setAskOpen] = useState(false);

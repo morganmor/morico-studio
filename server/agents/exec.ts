@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process';
+import { killProcessTree, markProcessTreeRoot } from './processTree.js';
 import { scrubSecrets, resolveSandboxCwd, type SandboxOptions } from './sandbox.js';
 
 
@@ -102,12 +103,12 @@ export function runProcess(
 
     const timer = setTimeout(() => {
       timedOut = true;
-      child.kill('SIGKILL');
+      void killProcessTree(child);
     }, timeoutMs);
 
     const onAbort = (): void => {
       timedOut = true;
-      child.kill('SIGKILL');
+      void killProcessTree(child);
     };
     if (options.signal) {
       if (options.signal.aborted) onAbort();
@@ -146,6 +147,8 @@ export function runShellCommand(
     timeoutMs?: number;
     signal?: AbortSignal;
     sandbox?: SandboxOptions;
+    
+    onSpawn?: (child: ChildProcess) => void;
   },
 ): Promise<RunOutcome> {
   const blocked = checkSelfDestruct(commandLine);
@@ -175,6 +178,9 @@ export function runShellCommand(
       windowsVerbatimArguments: process.platform === 'win32',
       env: scrubSecrets(minimalEnv()),
     });
+    // Let the caller register the live process (process panel / shutdown sweep)
+    // the moment it exists, so it can be killed while it runs.
+    options.onSpawn?.(child);
 
     let stdout = '';
     let stderr = '';
@@ -199,12 +205,12 @@ export function runShellCommand(
 
     const timer = setTimeout(() => {
       timedOut = true;
-      child.kill('SIGKILL');
+      void killProcessTree(child);
     }, timeoutMs);
 
     const onAbort = (): void => {
       timedOut = true;
-      child.kill('SIGKILL');
+      void killProcessTree(child);
     };
     if (options.signal) {
       if (options.signal.aborted) onAbort();
@@ -248,14 +254,20 @@ export function spawnBackgroundShell(
     return dummy;
   }
   const { shell, flag } = getSystemShell();
-  const shellArgs = process.platform === 'win32' ? flag.split(' ').concat(commandLine) : [flag, commandLine];
-  return spawn(shell, shellArgs, {
+  const isWin = process.platform === 'win32';
+  const shellArgs = isWin ? flag.split(' ').concat(commandLine) : [flag, commandLine];
+  const child = spawn(shell, shellArgs, {
     cwd: options.cwd,
     shell: false,
     windowsHide: true,
-    windowsVerbatimArguments: process.platform === 'win32',
+    windowsVerbatimArguments: isWin,
+    // POSIX: give the shell its own process group so the whole tree
+    // (shell → node → …) can be signalled at once when the task is stopped.
+    detached: !isWin,
     env: scrubSecrets(minimalEnv()),
   });
+  markProcessTreeRoot(child);
+  return child;
 }
 
 

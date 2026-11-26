@@ -21,6 +21,7 @@ import { ProcessPanel } from './ProcessPanel';
 import { AddonTopbarButtons } from './AddonTopbarButtons';
 import { useStore } from '../store/useStore';
 import { isSubSession } from '../store/useStore';
+import { fetchAgentTasks } from '../lib/api';
 interface TopBarProps {
   title: string;
   onShare: () => void;
@@ -246,6 +247,26 @@ export function TopBar({ title, onShare, onOpenNav, onPickWorkspace, workspaceLa
   
   const [processesOpen, setProcessesOpen] = useState(false);
   const processesButtonRef = useRef<HTMLButtonElement>(null);
+  // Live count for the terminal badge: running processes from every session,
+  // so a dev server left behind by another chat is never invisible.
+  const [runningProcesses, setRunningProcesses] = useState(0);
+
+  useEffect(() => {
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const tasks = await fetchAgentTasks(activeId || undefined);
+        if (!cancelled) setRunningProcesses(tasks.filter((task) => task.running).length);
+      } catch {
+      }
+    };
+    void poll();
+    const timer = window.setInterval(() => void poll(), 5000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [activeId]);
 
   
   useEffect(() => {
@@ -468,8 +489,17 @@ export function TopBar({ title, onShare, onOpenNav, onPickWorkspace, workspaceLa
         aria-label="Processes"
         aria-haspopup="dialog"
         aria-expanded={processesOpen}
+        style={{ position: 'relative' }}
       >
         <DIcon name="term" className="ic" aria-hidden="true" />
+        {runningProcesses > 0 ? (
+          <span
+            className="badge"
+            style={{ position: 'absolute', top: -3, right: -3, minWidth: 15, height: 15, padding: '0 4px', fontSize: 9.5, lineHeight: '15px' }}
+          >
+            {runningProcesses}
+          </span>
+        ) : null}
       </button>
 
       <div ref={dropRef} style={{ position: 'relative' }}>

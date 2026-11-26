@@ -21,16 +21,62 @@ export interface McpToolResult {
   isError: boolean;
 }
 
+export interface McpResourceDef {
+  uri: string;
+  name?: string;
+  description?: string;
+  mimeType?: string;
+  size?: number;
+}
+
+export interface McpResourceTemplateDef {
+  uriTemplate: string;
+  name?: string;
+  description?: string;
+  mimeType?: string;
+}
+
+export interface McpResourceList {
+  resources: McpResourceDef[];
+  templates: McpResourceTemplateDef[];
+  truncated: boolean;
+}
+
+export interface McpResourceContent {
+  uri: string;
+  mimeType: string;
+  text: string;
+  truncated: boolean;
+  byteSize?: number;
+}
+
+export interface McpResourceReadResult {
+  ok: boolean;
+  text: string;
+  contents: McpResourceContent[];
+  isError: boolean;
+}
+
 export interface McpClient {
   
   connect(): Promise<McpToolDef[]>;
   listTools(): Promise<McpToolDef[]>;
   callTool(name: string, args: Record<string, unknown>): Promise<McpToolResult>;
+  
+  listResources(): Promise<McpResourceList>;
+  
+  readResource(uri: string): Promise<McpResourceReadResult>;
   close(): Promise<void>;
 }
 
 const PROTOCOL_VERSION = '2026-07-28';
 const REQUEST_TIMEOUT_MS = 60_000;
+
+/** Context budget for one resources/read payload (all contents combined). */
+const MAX_RESOURCE_TEXT_CHARS = 200_000;
+const MAX_RESOURCE_LIST = 200;
+
+const TEXTUAL_MIME = /^(text\/|application\/(json|xml|x-yaml|yaml|javascript|typescript|ecmascript|graphql|x-sh|x-httpd-php)|image\/svg\+xml)/i;
 
 function nextId(): number {
   return Math.floor(Math.random() * 1_000_000) + 1;
@@ -56,6 +102,148 @@ interface RawMcpCallResult {
   content?: RawMcpContentPart[];
   structuredContent?: unknown;
   isError?: boolean;
+}
+
+interface RawMcpResource {
+  uri?: unknown;
+  name?: unknown;
+  description?: unknown;
+  mimeType?: unknown;
+  size?: unknown;
+}
+
+interface RawMcpResourceTemplate {
+  uriTemplate?: unknown;
+  name?: unknown;
+  description?: unknown;
+  mimeType?: unknown;
+}
+
+interface RawMcpReadContent {
+  uri?: unknown;
+  mimeType?: unknown;
+  text?: unknown;
+  blob?: unknown;
+}
+
+interface RawMcpReadResult {
+  contents?: RawMcpReadContent[];
+}
+
+function clip(text: string, max: number): string {
+  return text.length > max ? text.slice(0, max) : text;
+}
+
+function normalizeResources(result: { resources?: unknown } | null): {
+  resources: McpResourceDef[];
+  truncated: boolean;
+} {
+  const list = Array.isArray(result?.resources) ? (result.resources as unknown[]) : [];
+  const resources: McpResourceDef[] = [];
+  for (const raw of list) {
+    if (!raw || typeof raw !== 'object') continue;
+    const entry = raw as RawMcpResource;
+    const uri = typeof entry.uri === 'string' ? entry.uri.trim() : '';
+    if (!uri) continue;
+    resources.push({
+      uri,
+      ...(typeof entry.name === 'string' && entry.name ? { name: entry.name } : {}),
+      ...(typeof entry.description === 'string' && entry.description
+        ? { description: clip(entry.description, 400) }
+        : {}),
+      ...(typeof entry.mimeType === 'string' && entry.mimeType ? { mimeType: entry.mimeType } : {}),
+      ...(typeof entry.size === 'number' && Number.isFinite(entry.size) ? { size: entry.size } : {}),
+    });
+    if (resources.length >= MAX_RESOURCE_LIST) return { resources, truncated: true };
+  }
+  return { resources, truncated: false };
+}
+
+function normalizeTemplates(result: { resourceTemplates?: unknown } | null): {
+  templates: McpResourceTemplateDef[];
+  truncated: boolean;
+} {
+  const list = Array.isArray(result?.resourceTemplates)
+    ? (result.resourceTemplates as unknown[])
+    : [];
+  const templates: McpResourceTemplateDef[] = [];
+  for (const raw of list) {
+    if (!raw || typeof raw !== 'object') continue;
+    const entry = raw as RawMcpResourceTemplate;
+    const uriTemplate = typeof entry.uriTemplate === 'string' ? entry.uriTemplate.trim() : '';
+    if (!uriTemplate) continue;
+    templates.push({
+      uriTemplate,
+      ...(typeof entry.name === 'string' && entry.name ? { name: entry.name } : {}),
+      ...(typeof entry.description === 'string' && entry.description
+        ? { description: clip(entry.description, 400) }
+        : {}),
+      ...(typeof entry.mimeType === 'string' && entry.mimeType ? { mimeType: entry.mimeType } : {}),
+    });
+    if (templates.length >= MAX_RESOURCE_LIST) return { templates, truncated: true };
+  }
+  return { templates, truncated: false };
+}
+
+function readResourceResult(result: RawMcpReadResult | null, requestedUri: string): McpResourceReadResult {
+  const contents: McpResourceContent[] = [];
+  const blocks: string[] = [];
+  let budget = MAX_RESOURCE_TEXT_CHARS;
+
+  for (const part of result?.contents ?? []) {
+    if (!part || typeof part !== 'object') continue;
+    const uri = typeof part.uri === 'string' && part.uri.trim() ? part.uri.trim() : requestedUri;
+    const mime =
+      typeof part.mimeType === 'string' && part.mimeType.trim()
+        ? part.mimeType.trim()
+        : 'text/plain';
+
+    let body = '';
+    let byteSize: number | undefined;
+    const rawText = coerceText(part.text);
+    if (rawText) {
+      body = rawText;
+      byteSize = Buffer.byteLength(rawText, 'utf8');
+    } else if (typeof part.blob === 'string' && part.blob.trim()) {
+      const decoded = Buffer.from(part.blob.replace(/\s+/g, ''), 'base64');
+      byteSize = decoded.length;
+      body = TEXTUAL_MIME.test(mime)
+        ? decoded.toString('utf8')
+        : `[Binary resource ${uri} (${mime}, ${decoded.length} bytes) — not inlined]`;
+    } else {
+      body = `[Empty resource ${uri}]`;
+    }
+
+    let truncated = false;
+    if (body.length > budget) {
+      body = body.slice(0, Math.max(0, budget));
+      truncated = true;
+    }
+    budget -= body.length;
+
+    contents.push({
+      uri,
+      mimeType: mime,
+      text: body,
+      truncated,
+      ...(byteSize !== undefined ? { byteSize } : {}),
+    });
+    blocks.push(
+      `[Resource ${uri} (${mime}${truncated ? ', truncated' : ''})]\n${body}`,
+    );
+  }
+
+  const note =
+    budget <= 0 && contents.some((entry) => entry.truncated)
+      ? `\n…(resource content truncated at ${MAX_RESOURCE_TEXT_CHARS} chars)`
+      : '';
+
+  return {
+    ok: true,
+    text: blocks.length > 0 ? `${blocks.join('\n\n')}${note}` : `(no contents returned for ${requestedUri})`,
+    contents,
+    isError: false,
+  };
 }
 
 function toDataUrl(rawBase64OrUrl: string, mime: string): string {
@@ -179,7 +367,7 @@ export class McpStdioClient implements McpClient {
 
     await this.rpc('initialize', {
       protocolVersion: PROTOCOL_VERSION,
-      capabilities: {},
+      capabilities: { resources: {} },
       clientInfo: { name: 'moriko', version: '1.0.0' },
     });
     this.notify('notifications/initialized');
@@ -264,6 +452,30 @@ export class McpStdioClient implements McpClient {
       { name, arguments: args },
     );
     return extractText(result ?? {});
+  }
+
+  async listResources(): Promise<McpResourceList> {
+    const listing = normalizeResources(await this.rpc<{ resources?: unknown }>('resources/list', {}));
+    let templates: McpResourceTemplateDef[] = [];
+    let templatesTruncated = false;
+    try {
+      const result = await this.rpc<{ resourceTemplates?: unknown }>('resources/templates/list', {});
+      const normalized = normalizeTemplates(result ?? null);
+      templates = normalized.templates;
+      templatesTruncated = normalized.truncated;
+    } catch {
+      
+    }
+    return {
+      resources: listing.resources,
+      templates,
+      truncated: listing.truncated || templatesTruncated,
+    };
+  }
+
+  async readResource(uri: string): Promise<McpResourceReadResult> {
+    const result = await this.rpc<RawMcpReadResult>('resources/read', { uri });
+    return readResourceResult(result ?? null, uri);
   }
 
   async close(): Promise<void> {
@@ -386,7 +598,7 @@ export class McpHttpClient implements McpClient {
         method: 'initialize',
         params: {
           protocolVersion: PROTOCOL_VERSION,
-          capabilities: {},
+          capabilities: { resources: {} },
           clientInfo: { name: 'moriko', version: '1.0.0' },
         },
       },
@@ -415,6 +627,40 @@ export class McpHttpClient implements McpClient {
       true,
     ) as RawMcpCallResult | null;
     return extractText(result ?? {});
+  }
+
+  async listResources(): Promise<McpResourceList> {
+    const listing = normalizeResources(
+      await this.post({ jsonrpc: '2.0', id: nextId(), method: 'resources/list', params: {} }, true) as
+        | { resources?: unknown }
+        | null,
+    );
+    let templates: McpResourceTemplateDef[] = [];
+    let templatesTruncated = false;
+    try {
+      const result = (await this.post(
+        { jsonrpc: '2.0', id: nextId(), method: 'resources/templates/list', params: {} },
+        true,
+      )) as { resourceTemplates?: unknown } | null;
+      const normalized = normalizeTemplates(result ?? null);
+      templates = normalized.templates;
+      templatesTruncated = normalized.truncated;
+    } catch {
+      
+    }
+    return {
+      resources: listing.resources,
+      templates,
+      truncated: listing.truncated || templatesTruncated,
+    };
+  }
+
+  async readResource(uri: string): Promise<McpResourceReadResult> {
+    const result = (await this.post(
+      { jsonrpc: '2.0', id: nextId(), method: 'resources/read', params: { uri } },
+      true,
+    )) as RawMcpReadResult | null;
+    return readResourceResult(result ?? null, uri);
   }
 
   async close(): Promise<void> {

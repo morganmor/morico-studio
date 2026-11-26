@@ -491,20 +491,26 @@ export function agentRouter(): Router {
   
   router.get('/tasks', (req, res) => {
     const sessionId = typeof req.query.sessionId === 'string' && req.query.sessionId.trim() ? req.query.sessionId.trim() : undefined;
-    res.json({ tasks: listBgTasks(sessionId) });
+    // This session's processes plus anything still running elsewhere — a dev
+    // server from another chat keeps its port busy, so hiding it is a lie.
+    res.json({ tasks: listBgTasks(sessionId, { includeOtherRunning: true }) });
   });
 
   
-  router.post('/tasks/:id/stop', (req, res) => {
-    const body = req.body as { sessionId?: unknown } | undefined;
-    const sessionId = typeof body?.sessionId === 'string' && body.sessionId.trim() ? body.sessionId.trim() : undefined;
-    const result = stopBgTaskAsUser(req.params.id, sessionId);
-    if (!result.ok) {
-      if (result.notOwner) throw new HttpError(403, 'That process belongs to another session.');
-      throw new HttpError(404, result.error ?? 'Unknown task.');
-    }
-    res.json({ ok: true });
-  });
+  router.post(
+    '/tasks/:id/stop',
+    asyncRoute(async (req, res) => {
+      const body = req.body as { sessionId?: unknown } | undefined;
+      const sessionId = typeof body?.sessionId === 'string' && body.sessionId.trim() ? body.sessionId.trim() : undefined;
+      // Resolves only after the whole process tree is dead, so the panel never
+      // shows "stopped" while node.exe/vite still holds the port.
+      const result = await stopBgTaskAsUser(req.params.id, sessionId);
+      if (!result.ok) {
+        throw new HttpError(404, result.error ?? 'Unknown task.');
+      }
+      res.json({ ok: true });
+    }),
+  );
 
   
   router.get('/gates', (_req, res) => {

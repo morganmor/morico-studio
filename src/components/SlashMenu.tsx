@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 
 
 
+
 export interface SlashCommand {
   
   c: string;
@@ -13,6 +14,14 @@ export interface SlashCommand {
   argumentHint?: string;
   
   skill?: boolean;
+  
+  display?: string;
+  
+  scope?: 'global' | 'workspace' | 'compat';
+  
+  search?: string;
+  
+  fill?: string;
 }
 
 export interface SlashMenuHandle {
@@ -39,6 +48,13 @@ interface SlashState {
   sel: number;
 }
 
+interface SkillListing {
+  name: string;
+  displayName?: string;
+  description: string;
+  scope: 'global' | 'workspace' | 'compat';
+}
+
 const clamp = (value: number, min: number, max: number): number => Math.max(min, Math.min(max, value));
 
 
@@ -51,6 +67,8 @@ export function useSlashMenu(
   const [state, setState] = useState<SlashState>({ list: null, sel: 0 });
   const addonCommands = useRef<SlashCommand[]>([]);
   const skillCommands = useRef<SlashCommand[]>([]);
+  const suppressedDraft = useRef<string | null>(null);
+  const skillRows = useRef<SlashCommand[]>([]);
   const [addonTick, setAddonTick] = useState(0);
   const [skillTick, setSkillTick] = useState(0);
 
@@ -89,16 +107,29 @@ export function useSlashMenu(
       try {
         const resp = await fetch('/api/skills');
         if (!resp.ok) return;
-        const payload = (await resp.json()) as {
-          skills: Array<{ name: string; description: string }>;
-        };
+        const payload = (await resp.json()) as { skills: SkillListing[] };
         if (cancelled) return;
-        const names = payload.skills.map((skill) => skill.name);
-        const preview = names.slice(0, 4).join(', ') + (names.length > 4 ? `, +${names.length - 4} more` : '');
+        const rows: SlashCommand[] = payload.skills.map((skill) => {
+          const display = skill.displayName?.trim() || skill.name;
+          return {
+            c: '/skills',
+            h: skill.description.replace(/\s+/g, ' ').trim(),
+            builtin: false,
+            skill: true,
+            display,
+            scope: skill.scope,
+            argumentHint: skill.name,
+            search: `${skill.name} ${display} ${skill.description}`.toLowerCase(),
+            fill: `/skills ${skill.name} `,
+          };
+        });
+        skillRows.current = rows;
         skillCommands.current = [
           {
             c: '/skills',
-            h: names.length ? `Available skills: ${preview}` : 'No skills installed (~/.moriko-studio/skills or .moriko/skills)',
+            h: payload.skills.length
+              ? `${payload.skills.length} skill(s) installed — type to filter`
+              : 'No skills installed (~/.moriko-studio/skills or .moriko/skills)',
             builtin: false,
             skill: true,
             argumentHint: '[skill] [args]',
@@ -121,6 +152,26 @@ export function useSlashMenu(
   void skillTick;
 
   useEffect(() => {
+    if (suppressedDraft.current !== null && suppressedDraft.current === draft) {
+      if (state.list) setState({ list: null, sel: 0 });
+      return;
+    }
+    suppressedDraft.current = null;
+
+    const skillMatch = /^\/skills(?:\s+([\s\S]*))?$/.exec(draft);
+    if (skillMatch) {
+      const query = (skillMatch[1] ?? '').trim().toLowerCase();
+      const rows = query
+        ? skillRows.current.filter((row) => (row.search ?? row.c.toLowerCase()).includes(query))
+        : skillRows.current;
+      if (rows.length === 0) {
+        if (state.list) setState({ list: null, sel: 0 });
+        return;
+      }
+      setState((prev) => ({ list: rows, sel: clamp(prev.sel, 0, rows.length - 1) }));
+      return;
+    }
+
     const match = /^\/(\w*)$/.exec(draft);
     if (!match) {
       if (state.list) setState({ list: null, sel: 0 });
@@ -134,17 +185,25 @@ export function useSlashMenu(
     }
     setState((prev) => ({ list: filtered, sel: clamp(prev.sel, 0, filtered.length - 1) }));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [draft, addonTick]);
+  }, [draft, addonTick, skillTick]);
 
   const close = () => setState({ list: null, sel: 0 });
 
   const pickIndex = (index: number) => {
     const s = state.list?.[index];
     if (!s) return;
+    if (s.fill) {
+      suppressedDraft.current = s.fill;
+      onDraftChange(s.fill);
+      close();
+      return;
+    }
     onDraftChange('');
     close();
     onRun(s, '');
   };
+
+  const fillFor = (command: SlashCommand): string => command.fill ?? `${command.c} `;
 
   const runText = (text: string): boolean => {
     const match = /^(\S+)\s*([\s\S]*)$/.exec(text.trim());
@@ -172,7 +231,9 @@ export function useSlashMenu(
       }
       if (event.key === 'Tab') {
         event.preventDefault();
-        onDraftChange(`${list[state.sel].c} `);
+        const filled = fillFor(list[state.sel]);
+        if (list[state.sel].fill) suppressedDraft.current = filled;
+        onDraftChange(filled);
         return true;
       }
       if (event.key === 'Enter') {
@@ -190,7 +251,9 @@ export function useSlashMenu(
     },
     tabComplete: () => {
       if (!state.list) return;
-      onDraftChange(`${state.list[state.sel].c} `);
+      const filled = fillFor(state.list[state.sel]);
+      if (state.list[state.sel].fill) suppressedDraft.current = filled;
+      onDraftChange(filled);
     },
     pick: () => pickIndex(state.sel),
     runText,
@@ -229,7 +292,7 @@ export function SlashMenu({
     <div className="slash" ref={ref} role="listbox" aria-label="Commands">
       {list.map((s, i) => (
         <button
-          key={s.c}
+          key={s.fill ?? s.c}
           type="button"
           className={s.builtin ? 'si builtin' : 'si'}
           role="option"
@@ -240,14 +303,14 @@ export function SlashMenu({
           onMouseEnter={() => onHover(i)}
         >
           <span className="sic" aria-hidden="true">/</span>
-          <span className="min0" style={{ minWidth: 0 }}>
+          <span className="si-body" style={{ minWidth: 0 }}>
             <b>
-              {s.c}
+              {s.display ?? s.c}
               {s.argumentHint ? <small className="si-arg"> {s.argumentHint}</small> : null}
             </b>
-            <br />
-            <small>{s.h}</small>
+            <small className="si-desc">{s.h}</small>
           </span>
+          {s.scope ? <span className="si-scope">{s.scope}</span> : null}
         </button>
       ))}
     </div>

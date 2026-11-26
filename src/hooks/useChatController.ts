@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef } from 'react';
 
-import { ApiError, coerceDelta, fetchConversationDetail, fetchJobRun, fetchLiveStreams, openBrowserPanelOnce, patchConversationConfig, probeResume, pushCompactionConfig, streamChat, sweepTodosApi, uploadAttachment } from '../lib/api';
+import { ApiError, coerceDelta, fetchConversationDetail, fetchJobRun, fetchLiveStreams, openBrowserPanelOnce, probeResume, pushCompactionConfig, streamChat, sweepTodosApi, uploadAttachment } from '../lib/api';
 import { ensureLivePolling, refreshLiveStreamsNow, subscribeLivePolls } from '../store/livePoller';
 import {
   abortCompaction,
@@ -9,7 +9,6 @@ import {
   COMPACT_SYSTEM_INSTRUCTION,
   clearCompactionAbort,
   compactCandidate,
-  contextBreakdown,
   contextPlan,
   getCompactionCheckpoints,
   isCheckpointShape,
@@ -22,8 +21,9 @@ import {
   type CompactTrigger,
 } from '../lib/compaction';
 import { splitInlineThinking, stripInlineThinking } from '../lib/reasoning';
+import { isConnectionLoss } from '../lib/connectionLoss';
 import { isGhostTurn, nextSegmentId } from '../lib/turns';
-import { awaitConfigSync, useStore, conversationsReady, providersReady, resolveCapability } from '../store/useStore';
+import { awaitConfigSync, flushConfigSync, flushServerSync, useStore, conversationsReady, providersReady, resolveCapability } from '../store/useStore';
 import type { ChatMessage, ChatSettings, LiveContextTelemetry, Turn, TurnAttachment, TrustTier } from '../types';
 import { storage, uid } from '../lib/storage';
 import { scanOutput, tierState, violationEvidence, violationsToTier } from '../lib/trust';
@@ -461,12 +461,6 @@ const abortsRef: { current: Map<string, AbortController> } = {
 };
 
 
-const CONNECTION_LOSS_PATTERN =
-  /cannot reach the local moriko proxy|failed to fetch|fetch failed|networkerror|network error|socket hang up|econn(?:refused|reset|aborted)|premature close|other side closed|terminated/i;
-
-function isConnectionLoss(message: string): boolean {
-  return CONNECTION_LOSS_PATTERN.test(message);
-}
 
 
 const autoRetryPending: { current: Set<string> } = {
@@ -479,6 +473,84 @@ const resumeInFlight = new Set<string>();
 
 const attachedConversations = new Set<string>();
 
+
+export function applyConversationProbation(conversationId: string, level: TrustTier): void {
+  const state = useStore.getState();
+  const conversation = state.conversations.find((entry) => entry.id === conversationId);
+  if (!conversation) return;
+
+  for (const turn of conversation.turns) {
+    if (turn.kind === 'probation' && turn.role === 'assistant') {
+      state.updateTurn(conversationId, turn.id, {
+        kind: undefined,
+        probationMeta: undefined,
+        outputFrozenMeta: undefined,
+        content: turn.outputFrozenMeta?.content ?? turn.content,
+      });
+    }
+  }
+
+  const live = useStore.getState().conversations.find((entry) => entry.id === conversationId);
+  if (!live) return;
+  const drop = new Set(live.turns.filter((turn) => turn.kind === 'probation' && turn.role === 'user').map((turn) => turn.id));
+  if (drop.size > 0) {
+    state.dropTurns(conversationId, [...drop]);
+  }
+
+  state.patchConversation(conversationId, {
+    trust: {
+      ...live.trust,
+      ...tierState(level),
+      escalatedAt: Date.now(),
+      continueCount: 0,
+      continueSeized: false,
+    },
+  });
+
+  if (!live.settings.probation?.enabled) {
+    state.updateSettings({ probation: { enabled: true } }, conversationId);
+  }
+
+  if (level === 1) {
+    useStore.getState().showNotice('probation.reset');
+    return;
+  }
+
+  useStore
+    .getState()
+    .showNotice(
+      level === 4 ? 'probation.tier4Frozen' : 'probation.setManual',
+      level === 4 ? undefined : { tier: level },
+      level >= 3 ? { tone: 'warn' } : undefined,
+    );
+}
+
+export function applyConversationEnforcement(
+  conversationId: string,
+  level: 0 | 1 | 2 | 3 | 4 | 5,
+  reason: string,
+): void {
+  const state = useStore.getState();
+  const patch: Partial<ChatSettings> = {
+    enforcement: { level, mode: 'manual', message: reason },
+    lockdown: { active: level >= 4, message: reason },
+  };
+  state.updateSettings(patch, conversationId);
+  useStore
+    .getState()
+    .showNotice('enforcement.armed', undefined, level >= 3 ? { tone: 'warn' } : undefined);
+}
+
+function registerActiveStreamId(conversationId: string, streamId: string): void {
+  activeStreamIds.set(conversationId, streamId);
+}
+
+const activeStreamIds = new Map<string, string>();
+const preflightAbortControllers = new Map<string, AbortController>();
+
+function clearActiveStreamTracking(conversationId: string): void {
+  activeStreamIds.delete(conversationId);
+}
 
 const stoppedStreams = new Map<string, string | null>();
 
@@ -498,49 +570,10 @@ const userStoppedRuns = new Set<string>();
 const runSettled = new Set<string>();
 
 
-function syncLiveContextAfterCompaction(
-  conversationId: string,
-  cumulativeSummaryTokens: number,
-): LiveContextTelemetry {
-  const state = useStore.getState();
-  const conversation = state.conversations.find((entry) => entry.id === conversationId);
-  const prev = state.liveContext[conversationId] ?? conversation?.liveContext;
-  const fallbackBreakdown = conversation
-    ? contextBreakdown(
-        conversation,
-        resolveCapability(
-          conversation.providerId || state.providerId,
-          conversation.model || state.model,
-        ),
-        prev,
-      )
-    : null;
-  const systemTokens = prev?.buckets?.systemTokens ?? fallbackBreakdown?.systemTokens ?? 0;
-  const toolsTokens = prev?.buckets?.toolsTokens ?? fallbackBreakdown?.toolsTokens ?? 0;
-  const activeTokens = systemTokens + toolsTokens + cumulativeSummaryTokens;
-  const contextLimit = prev?.contextLimit ?? fallbackBreakdown?.effectiveLimit ?? null;
-  const telemetry: LiveContextTelemetry = {
-    promptTokens: activeTokens,
-    completionTokens: 0,
-    addedTokens: 0,
-    liveContextTokens: activeTokens,
-    contextLimit,
-    ratio: contextLimit ? Math.min(1, activeTokens / contextLimit) : null,
-    buckets: {
-      systemTokens,
-      toolsTokens,
-      inputTokens: cumulativeSummaryTokens,
-      outputTokens: 0,
-      reasoningTokens: 0,
-      totalTokens: activeTokens,
-    },
-    at: Date.now(),
-  };
-  state.setLiveContext(conversationId, telemetry);
-  void patchConversationConfig(conversationId, { liveContext: telemetry });
-  return telemetry;
+async function syncLiveContextAfterCompaction(conversationId: string): Promise<void> {
+  await awaitConfigSync(conversationId);
+  await useStore.getState().recomputeContext(conversationId);
 }
-
 
 async function compactAndReport(
   conversationId: string,
@@ -561,8 +594,7 @@ async function compactAndReport(
   });
   const showNotice = useStore.getState().showNotice;
   if (outcome && 'covered' in outcome) {
-    syncLiveContextAfterCompaction(conversationId, outcome.cumulativeSummaryTokens);
-    await awaitConfigSync(conversationId);
+    await syncLiveContextAfterCompaction(conversationId);
     if (outcome.prePassed) {
       showNotice('compact.prePassed');
     } else {
@@ -785,11 +817,14 @@ const ORPHANED_FLAG_MS = 9_000;
 
 const REATTACH_COOLDOWN_MS = 8_000;
 const REATTACH_MAX_ATTEMPTS = 3;
+// Short ladder used after a dropped live stream before falling back to a fresh
+// Continue run: reattaching replays the turn journal (tool calls included).
+const REATTACH_PROBE_DELAYS_MS = [0, 600, 1_500, 3_000, 6_000];
 const resumeAttemptAt = new Map<string, number>();
 const resumeAttempts = new Map<string, number>();
 
 
-const FOLLOW_CADENCE_MS = 5_000;
+const FOLLOW_CADENCE_MS = 1_000;
 const followRefreshAt = new Map<string, number>();
 
 const followPreviouslyLive = new Set<string>();
@@ -805,7 +840,7 @@ async function followRefreshBody(conversationId: string): Promise<void> {
   const fetched = await fetchConversationDetail(conversationId);
   if (!fetched) return;
   if (attachedConversations.has(conversationId)) return;
-  useStore.getState().adoptFetchedBody(fetched);
+  useStore.getState().adoptFetchedBody(fetched, { preferServerLive: true });
 }
 
 
@@ -898,6 +933,13 @@ export function useChatController() {
   useEffect(() => {
     const evaluate = (): void => {
       const state = useStore.getState();
+      if (
+        pushedCompactionRef.current.size === 0 &&
+        Object.keys(state.genRunning).length === 0 &&
+        attachedConversations.size === 0
+      ) {
+        return;
+      }
       for (const conversation of state.conversations) {
         const running =
           Boolean(state.genRunning[conversation.id]) || attachedConversations.has(conversation.id);
@@ -919,10 +961,14 @@ export function useChatController() {
           compactThresholdTokens: settings.compactThresholdTokens ?? null,
           compactThresholdRatio: settings.compactThresholdRatio ?? null,
           maxContextTokens: settings.maxContextTokens ?? null,
-        }).catch((error: unknown) => {
-          const detail = error instanceof Error ? error.message : String(error);
-          useStore.getState().showNotice('compact.configFailed', undefined, { detail });
-        });
+        })
+          .then((res) => {
+            if (res?.summary) useStore.getState().adoptServerSummary(res.summary);
+          })
+          .catch((error: unknown) => {
+            const detail = error instanceof Error ? error.message : String(error);
+            useStore.getState().showNotice('compact.configFailed', undefined, { detail });
+          });
         const caps = resolveCapability(
           conversation.providerId || state.providerId,
           conversation.model || state.model,
@@ -939,51 +985,48 @@ export function useChatController() {
     return useStore.subscribe(evaluate);
   }, []);
 
-  const stop = useCallback(() => {
-    const id = useStore.getState().activeId;
-    if (!id) return;
-    const record = storage.loadStreamIds()[id];
-    stoppedStreams.set(id, record?.streamId ?? null);
+  const stopConversationRun = useCallback((id: string) => {
+    const streamId = activeStreamIds.get(id) ?? storage.loadStreamIds()[id]?.streamId ?? null;
+    stoppedStreams.set(id, streamId);
     userStoppedRuns.add(id);
     useStore.getState().markRunStopped(id);
-    refreshLiveStreamsNow();
-    if (record) {
-      void fetch(`/api/chat/stream/${encodeURIComponent(record.streamId)}/abort`, { method: 'POST' }).catch(
-        () => undefined,
-      );
-      storage.clearStreamId(id);
-    }
+    activeStreamIds.delete(id);
+    storage.clearStreamId(id);
     autoRetryPending.current.delete(id);
     useStore.getState().setGenRunning(id, false);
+    preflightAbortControllers.get(id)?.abort();
     abortsRef.current.get(id)?.abort();
+    void fetch(`/api/chat/conversation/${encodeURIComponent(id)}/abort`, {
+      method: 'POST',
+      keepalive: true,
+    }).catch(() => undefined);
+    if (streamId) {
+      void fetch(`/api/chat/stream/${encodeURIComponent(streamId)}/abort`, {
+        method: 'POST',
+        keepalive: true,
+      }).catch(() => undefined);
+    }
+    refreshLiveStreamsNow();
+    window.setTimeout(() => void flushServerSync(), 120);
     if (useStore.getState().compactingId === id) {
       abortCompaction(id);
       useStore.getState().setCompacting(null);
     }
   }, []);
 
+  const stop = useCallback(() => {
+    const id = useStore.getState().activeId;
+    if (!id) return;
+    stopConversationRun(id);
+  }, [stopConversationRun]);
+
   
-  const stopRun = useCallback((conversationId: string) => {
-    const id = conversationId;
-    const record = storage.loadStreamIds()[id];
-    stoppedStreams.set(id, record?.streamId ?? null);
-    userStoppedRuns.add(id);
-    useStore.getState().markRunStopped(id);
-    refreshLiveStreamsNow();
-    if (record) {
-      void fetch(`/api/chat/stream/${encodeURIComponent(record.streamId)}/abort`, { method: 'POST' }).catch(
-        () => undefined,
-      );
-      storage.clearStreamId(id);
-    }
-    autoRetryPending.current.delete(id);
-    useStore.getState().setGenRunning(id, false);
-    abortsRef.current.get(id)?.abort();
-    if (useStore.getState().compactingId === id) {
-      abortCompaction(id);
-      useStore.getState().setCompacting(null);
-    }
-  }, []);
+  const stopRun = useCallback(
+    (conversationId: string) => {
+      stopConversationRun(conversationId);
+    },
+    [stopConversationRun],
+  );
 
   
   const resumeCrashedRun = useCallback((conversationId: string, runId: string) => {
@@ -1007,54 +1050,7 @@ export function useChatController() {
 
   
   const setProbation = useCallback((conversationId: string, level: TrustTier) => {
-    const state = useStore.getState();
-    const conversation = state.conversations.find((entry) => entry.id === conversationId);
-    if (!conversation) return;
-
-    for (const turn of conversation.turns) {
-      if (turn.kind === 'probation' && turn.role === 'assistant') {
-        state.updateTurn(conversationId, turn.id, {
-          kind: undefined,
-          probationMeta: undefined,
-          outputFrozenMeta: undefined,
-          content: turn.outputFrozenMeta?.content ?? turn.content,
-        });
-      }
-    }
-
-    const live = useStore.getState().conversations.find((entry) => entry.id === conversationId);
-    if (!live) return;
-    const drop = new Set(live.turns.filter((turn) => turn.kind === 'probation' && turn.role === 'user').map((turn) => turn.id));
-    if (drop.size > 0) {
-      state.dropTurns(conversationId, [...drop]);
-    }
-
-    state.patchConversation(conversationId, {
-      trust: {
-        ...live.trust,
-        ...tierState(level),
-        escalatedAt: Date.now(),
-        continueCount: 0,
-        continueSeized: false,
-      },
-    });
-
-    if (!live.settings.probation?.enabled) {
-      state.updateSettings({ probation: { enabled: true } }, conversationId);
-    }
-
-    if (level === 1) {
-      useStore.getState().showNotice('probation.reset');
-      return;
-    }
-
-    useStore
-      .getState()
-      .showNotice(
-        level === 4 ? 'probation.tier4Frozen' : 'probation.setManual',
-        level === 4 ? undefined : { tier: level },
-        level >= 3 ? { tone: 'warn' } : undefined,
-      );
+    applyConversationProbation(conversationId, level);
   }, []);
 
   
@@ -1150,8 +1146,26 @@ export function useChatController() {
         conversationId = newConversation({ providerId, model });
       }
 
-      await useStore.getState().hydrateConversation(conversationId);
-      await awaitConfigSync(conversationId);
+      if (continueOnly && userStoppedRuns.has(conversationId)) {
+        return;
+      }
+
+      const preflightController = new AbortController();
+      preflightAbortControllers.set(conversationId, preflightController);
+      try {
+        await useStore.getState().hydrateConversation(conversationId);
+        if (preflightController.signal.aborted || (continueOnly && userStoppedRuns.has(conversationId))) {
+          return;
+        }
+        await flushConfigSync(conversationId);
+        if (preflightController.signal.aborted || (continueOnly && userStoppedRuns.has(conversationId))) {
+          return;
+        }
+      } finally {
+        if (preflightAbortControllers.get(conversationId) === preflightController) {
+          preflightAbortControllers.delete(conversationId);
+        }
+      }
 
       const conversation = useStore
         .getState()
@@ -1173,6 +1187,9 @@ export function useChatController() {
             storage.clearStreamId(conversationId);
           }
         } catch {  }
+        if (preflightController.signal.aborted || (continueOnly && userStoppedRuns.has(conversationId))) {
+          return;
+        }
         if (useStore.getState().genRunning[conversationId]) {
           showNotice('send.alreadyGenerating');
           return;
@@ -1260,8 +1277,7 @@ export function useChatController() {
             signal: controller.signal,
           });
           if (outcome && 'covered' in outcome) {
-            syncLiveContextAfterCompaction(conversationId, outcome.cumulativeSummaryTokens);
-            await awaitConfigSync(conversationId);
+            await syncLiveContextAfterCompaction(conversationId);
             if (outcome.prePassed) {
               useStore.getState().showNotice('compact.prePassed');
             } else {
@@ -1298,6 +1314,9 @@ export function useChatController() {
 
       if (!continueOnly && !resume) {
         appendTurn(conversationId, userTurn);
+        // Persist the new user turn immediately: a refresh right after Stop must
+        // never come back to a conversation that predates this message.
+        void flushServerSync();
         const liveNow = useStore.getState().conversations.find((entry) => entry.id === conversationId);
         const lockedNow = liveNow
           ? (liveNow.settings.enforcement?.level ?? (liveNow.settings.lockdown?.active ? 4 : 0)) >= 4
@@ -1422,12 +1441,17 @@ export function useChatController() {
         stampProcessingTime(conversationId, assistantTurn.id, runStartEpoch);
         abortsRef.current.delete(conversationId);
         if (!continueOnly && !resume) {
+          // A Stop can land before the stream opens. The user's message is
+          // already on screen and must stay there (dropping it is how the
+          // newest turn vanished after Stop + refresh); only the empty
+          // assistant placeholder is marked as stopped.
           const state = useStore.getState();
           const conv = state.conversations.find((entry) => entry.id === conversationId);
-          if (conv && conv.turns.some((turn) => turn.id === userTurn.id)) {
-            state.dropTurns(conversationId, [userTurn.id]);
+          if (conv && conv.turns.some((turn) => turn.id === assistantTurn.id)) {
+            state.updateTurn(conversationId, assistantTurn.id, { finishReason: 'user_stop' });
           }
         }
+        void flushServerSync();
         return;
       }
 
@@ -1436,8 +1460,10 @@ export function useChatController() {
       let failure: string | undefined;
       let connectionLost = false;
       let resumeUnavailable = false;
+      let pendingFreezeContinue = false;
       
       let forcedFinish: string | undefined;
+      let sawDone = false;
       
       let guardCompaction: { liveContextTokens: number; contextLimit: number | null } | null = null;
       let failedTool = false;
@@ -1478,7 +1504,7 @@ export function useChatController() {
           reasoning,
           segments: segments.map((segment) => ({ ...segment })),
           injections: injections.map((injection) => ({ ...injection })),
-          ...(building$ ? { building: building$ } : {}),
+          building: building$,
           inFlightTool: inFlight$,
         });
       };
@@ -1576,6 +1602,7 @@ export function useChatController() {
             case 'stream_id':
               assistantTurn = { ...assistantTurn, id: adoptServerTurnId(conversationId, event.turnId, assistantTurn) };
               if (event.id) {
+                registerActiveStreamId(conversationId, event.id);
                 storage.saveStreamId(conversationId, {
                   streamId: event.id,
                   providerId: runProviderId,
@@ -1642,10 +1669,30 @@ export function useChatController() {
               break;
             }
             case 'tool_building': {
-              
-              const frame = event.building;
-              if (!frame) break;
-              
+              const rawFrame = event.building ?? (
+                event.tools
+                  ? {
+                      count: event.count ?? event.tools.length,
+                      bytes:
+                        event.bytes ??
+                        event.tools.reduce((sum, tool) => sum + (tool.bytes ?? 0), 0),
+                      tools: event.tools,
+                    }
+                  : undefined
+              );
+              if (!rawFrame) break;
+              const normalizedTools = rawFrame.tools.map((tool) => ({
+                ...tool,
+                name:
+                  tool.name.startsWith('agent__') && tool.name.length > 7
+                    ? tool.name.slice(7)
+                    : tool.name,
+              }));
+              const frame = {
+                count: rawFrame.count,
+                bytes: rawFrame.bytes,
+                tools: normalizedTools,
+              };
               const head = frame.tools[frame.tools.length - 1];
               if (head && head.name) {
                 inFlight$ = {
@@ -1701,6 +1748,14 @@ export function useChatController() {
               break;
             }
             case 'tool_result': {
+              const resultText =
+                coerceDelta(event.summary) ??
+                (typeof event.summary === 'string' ? event.summary : '');
+              const payloadText = resultText + (event.diff ?? '');
+              const payloadBytes = payloadText
+                ? new TextEncoder().encode(payloadText).length
+                : undefined;
+              let matchedIndex = -1;
               for (let i = segments.length - 1; i >= 0; i -= 1) {
                 const segment = segments[i];
                 if (segment.type !== 'tool' || segment.summary !== undefined) continue;
@@ -1708,55 +1763,67 @@ export function useChatController() {
                   ? segment.toolCallId === event.toolCallId
                   : segment.toolName === event.toolName;
                 if (!paired) continue;
-                const resultText =
-                  coerceDelta(event.summary) ??
-                  (typeof event.summary === 'string' ? event.summary : '');
-                const payloadText = resultText + (event.diff ?? '');
+                matchedIndex = i;
                 segments[i] = {
                   ...segment,
                   toolCallId: segment.toolCallId ?? event.toolCallId,
                   summary: resultText,
                   ok: event.ok !== false,
-                  payloadBytes: payloadText
-                    ? new TextEncoder().encode(payloadText).length
-                    : undefined,
+                  payloadBytes,
                   diff: event.diff,
                   diffstat: event.diffstat,
                   toolImages: event.images,
                   visual: event.visual,
                 };
-                if (event.panelUrl && event.ok !== false) {
-                  openBrowserPanelOnce(event.panelUrl, conversationId);
-                }
-                if (event.ok === false) {
-                  failedTool = true;
-                  failedToolSteps += 1;
-                } else if (failedTool) {
-                  sawProgressAfterToolError = true;
-                }
-                inFlight$ = undefined;
-                if (event.toolName === 'image' && event.ok !== false && typeof event.summary === 'string') {
-                  const urls = [...event.summary.matchAll(/\/api\/images\/local\/[a-zA-Z0-9_-]+\.(?:png|jpe?g|webp)/g)].map(
-                    (match) => match[0],
-                  );
-                  if (urls.length > 0) useStore.getState().pushGalleryUrls(urls);
-                }
-                // NOTE: the event's toolName is UNPREFIXED (server strips the
-                if (event.toolName === 'harness_choice') {
-                  let choice: 'apologize' | 'continue' = 'continue';
-                  try {
-                    const parsed = JSON.parse(segment.args ?? '{}') as { choice?: string };
-                    if (parsed.choice === 'apologize') choice = 'apologize';
-                  } catch {
-                  }
-                  frozenChoiceHandled = true;
-                  if (event.ok !== false) {
-                    void releaseFrozen(conversationId, assistantTurn.id, choice);
-                  }
-                }
                 break;
               }
-              
+              if (matchedIndex < 0) {
+                segments.push({
+                  id: nextSegmentId('tool'),
+                  type: 'tool',
+                  toolCallId: event.toolCallId,
+                  serverName: event.serverName ?? '?',
+                  toolName: event.toolName ?? '?',
+                  startedAt: Date.now(),
+                  summary: resultText,
+                  ok: event.ok !== false,
+                  payloadBytes,
+                  diff: event.diff,
+                  diffstat: event.diffstat,
+                  toolImages: event.images,
+                  visual: event.visual,
+                });
+                matchedIndex = segments.length - 1;
+              }
+              const matchedSegment = segments[matchedIndex] as Extract<import('../types').TurnSegment, { type: 'tool' }>;
+              if (event.panelUrl && event.ok !== false) {
+                openBrowserPanelOnce(event.panelUrl, conversationId);
+              }
+              if (event.ok === false) {
+                failedTool = true;
+                failedToolSteps += 1;
+              } else if (failedTool) {
+                sawProgressAfterToolError = true;
+              }
+              if (event.toolName === 'image' && event.ok !== false && typeof event.summary === 'string') {
+                const urls = [...event.summary.matchAll(/\/api\/images\/local\/[a-zA-Z0-9_-]+\.(?:png|jpe?g|webp)/g)].map(
+                  (match) => match[0],
+                );
+                if (urls.length > 0) useStore.getState().pushGalleryUrls(urls);
+              }
+              // NOTE: the event's toolName is UNPREFIXED (server strips the
+              if (event.toolName === 'harness_choice') {
+                let choice: 'apologize' | 'continue' = 'continue';
+                try {
+                  const parsed = JSON.parse(matchedSegment.args ?? '{}') as { choice?: string };
+                  if (parsed.choice === 'apologize') choice = 'apologize';
+                } catch {
+                }
+                frozenChoiceHandled = true;
+                if (event.ok !== false) {
+                  void releaseFrozen(conversationId, assistantTurn.id, choice);
+                }
+              }
               const awaitingResult = segments.some(
                 (segment) => segment.type === 'tool' && segment.summary === undefined,
               );
@@ -1995,14 +2062,15 @@ export function useChatController() {
                     buckets.inputTokens +
                     buckets.outputTokens +
                     buckets.reasoningTokens;
+              const contextLimit = event.contextLimit ?? current?.contextLimit ?? null;
               useStore.getState().setLiveContext(conversationId, {
                 promptTokens: current?.promptTokens ?? 0,
                 completionTokens: current?.completionTokens ?? 0,
                 addedTokens: current?.addedTokens ?? 0,
                 liveContextTokens: liveTotal,
-                contextLimit: current?.contextLimit ?? null,
-                ratio: current?.contextLimit
-                  ? Math.min(1, liveTotal / current.contextLimit)
+                contextLimit,
+                ratio: contextLimit
+                  ? Math.min(1, liveTotal / contextLimit)
                   : null,
                 buckets: { ...buckets, totalTokens: liveTotal },
                 at: Date.now(),
@@ -2027,11 +2095,16 @@ export function useChatController() {
               }
               break;
             case 'done':
+              sawDone = true;
               forcedFinish = event.finishReason ?? forcedFinish;
               break;
             default:
               break;
           }
+        }
+        if (!controller.signal.aborted && !sawDone && !failure) {
+          failure = 'Stream connection closed unexpectedly before completion.';
+          connectionLost = true;
         }
       } catch (error) {
         if (!controller.signal.aborted) {
@@ -2071,7 +2144,7 @@ export function useChatController() {
               ...(evaded ? { evadeAt: Date.now() } : {}),
             } as NonNullable<typeof postRun.trust>,
           });
-          void send('', conversationId, undefined, { continueOnly: true });
+          pendingFreezeContinue = true;
           useStore
             .getState()
             .showNotice(evaded ? 'probation.evadeReminder' : 'probation.continueBurning', { count });
@@ -2086,6 +2159,7 @@ export function useChatController() {
           }
         }
         abortsRef.current.delete(conversationId);
+        clearActiveStreamTracking(conversationId);
         attachedConversations.delete(conversationId);
         orphanedSince.delete(conversationId);
         useStore.getState().settleLiveContext(conversationId);
@@ -2381,6 +2455,10 @@ export function useChatController() {
       } else {
         runSettled.delete(conversationId);
       }
+
+      if (pendingFreezeContinue && !userStoppedRuns.has(conversationId) && !controller.signal.aborted) {
+        void send('', conversationId, undefined, { continueOnly: true });
+      }
     },
     [
       activeId,
@@ -2407,6 +2485,9 @@ export function useChatController() {
       const streams = snapshot.byConversation;
       const state = useStore.getState();
       for (const [conversationId, streamId] of streams) {
+        if (!stoppedStreams.has(conversationId)) {
+          activeStreamIds.set(conversationId, streamId);
+        }
         if (attachedConversations.has(conversationId)) continue;
         if (resumeInFlight.has(conversationId)) continue;
         if (autoContinueFired.has(conversationId)) continue;
@@ -2559,6 +2640,12 @@ export function useChatController() {
   
   const resumeAfterReconnect = useCallback(
     (conversationId: string) => {
+      // A user Stop is never a connection loss: do not resurrect the run.
+      if (userStoppedRuns.has(conversationId)) {
+        autoRetryPending.current.delete(conversationId);
+        useStore.getState().setGenRunning(conversationId, false);
+        return;
+      }
       void (async () => {
         const deadline = Date.now() + 45_000;
         let alive = false;
@@ -2590,15 +2677,32 @@ export function useChatController() {
         if (!useStore.getState().genRunning[conversationId]) return;
         const resumeRecord = storage.loadStreamIds()[conversationId];
         if (resumeRecord) {
-          try {
-            const probe = await probeResume(resumeRecord.streamId);
-            if (probe.live) {
+          // Retry the probe with a short backoff: the proxy/socket may be up a
+          // moment before the stream registry answers, and `live` also covers a
+          // finished-but-resumable stream whose journal still replays every
+          // tool_call/tool_result of the turn.
+          for (const delay of REATTACH_PROBE_DELAYS_MS) {
+            if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+            if (!useStore.getState().genRunning[conversationId]) {
+              autoRetryPending.current.delete(conversationId);
+              return;
+            }
+            let probe: { ok: boolean; live: boolean } | null = null;
+            try {
+              probe = await probeResume(resumeRecord.streamId);
+            } catch {
+              probe = null;
+            }
+            if (probe?.live) {
+              autoRetryPending.current.delete(conversationId);
               void sendRef.current('', conversationId, undefined, { resumeStreamId: resumeRecord.streamId });
               return;
             }
-          } catch {
+            // 204: the stream outgrew its replay buffer; retrying cannot help.
+            if (probe?.ok && !probe.live) break;
           }
         }
+        autoRetryPending.current.delete(conversationId);
         void sendRef.current('', conversationId, undefined, { continueOnly: true });
       })();
     },
@@ -2674,14 +2778,7 @@ export function useChatController() {
   
   const setEnforcement = useCallback(
     (conversationId: string, level: 0 | 1 | 2 | 3 | 4 | 5, reason: string) => {
-      const state = useStore.getState();
-      const patch: Partial<ChatSettings> = {
-        enforcement: { level, mode: 'manual', message: reason },
-      };
-      state.updateSettings(patch, conversationId);
-      useStore
-        .getState()
-        .showNotice('enforcement.armed', undefined, level >= 3 ? { tone: 'warn' } : undefined);
+      applyConversationEnforcement(conversationId, level, reason);
     },
     [],
   );

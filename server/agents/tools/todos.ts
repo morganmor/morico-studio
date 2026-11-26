@@ -28,10 +28,7 @@ export async function todoCreateTool(args: Record<string, unknown>, ctx: AgentTo
     return {
       ok: true,
       isError: false,
-      text:
-        'Todo created (state: pending).\n' + renderTodoSummary(todo) +
-        '\n\nBefore you start it, move it to in_progress with an activeForm describing the work ' +
-        'happening right now.',
+      text: 'Todo created (state: in_progress).\n' + renderTodoSummary(todo),
     };
   } catch (error) {
     return { ok: false, isError: true, text: error instanceof Error ? error.message : 'todo_create failed.' };
@@ -62,9 +59,19 @@ function falseCompletionDenial(sessionId: string, todoId: string): string | null
 
 export async function todoUpdateTool(args: Record<string, unknown>, ctx: AgentToolContext): Promise<HarnessToolResult> {
   const sessionId = requireGoalSession(ctx);
-  const todoId = str(args, 'todoId').trim();
-  if (!todoId) {
-    return { ok: false, isError: true, text: 'todo_update needs the "todoId" (read todo_list first if unsure).' };
+  const manyIds = Array.isArray(args.todoIds)
+    ? args.todoIds
+        .filter((entry): entry is string => typeof entry === 'string' && entry.trim().length > 0)
+        .map((entry) => entry.trim())
+    : [];
+  const singleId = str(args, 'todoId').trim();
+  const todoIds = manyIds.length > 0 ? [...new Set(manyIds)] : singleId ? [singleId] : [];
+  if (todoIds.length === 0) {
+    return {
+      ok: false,
+      isError: true,
+      text: 'todo_update needs "todoId" or "todoIds" (read todo_list first if unsure).',
+    };
   }
 
   const patch: TodoPatch = {};
@@ -81,9 +88,10 @@ export async function todoUpdateTool(args: Record<string, unknown>, ctx: AgentTo
     patch.priority = priority as TodoPriority;
   }
 
-  const current = listTodos(sessionId).find((entry) => entry.id === todoId);
-  let completedFromPending = false;
-  if (current) {
+  const todos = listTodos(sessionId);
+  for (const todoId of todoIds) {
+    const current = todos.find((entry) => entry.id === todoId);
+    if (!current) continue;
     let target: TodoState;
     try {
       target = targetStateOf(current, patch);
@@ -91,17 +99,17 @@ export async function todoUpdateTool(args: Record<string, unknown>, ctx: AgentTo
       return { ok: false, isError: true, text: error instanceof Error ? error.message : 'todo_update failed.' };
     }
     if (target === 'completed' && current.state !== 'completed') {
-      completedFromPending = current.state === 'pending';
       const denial = falseCompletionDenial(sessionId, todoId);
       if (denial) return { ok: false, isError: true, errorCode: 'false_completion_blocked', text: denial };
     }
   }
 
   try {
-    const todo = updateTodo(sessionId, todoId, patch);
+    const updated: Todo[] = [];
+    for (const todoId of todoIds) updated.push(updateTodo(sessionId, todoId, patch));
     ctx.onTodosChanged?.(sessionId);
-    const healed = completedFromPending ? ' (pending → completed: explicit intent, build gate passed)' : '';
-    return { ok: true, isError: false, text: 'Todo updated.' + healed + '\n' + renderTodoSummary(todo) };
+    const head = updated.length === 1 ? 'Todo updated.' : `Todos updated (${updated.length}).`;
+    return { ok: true, isError: false, text: head + '\n' + updated.map(renderTodoSummary).join('\n') };
   } catch (error) {
     return { ok: false, isError: true, text: error instanceof Error ? error.message : 'todo_update failed.' };
   }
@@ -118,11 +126,8 @@ export async function todoListTool(_args: Record<string, unknown>, ctx: AgentToo
   const pending = todos.filter((todo) => todo.state === 'pending').length;
   const done = todos.filter((todo) => todo.state === 'completed').length;
   const head = active + ' in_progress, ' + pending + ' pending, ' + done + ' completed:';
-  const notes: string[] = [];
-  if (active > 1) notes.push('WARNING: more than one todo is in_progress — the state machine allows one.');
   const body = head + '\n' + todos.map(renderTodoSummary).join('\n');
-  const suffix = notes.length > 0 ? '\n\n' + notes.join('\n') : '';
-  return { ok: true, isError: false, text: truncateOutput(body + suffix) };
+  return { ok: true, isError: false, text: truncateOutput(body) };
 }
 
 export async function todoDeleteTool(args: Record<string, unknown>, ctx: AgentToolContext): Promise<HarnessToolResult> {
@@ -132,7 +137,13 @@ export async function todoDeleteTool(args: Record<string, unknown>, ctx: AgentTo
     return { ok: false, isError: true, text: 'todo_delete needs the "todoId".' };
   }
   if (!deleteTodo(sessionId, todoId)) {
-    return { ok: false, isError: true, text: `Unknown todo id: ${todoId}` };
+    // Safe no-op: completed todos are auto-purged at turn end, so a late
+    // todo_delete from habit must not fail.
+    return {
+      ok: true,
+      isError: false,
+      text: `Todo ${todoId} is not in this session (already completed and auto-purged, or never existed) — nothing to delete.`,
+    };
   }
   ctx.onTodosChanged?.(sessionId);
   return { ok: true, isError: false, text: `Todo ${todoId} deleted.` };

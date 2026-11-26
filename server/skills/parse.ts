@@ -4,6 +4,8 @@ export interface SkillFrontmatter {
   
   name: string;
   
+  displayName?: string;
+  
   description: string;
   license?: string;
   compatibility?: string;
@@ -96,9 +98,11 @@ export function parseSkillMd(raw: string): ParsedSkill {
 
   const name = values.name ?? '';
   const description = values.description ?? '';
+  const displayName = (values.displayName ?? values.title ?? '').trim();
   const frontmatter: SkillFrontmatter = {
     name,
     description,
+    ...(displayName ? { displayName } : {}),
     ...(values.license ? { license: values.license } : {}),
     ...(values.compatibility ? { compatibility: values.compatibility } : {}),
     ...(values['allowed-tools'] ? { allowedTools: values['allowed-tools'] } : {}),
@@ -111,6 +115,7 @@ export function parseSkillMd(raw: string): ParsedSkill {
   else if (name.length > 64) problem = 'name exceeds 64 characters';
   else if (!description.trim()) problem = 'missing description';
   else if (description.length > 1024) problem = 'description exceeds 1024 characters';
+  else if (displayName.length > 80) problem = 'displayName exceeds 80 characters';
 
   return {
     frontmatter,

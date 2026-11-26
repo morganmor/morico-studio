@@ -1,6 +1,7 @@
 
 
 import { mkdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { mkdir, rename, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
 
@@ -67,6 +68,48 @@ export function atomicWriteJson(
 
   try {
     ops.unlink(tmp);
+  } catch {
+  }
+}
+
+export async function atomicWriteJsonAsync(
+  file: string,
+  payload: unknown,
+  opts: { backoffMs?: number[] } = {},
+): Promise<void> {
+  const backoff = opts.backoffMs ?? DEFAULT_BACKOFF_MS;
+  const data = `${JSON.stringify(payload, null, 2)}\n`;
+  await mkdir(path.dirname(file), { recursive: true });
+
+  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+  let lastError: unknown;
+  let renameWorked = false;
+  try {
+    await writeFile(tmp, data);
+    for (const waitMs of backoff) {
+      try {
+        await rename(tmp, file);
+        renameWorked = true;
+        break;
+      } catch (error) {
+        lastError = error;
+        await new Promise((resolve) => setTimeout(resolve, waitMs));
+      }
+    }
+  } catch (error) {
+    lastError = error;
+  }
+
+  if (!renameWorked) {
+    try {
+      await writeFile(file, data);
+    } catch {
+      throw lastError ?? new Error(`atomicWriteJsonAsync failed for ${file}`);
+    }
+  }
+
+  try {
+    await unlink(tmp);
   } catch {
   }
 }

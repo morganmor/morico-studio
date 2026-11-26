@@ -12,6 +12,7 @@ import type {
   ImageSession,
   ImageSessionItem,
   ImageSettings,
+  LiveContextTelemetry,
   ProviderKind,
   ProviderModelConfig,
   ProviderModelEntry,
@@ -364,13 +365,21 @@ export async function pushCompactionConfig(
     compactThresholdRatio: number | null;
     maxContextTokens: number | null;
   },
-): Promise<void> {
+): Promise<{ summary?: ConversationSummary; liveContext?: LiveContextTelemetry }> {
   const response = await fetch('/api/compaction/config', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ conversationId, config }),
   });
   if (!response.ok) await parseError(response);
+  try {
+    return (await response.json()) as {
+      summary?: ConversationSummary;
+      liveContext?: LiveContextTelemetry;
+    };
+  } catch {
+    return {};
+  }
 }
 
 
@@ -615,7 +624,11 @@ export async function decideAgentPermission(
 
 export interface AgentTaskDto {
   id: string;
+  /** `background` = task_start, `run` = the foreground run tool. */
+  kind: 'run' | 'background';
   sessionId: string;
+  /** False when the process belongs to another chat but is still running. */
+  inCurrentSession: boolean;
   command: string;
   cwd: string;
   pid: number | null;
@@ -1565,6 +1578,7 @@ export interface ConversationConfigPatchPayload {
   settings?: Partial<import('../types').ChatSettings>;
   compaction?: import('../types').ConversationCompaction | null;
   hasCompaction?: boolean;
+  trust?: import('../types').Conversation['trust'] | null;
   providerId?: string;
   model?: string;
   liveContext?: import('../types').LiveContextTelemetry | null;
@@ -1585,8 +1599,76 @@ export async function patchConversationConfig(
       },
     );
     if (!response.ok) return null;
-    const data = (await response.json()) as { summary?: ConversationSummary };
+    const data = (await response.json()) as {
+      summary?: ConversationSummary;
+      liveContext?: LiveContextTelemetry;
+    };
+    if (data.summary && data.liveContext && !data.summary.liveContext) {
+      return { ...data.summary, liveContext: data.liveContext };
+    }
     return data.summary ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export async function trimConversationReasoningApi(
+  conversationId: string,
+  initialConversation?: Conversation,
+): Promise<{
+  trimmed: number;
+  conversation: Conversation;
+  summary: ConversationSummary;
+  liveContext: LiveContextTelemetry;
+} | null> {
+  try {
+    const response = await fetch(
+      `/api/conversations/${encodeURIComponent(conversationId)}/trim-reasoning`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(initialConversation ? { initialConversation } : {}),
+      },
+    );
+    if (!response.ok) return null;
+    return (await response.json()) as {
+      trimmed: number;
+      conversation: Conversation;
+      summary: ConversationSummary;
+      liveContext: LiveContextTelemetry;
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function recomputeConversationContextApi(
+  conversationId: string,
+  options?: {
+    initialConversation?: Conversation;
+    overrides?: {
+      providerId?: string;
+      model?: string;
+      settings?: Partial<ChatSettings>;
+      compaction?: import('../types').ConversationCompaction | null;
+      hasCompaction?: boolean;
+    };
+  },
+): Promise<{ liveContext: LiveContextTelemetry; summary?: ConversationSummary } | null> {
+  try {
+    const response = await fetch(
+      `/api/conversations/${encodeURIComponent(conversationId)}/context/recompute`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(options ?? {}),
+      },
+    );
+    if (!response.ok) return null;
+    return (await response.json()) as {
+      liveContext: LiveContextTelemetry;
+      summary?: ConversationSummary;
+    };
   } catch {
     return null;
   }

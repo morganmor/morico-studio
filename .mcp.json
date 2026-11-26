@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "tipolink": {
+      "command": "npx",
+      "args": [
+        "@tipolink/mcp",
+        "mcp"
+      ],
+      "env": {
+        "TIPOLINK_API_KEY": "${TIPOLINK_API_KEY}",
+        "TIPOLINK_API_URL": "${TIPOLINK_API_URL}"
+      }
+    }
+  }
+}

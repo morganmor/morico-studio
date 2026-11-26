@@ -92,8 +92,8 @@ export async function exitPlanModeTool(
     '',
     renderPlan(summary, files, approach, verification, risks),
     '',
-    'Work the plan: keep a todo in_progress for the step you are actually doing, and complete ' +
-      'each one only after its verification passes.',
+    'Work the plan: todos you create are already in_progress, and you complete each one with a ' +
+      'single todo_update call once its work is done.', 
   ];
   if (lock) {
     lines.push(
