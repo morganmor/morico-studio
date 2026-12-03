@@ -29,6 +29,62 @@ test.after(() => {
   rmSync(TEMP_HOME, { recursive: true, force: true });
 });
 
+test('Plain greeting or read-only Q&A without todos never triggers review_user, while file edits do', async () => {
+  const greetingSession = 'session-greeting-only';
+  const greetingGate = createTurnCompletionGate({ enabled: true, sessionId: greetingSession });
+
+  assert.equal(greetingGate.reviewRequired, false);
+  assert.equal(greetingGate.evaluateStop('stop'), null, 'greeting without todos must finish freely');
+
+  // Read-only tools must NOT force review_user either.
+  greetingGate.observeFollowUp([
+    { wireName: 'agent__read_file', text: 'file contents', ok: true },
+    { wireName: 'agent__grep', text: 'matches', ok: true },
+  ]);
+  assert.equal(greetingGate.reviewRequired, false);
+  assert.equal(greetingGate.evaluateStop('stop'), null, 'read-only turn without todos must finish freely');
+
+  // Direct file mutation without creating a todo MUST latch reviewRequired = true.
+  greetingGate.observeFollowUp([
+    { wireName: 'agent__edit_file', text: 'Edited 1 block', ok: true },
+  ]);
+  assert.equal(greetingGate.reviewRequired, true);
+  const blockedAfterEdit = greetingGate.evaluateStop('stop');
+  assert.ok(blockedAfterEdit, 'workspace file mutation must require review_user before ending turn');
+  assert.equal(blockedAfterEdit.reason, 'review_required');
+});
+
+test('Concurrent review_user calls in the same session coalesce into a single pending request', async () => {
+  const sessionId = 'session-coalesce-review';
+  const emitted: string[] = [];
+
+  const first = reviewUserTool(
+    { summary: 'First call' },
+    {
+      sessionId,
+      onReviewUserRequest: (req) => emitted.push(req.id),
+    },
+  );
+  const second = reviewUserTool(
+    { summary: 'Duplicate parallel call' },
+    {
+      sessionId,
+      onReviewUserRequest: (req) => emitted.push(req.id),
+    },
+  );
+
+  await sleep(20);
+  assert.equal(emitted.length, 1, 'must emit only one pending review per session');
+  assert.equal(listPendingReviews(sessionId).length, 1);
+
+  decideReviewUser(emitted[0], 'accepted', '');
+  const [r1, r2] = await Promise.all([first, second]);
+  assert.equal(r1.ok, true);
+  assert.equal(r2.ok, true);
+  assert.match(r1.text, /"status":"accepted"/);
+  assert.match(r2.text, /"status":"accepted"/);
+});
+
 test('Double-Lock Gate blocks voluntary stop while todos are open, then requires review_user acceptance', async () => {
   const sessionId = 'session-double-lock-1';
   const gate = createTurnCompletionGate({ enabled: true, sessionId });

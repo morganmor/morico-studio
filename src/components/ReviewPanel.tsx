@@ -5,10 +5,12 @@ import {
   CheckSquare,
   ChevronDown,
   ChevronUp,
+  History,
   Loader2,
   Maximize2,
   Minus,
   PanelRight,
+  Trash2,
   X,
 } from './icons';
 
@@ -39,6 +41,31 @@ const useReviewDrafts = create<ReviewDraftState>((set) => ({
     }),
 }));
 
+function InlineCountPill({ count }: { count: number }) {
+  if (count <= 0) return null;
+  return (
+    <span
+      style={{
+        display: 'inline-flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        minWidth: 17,
+        height: 17,
+        padding: '0 5px',
+        borderRadius: 999,
+        background: 'rgb(var(--c-accent))',
+        color: 'rgb(var(--c-accent-ink))',
+        fontSize: 10,
+        fontWeight: 700,
+        lineHeight: 1,
+        flexShrink: 0,
+      }}
+    >
+      {count}
+    </span>
+  );
+}
+
 function formatTimeAgo(ts: number): string {
   const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
   if (diffSec < 10) return 'just now';
@@ -60,6 +87,7 @@ function ReviewInteractiveBody({
   const conversations = useStore((state) => state.conversations);
   const selectConversation = useStore((state) => state.selectConversation);
   const resolveReviewRequest = useStore((state) => state.resolveReviewRequest);
+  const clearReviewHistory = useStore((state) => state.clearReviewHistory);
 
   const orderedPending = useMemo(() => {
     const activeFirst: ReviewUserRequest[] = [];
@@ -71,8 +99,26 @@ function ReviewInteractiveBody({
     return [...activeFirst, ...others];
   }, [pendingReviews, activeId]);
 
+  const scopedHistory = useMemo((): ReviewUserHistoryEntry[] => {
+    if (!activeId) return reviewHistory.slice(0, 20);
+    return reviewHistory
+      .filter((entry) => !entry.sessionId || entry.sessionId === activeId)
+      .slice(0, 20);
+  }, [reviewHistory, activeId]);
+
+  const [tab, setTab] = useState<'pending' | 'history'>('pending');
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [decidingId, setDecidingId] = useState<string | null>(null);
+  const prevPendingIdsRef = useRef<string>('');
+
+  // Automatically jump back to the Pending tab whenever a new review arrives.
+  useEffect(() => {
+    const sig = orderedPending.map((item) => item.id).join(',');
+    if (sig && sig !== prevPendingIdsRef.current) {
+      setTab('pending');
+    }
+    prevPendingIdsRef.current = sig;
+  }, [orderedPending]);
 
   const current = useMemo(
     () => orderedPending.find((entry) => entry.id === selectedId) ?? orderedPending[0] ?? null,
@@ -82,12 +128,6 @@ function ReviewInteractiveBody({
   const draft = useReviewDrafts((state) => (current ? state.drafts[current.id] ?? '' : ''));
   const setDraft = useReviewDrafts((state) => state.setDraft);
   const clearDraft = useReviewDrafts((state) => state.clearDraft);
-
-  const scopedHistory = useMemo((): ReviewUserHistoryEntry[] => {
-    if (!activeId) return reviewHistory.slice(0, 8);
-    const matching = reviewHistory.filter((entry) => !entry.sessionId || entry.sessionId === activeId);
-    return (matching.length > 0 ? matching : reviewHistory).slice(0, 8);
-  }, [reviewHistory, activeId]);
 
   const sessionTitleFor = (sessionId?: string): string | null => {
     if (!sessionId) return null;
@@ -112,190 +152,377 @@ function ReviewInteractiveBody({
       style={{
         display: 'flex',
         flexDirection: 'column',
-        gap: 12,
-        padding: compact ? '10px 12px 12px' : '12px',
-        overflowY: 'auto',
+        flex: '1 1 auto',
         minHeight: 0,
-        flex: 1,
+        overflow: 'hidden',
       }}
     >
-      {orderedPending.length > 1 ? (
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-          {orderedPending.map((req, index) => {
-            const active = req.id === current?.id;
-            const label = sessionTitleFor(req.sessionId) ?? `Review #${index + 1}`;
-            return (
-              <button
-                key={req.id}
-                type="button"
-                className="btn xs"
-                onClick={() => setSelectedId(req.id)}
+      {/* Separated Pending vs History tab bar so old & active items NEVER stack together */}
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 6,
+          padding: '6px 10px',
+          borderBottom: '1px solid var(--line)',
+          background: 'rgb(var(--c-canvas))',
+          flexShrink: 0,
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+          <button
+            type="button"
+            onClick={() => setTab('pending')}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 6,
+              height: 26,
+              padding: '0 10px',
+              borderRadius: 'var(--r-sm)',
+              fontSize: 11.5,
+              fontWeight: tab === 'pending' ? 600 : 500,
+              color: tab === 'pending' ? 'rgb(var(--c-ink))' : 'var(--muted)',
+              background: tab === 'pending' ? 'rgb(var(--c-elev))' : 'transparent',
+              border: tab === 'pending' ? '1px solid var(--line)' : '1px solid transparent',
+            }}
+          >
+            <span>Pending</span>
+            <InlineCountPill count={orderedPending.length} />
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab('history')}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 5,
+              height: 26,
+              padding: '0 10px',
+              borderRadius: 'var(--r-sm)',
+              fontSize: 11.5,
+              fontWeight: tab === 'history' ? 600 : 500,
+              color: tab === 'history' ? 'rgb(var(--c-ink))' : 'var(--muted)',
+              background: tab === 'history' ? 'rgb(var(--c-elev))' : 'transparent',
+              border: tab === 'history' ? '1px solid var(--line)' : '1px solid transparent',
+            }}
+          >
+            <History className="ic" style={{ width: 12.5, height: 12.5 }} aria-hidden="true" />
+            <span>Riwayat ({scopedHistory.length})</span>
+          </button>
+        </div>
+
+        {tab === 'history' && scopedHistory.length > 0 ? (
+          <button
+            type="button"
+            className="btn ghost xs"
+            onClick={() => clearReviewHistory(activeId ?? undefined)}
+            title="Bersihkan riwayat review di chat ini"
+          >
+            <Trash2 className="ic" style={{ width: 12, height: 12 }} aria-hidden="true" />
+            Clear
+          </button>
+        ) : null}
+      </div>
+
+      {/* Scrollable middle region — every child has flexShrink: 0 so nothing ever gets crushed */}
+      <div
+        className="inner-scroll"
+        style={{
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 10,
+          padding: compact ? '10px 12px' : '12px',
+          overflowY: 'auto',
+          overscrollBehavior: 'contain',
+          minHeight: 0,
+          flex: '1 1 auto',
+        }}
+      >
+        {tab === 'pending' ? (
+          <>
+            {orderedPending.length > 1 ? (
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, flexShrink: 0 }}>
+                {orderedPending.map((req, index) => {
+                  const active = req.id === current?.id;
+                  const label = sessionTitleFor(req.sessionId) ?? `Review #${index + 1}`;
+                  return (
+                    <button
+                      key={req.id}
+                      type="button"
+                      className="btn xs"
+                      onClick={() => setSelectedId(req.id)}
+                      style={{
+                        maxWidth: 168,
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                        borderColor: active ? 'rgb(var(--c-accent) / 0.55)' : undefined,
+                        background: active ? 'rgb(var(--c-accent) / 0.12)' : undefined,
+                        color: active ? 'rgb(var(--c-ink))' : 'var(--muted)',
+                      }}
+                    >
+                      {index + 1}. {label}
+                    </button>
+                  );
+                })}
+              </div>
+            ) : null}
+
+            {current ? (
+              <div
                 style={{
-                  maxWidth: 160,
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  whiteSpace: 'nowrap',
-                  borderColor: active ? 'rgb(var(--c-accent) / 0.55)' : undefined,
-                  background: active ? 'rgb(var(--c-accent) / 0.12)' : undefined,
-                  color: active ? 'rgb(var(--c-ink))' : 'var(--muted)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 10,
+                  flexShrink: 0,
+                  borderRadius: 'var(--r-md)',
+                  border: '1px solid rgb(var(--c-accent) / 0.35)',
+                  background: 'rgb(var(--c-elev) / 0.5)',
+                  padding: 12,
                 }}
               >
-                {index + 1}. {label}
-              </button>
-            );
-          })}
-        </div>
-      ) : null}
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexShrink: 0 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
+                    <span
+                      aria-hidden="true"
+                      style={{
+                        width: 8,
+                        height: 8,
+                        borderRadius: '50%',
+                        background: 'rgb(var(--c-accent))',
+                        boxShadow: '0 0 0 3px rgb(var(--c-accent) / 0.18)',
+                        flexShrink: 0,
+                      }}
+                    />
+                    <span style={{ fontSize: 12, fontWeight: 600, color: 'rgb(var(--c-ink))' }}>
+                      Menunggu persetujuan Anda
+                    </span>
+                  </div>
+                  <span style={{ fontSize: 11, color: 'var(--faint)', flexShrink: 0 }}>
+                    {formatTimeAgo(current.createdAt)}
+                  </span>
+                </div>
 
-      {current ? (
+                {current.sessionId && current.sessionId !== activeId ? (
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 8,
+                      flexShrink: 0,
+                      borderRadius: 'var(--r-sm)',
+                      background: 'rgb(var(--c-canvas))',
+                      border: '1px solid var(--line)',
+                      padding: '6px 8px',
+                      fontSize: 11.5,
+                    }}
+                  >
+                    <span
+                      style={{
+                        minWidth: 0,
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                        color: 'var(--muted)',
+                      }}
+                    >
+                      Chat: <strong style={{ color: 'rgb(var(--c-ink))' }}>{sessionTitleFor(current.sessionId)}</strong>
+                    </span>
+                    <button
+                      type="button"
+                      className="btn xs ghost"
+                      onClick={() => {
+                        if (current.sessionId) selectConversation(current.sessionId);
+                      }}
+                    >
+                      Buka chat
+                    </button>
+                  </div>
+                ) : null}
+
+                {current.summary ? (
+                  <div
+                    style={{
+                      flexShrink: 0,
+                      borderRadius: 'var(--r-sm)',
+                      border: '1px solid var(--line)',
+                      background: 'rgb(var(--c-canvas))',
+                      padding: '8px 10px',
+                      fontSize: 12.5,
+                      lineHeight: 1.55,
+                      overflowWrap: 'anywhere',
+                    }}
+                  >
+                    <Markdown content={current.summary} />
+                  </div>
+                ) : (
+                  <p style={{ margin: 0, fontSize: 12, color: 'var(--muted)', lineHeight: 1.5 }}>
+                    Seluruh todo telah ditandai selesai. Silakan periksa hasilnya, lalu pilih <strong>Accept</strong> untuk menutup turn atau <strong>Decline</strong> beserta catatan revisi.
+                  </p>
+                )}
+
+                {current.checklist && current.checklist.length > 0 ? (
+                  <div
+                    style={{
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 5,
+                      flexShrink: 0,
+                      borderRadius: 'var(--r-sm)',
+                      border: '1px solid var(--line)',
+                      background: 'rgb(var(--c-canvas))',
+                      padding: '8px 10px',
+                    }}
+                  >
+                    <span style={{ fontSize: 10.5, fontWeight: 600, letterSpacing: '0.04em', textTransform: 'uppercase', color: 'var(--faint)' }}>
+                      Checklist verifikasi
+                    </span>
+                    {current.checklist.map((item, idx) => (
+                      <div key={idx} style={{ display: 'flex', alignItems: 'flex-start', gap: 6, fontSize: 12, color: 'rgb(var(--c-ink))', lineHeight: 1.45 }}>
+                        <Check className="ic" style={{ width: 13, height: 13, marginTop: 2, color: 'rgb(var(--c-ok))', flexShrink: 0 }} aria-hidden="true" />
+                        <span style={{ overflowWrap: 'anywhere' }}>{item}</span>
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+            ) : (
+              <div
+                style={{
+                  flexShrink: 0,
+                  borderRadius: 'var(--r-md)',
+                  border: '1px dashed var(--line)',
+                  padding: '18px 12px',
+                  textAlign: 'center',
+                  color: 'var(--faint)',
+                  fontSize: 12,
+                  lineHeight: 1.5,
+                }}
+              >
+                Tidak ada <code style={{ fontSize: 11.5 }}>review_user</code> yang sedang menunggu.
+                <div style={{ marginTop: 4, fontSize: 11 }}>
+                  Saat agen menyelesaikan semua todo tugas, permintaan persetujuan akan muncul di sini.
+                </div>
+              </div>
+            )}
+          </>
+        ) : scopedHistory.length > 0 ? (
+          scopedHistory.map((item) => {
+            const accepted = item.status === 'accepted';
+            return (
+              <div
+                key={`${item.id}-${item.decidedAt}`}
+                style={{
+                  flexShrink: 0,
+                  borderRadius: 'var(--r-md)',
+                  border: '1px solid var(--line)',
+                  background: 'rgb(var(--c-elev) / 0.35)',
+                  padding: '9px 11px',
+                  fontSize: 11.5,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 5,
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                  <span
+                    style={{
+                      fontWeight: 600,
+                      color: accepted ? 'rgb(var(--c-ok))' : 'rgb(var(--c-danger))',
+                    }}
+                  >
+                    {accepted ? '✓ Accepted' : '✕ Declined'}
+                  </span>
+                  <span style={{ fontSize: 10.5, color: 'var(--faint)' }}>{formatTimeAgo(item.decidedAt)}</span>
+                </div>
+                {item.reason ? (
+                  <p style={{ margin: 0, color: 'rgb(var(--c-ink))', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', lineHeight: 1.45 }}>
+                    <strong>Catatan:</strong> {item.reason}
+                  </p>
+                ) : null}
+                {item.summary ? (
+                  <p
+                    style={{
+                      margin: 0,
+                      color: 'var(--muted)',
+                      whiteSpace: 'pre-wrap',
+                      overflowWrap: 'anywhere',
+                      lineHeight: 1.45,
+                    }}
+                  >
+                    {item.summary}
+                  </p>
+                ) : null}
+              </div>
+            );
+          })
+        ) : (
+          <div
+            style={{
+              flexShrink: 0,
+              borderRadius: 'var(--r-md)',
+              border: '1px dashed var(--line)',
+              padding: '18px 12px',
+              textAlign: 'center',
+              color: 'var(--faint)',
+              fontSize: 12,
+            }}
+          >
+            Belum ada riwayat keputusan review pada chat ini.
+          </div>
+        )}
+      </div>
+
+      {/* Sticky Bottom Action Footer — ALWAYS visible & clickable when a Pending review exists */}
+      {tab === 'pending' && current ? (
         <div
-          className="card"
           style={{
+            flexShrink: 0,
             display: 'flex',
             flexDirection: 'column',
-            gap: 10,
-            padding: 12,
-            border: '1px solid rgb(var(--c-accent) / 0.35)',
-            background: 'rgb(var(--c-elev) / 0.65)',
+            gap: 8,
+            padding: compact ? '9px 12px 11px' : '10px 12px 12px',
+            borderTop: '1px solid var(--line)',
+            background: 'rgb(var(--c-elev) / 0.72)',
           }}
         >
+          <textarea
+            id={`review-reason-${compact ? 'win' : 'dock'}`}
+            rows={2}
+            value={draft}
+            onChange={(event) => setDraft(current.id, event.target.value)}
+            onKeyDown={(event) => {
+              if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
+                event.preventDefault();
+                void handleDecision(draft.trim() ? 'declined' : 'accepted');
+              }
+            }}
+            placeholder="Tulis alasan / revisi jika Decline (opsional untuk Accept)…"
+            aria-label="Alasan review atau catatan revisi"
+            className="field"
+            style={{
+              width: '100%',
+              minHeight: 52,
+              maxHeight: 110,
+              resize: 'vertical',
+              fontSize: 12.5,
+              lineHeight: 1.45,
+            }}
+            disabled={decidingId === current.id}
+          />
+
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
-              <span
-                aria-hidden="true"
-                style={{
-                  width: 8,
-                  height: 8,
-                  borderRadius: '50%',
-                  background: 'rgb(var(--c-accent))',
-                  boxShadow: '0 0 0 3px rgb(var(--c-accent) / 0.18)',
-                  flexShrink: 0,
-                }}
-              />
-              <span style={{ fontSize: 12, fontWeight: 600, color: 'rgb(var(--c-ink))' }}>
-                Awaiting your approval
-              </span>
-            </div>
-            <span style={{ fontSize: 11, color: 'var(--faint)', flexShrink: 0 }}>
-              {formatTimeAgo(current.createdAt)}
+            <span style={{ fontSize: 10.5, color: 'var(--faint)', lineHeight: 1.25 }}>
+              Tanpa timeout · stream aktif
             </span>
-          </div>
-
-          {current.sessionId && current.sessionId !== activeId ? (
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: 8,
-                borderRadius: 'var(--r-md)',
-                background: 'rgb(var(--c-canvas))',
-                border: '1px solid var(--line)',
-                padding: '6px 8px',
-                fontSize: 11.5,
-              }}
-            >
-              <span
-                style={{
-                  minWidth: 0,
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  whiteSpace: 'nowrap',
-                  color: 'var(--muted)',
-                }}
-              >
-                Chat: <strong style={{ color: 'rgb(var(--c-ink))' }}>{sessionTitleFor(current.sessionId)}</strong>
-              </span>
-              <button
-                type="button"
-                className="btn xs ghost"
-                onClick={() => {
-                  if (current.sessionId) selectConversation(current.sessionId);
-                }}
-              >
-                Open chat
-              </button>
-            </div>
-          ) : null}
-
-          {current.summary ? (
-            <div
-              style={{
-                maxHeight: compact ? 168 : 260,
-                overflowY: 'auto',
-                borderRadius: 'var(--r-md)',
-                border: '1px solid var(--line)',
-                background: 'rgb(var(--c-canvas))',
-                padding: '8px 10px',
-                fontSize: 12.5,
-                lineHeight: 1.5,
-              }}
-            >
-              <Markdown content={current.summary} />
-            </div>
-          ) : (
-            <p style={{ margin: 0, fontSize: 12, color: 'var(--muted)' }}>
-              All todos are marked complete. Inspect the output and choose whether to accept and finish the turn, or decline with revision notes.
-            </p>
-          )}
-
-          {current.checklist && current.checklist.length > 0 ? (
-            <div
-              style={{
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 4,
-                borderRadius: 'var(--r-md)',
-                border: '1px solid var(--line)',
-                background: 'rgb(var(--c-canvas))',
-                padding: '7px 10px',
-              }}
-            >
-              <span style={{ fontSize: 10.5, fontWeight: 600, letterSpacing: '0.04em', textTransform: 'uppercase', color: 'var(--faint)' }}>
-                Verification checklist
-              </span>
-              {current.checklist.map((item, idx) => (
-                <div key={idx} style={{ display: 'flex', alignItems: 'flex-start', gap: 6, fontSize: 12, color: 'rgb(var(--c-ink))' }}>
-                  <Check className="ic" style={{ width: 13, height: 13, marginTop: 2, color: 'rgb(var(--c-ok))', flexShrink: 0 }} aria-hidden="true" />
-                  <span>{item}</span>
-                </div>
-              ))}
-            </div>
-          ) : null}
-
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-            <label
-              htmlFor={`review-reason-${compact ? 'win' : 'dock'}`}
-              style={{ fontSize: 11.5, fontWeight: 500, color: 'var(--muted)' }}
-            >
-              Reason / revision feedback (sent to model on Decline)
-            </label>
-            <textarea
-              id={`review-reason-${compact ? 'win' : 'dock'}`}
-              rows={compact ? 2 : 3}
-              value={draft}
-              onChange={(event) => setDraft(current.id, event.target.value)}
-              onKeyDown={(event) => {
-                if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
-                  event.preventDefault();
-                  void handleDecision(draft.trim() ? 'declined' : 'accepted');
-                }
-              }}
-              placeholder="Contoh: Bintang di pinggir masih kurang padat, perbaiki lalu cek ulang..."
-              className="field"
-              style={{ width: '100%', resize: 'vertical', fontSize: 12.5, lineHeight: 1.45 }}
-              disabled={decidingId === current.id}
-            />
-          </div>
-
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginTop: 2 }}>
-            <span style={{ fontSize: 11, color: 'var(--faint)', lineHeight: 1.3 }}>
-              No timeout · stream stays alive
-            </span>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
               <button
                 type="button"
                 className="btn danger sm"
+                style={{ minHeight: 32, padding: '0 12px', cursor: 'pointer' }}
                 disabled={decidingId === current.id}
                 onClick={() => void handleDecision('declined')}
               >
@@ -309,6 +536,7 @@ function ReviewInteractiveBody({
               <button
                 type="button"
                 className="btn primary sm"
+                style={{ minHeight: 32, padding: '0 14px', cursor: 'pointer' }}
                 disabled={decidingId === current.id}
                 onClick={() => void handleDecision('accepted')}
               >
@@ -322,125 +550,53 @@ function ReviewInteractiveBody({
             </div>
           </div>
         </div>
-      ) : (
-        <div
-          style={{
-            borderRadius: 'var(--r-md)',
-            border: '1px dashed var(--line)',
-            padding: '14px 12px',
-            textAlign: 'center',
-            color: 'var(--faint)',
-            fontSize: 12,
-            lineHeight: 1.5,
-          }}
-        >
-          No pending <code style={{ fontSize: 11.5 }}>review_user</code> request right now.
-          <div style={{ marginTop: 4, fontSize: 11 }}>
-            When the agent finishes all todos, its review request will appear here and in the navbar.
-          </div>
-        </div>
-      )}
-
-      {scopedHistory.length > 0 ? (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-          <span
-            style={{
-              fontSize: 10.5,
-              fontWeight: 600,
-              letterSpacing: '0.04em',
-              textTransform: 'uppercase',
-              color: 'var(--faint)',
-              padding: '0 2px',
-            }}
-          >
-            Recent decisions
-          </span>
-          {scopedHistory.map((item) => {
-            const accepted = item.status === 'accepted';
-            return (
-              <div
-                key={`${item.id}-${item.decidedAt}`}
-                style={{
-                  borderRadius: 'var(--r-md)',
-                  border: '1px solid var(--line)',
-                  background: 'rgb(var(--c-elev) / 0.35)',
-                  padding: '8px 10px',
-                  fontSize: 11.5,
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: 4,
-                }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                  <span
-                    style={{
-                      fontWeight: 600,
-                      color: accepted ? 'rgb(var(--c-ok))' : 'rgb(var(--c-danger))',
-                    }}
-                  >
-                    {accepted ? 'Accepted' : 'Declined'}
-                  </span>
-                  <span style={{ fontSize: 10.5, color: 'var(--faint)' }}>{formatTimeAgo(item.decidedAt)}</span>
-                </div>
-                {item.reason ? (
-                  <p style={{ margin: 0, color: 'rgb(var(--c-ink))', whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
-                    {item.reason}
-                  </p>
-                ) : item.summary ? (
-                  <p
-                    style={{
-                      margin: 0,
-                      color: 'var(--muted)',
-                      overflow: 'hidden',
-                      textOverflow: 'ellipsis',
-                      whiteSpace: 'nowrap',
-                    }}
-                  >
-                    {item.summary}
-                  </p>
-                ) : null}
-              </div>
-            );
-          })}
-        </div>
       ) : null}
     </div>
   );
 }
 
-export function ReviewDockPanel({ width: _width }: { width?: number }) {
+export function ReviewDockPanel({ width }: { width?: number }) {
   const rightPanelMode = useStore((state) => state.rightPanelMode);
   const setRightPanelMode = useStore((state) => state.setRightPanelMode);
   const setReviewWindowOpen = useStore((state) => state.setReviewWindowOpen);
   const pendingCount = useStore((state) => state.pendingReviews.length);
 
   return (
-    <div className="dock-card" style={{ display: 'flex', height: '100%', minWidth: 0, flexDirection: 'column' }}>
-      <div
+    <aside
+      className="dock-in"
+      aria-label="Review User"
+      style={{
+        width: width ?? '100%',
+        height: '100%',
+        minHeight: 0,
+        minWidth: 0,
+        overflow: 'hidden',
+        display: 'flex',
+        flexDirection: 'column',
+        flexShrink: 0,
+      }}
+    >
+      <header
+        className="dock-head"
         style={{
           display: 'flex',
-          flexWrap: 'wrap',
           alignItems: 'center',
           justifyContent: 'space-between',
-          columnGap: 8,
-          rowGap: 6,
+          gap: 8,
           borderBottom: '1px solid var(--line)',
-          padding: '10px 12px',
+          padding: '0 8px 0 6px',
+          flexShrink: 0,
         }}
       >
         <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
           <RightDockSlot mode={rightPanelMode} onChange={setRightPanelMode} />
-          {pendingCount > 0 ? (
-            <span className="badge" style={{ flexShrink: 0 }}>
-              {pendingCount}
-            </span>
-          ) : null}
+          <InlineCountPill count={pendingCount} />
         </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
           <button
             type="button"
-            className="ib"
-            title="Pop out into floating window"
+            className="ib sm"
+            title="Buka sebagai jendela melayang"
             aria-label="Open review in floating window"
             onClick={() => {
               setRightPanelMode('config');
@@ -451,10 +607,10 @@ export function ReviewDockPanel({ width: _width }: { width?: number }) {
           </button>
           <RightDockCloseButton />
         </div>
-      </div>
+      </header>
 
       <ReviewInteractiveBody compact={false} />
-    </div>
+    </aside>
   );
 }
 
@@ -538,12 +694,13 @@ export function AgentReviewWindow() {
         position: 'fixed',
         right: 16,
         bottom: 16,
-        width: reviewWindowCollapsed ? 286 : 'min(392px, calc(100vw - 24px))',
-        maxHeight: reviewWindowCollapsed ? undefined : 'min(540px, calc(100vh - 84px))',
+        width: reviewWindowCollapsed ? 286 : 'min(404px, calc(100vw - 24px))',
+        maxHeight: reviewWindowCollapsed ? undefined : 'min(500px, calc(100dvh - 88px))',
         transform: `translate3d(${offset.x}px, ${offset.y}px, 0)`,
         zIndex: 35,
         display: 'flex',
         flexDirection: 'column',
+        minHeight: 0,
         borderRadius: 'var(--r-lg)',
         border: pendingCount > 0 ? '1px solid rgb(var(--c-accent) / 0.45)' : '1px solid var(--line)',
         background: 'rgb(var(--c-canvas))',
@@ -558,6 +715,7 @@ export function AgentReviewWindow() {
         onPointerUp={onHeaderPointerUp}
         onPointerCancel={onHeaderPointerUp}
         style={{
+          position: 'relative',
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'space-between',
@@ -593,20 +751,15 @@ export function AgentReviewWindow() {
           >
             Review User
           </span>
-          {pendingCount > 0 ? (
-            <span className="badge" style={{ flexShrink: 0 }}>
-              {pendingCount}
-            </span>
-          ) : null}
+          <InlineCountPill count={pendingCount} />
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 3, flexShrink: 0 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
           <button
             type="button"
-            className="ib"
-            style={{ width: 26, height: 26 }}
+            className="ib sm"
             onClick={() => setReviewWindowCollapsed(!reviewWindowCollapsed)}
-            title={reviewWindowCollapsed ? 'Expand review body' : 'Collapse to compact bar'}
+            title={reviewWindowCollapsed ? 'Perluas panel review' : 'Kecilkan menjadi bar ringkas'}
             aria-label={reviewWindowCollapsed ? 'Expand review panel' : 'Collapse review panel'}
           >
             {reviewWindowCollapsed ? (
@@ -617,20 +770,18 @@ export function AgentReviewWindow() {
           </button>
           <button
             type="button"
-            className="ib"
-            style={{ width: 26, height: 26 }}
+            className="ib sm"
             onClick={openReviewPanelInDock}
-            title="Buka di Sidebar Kanan"
+            title="Pindahkan ke Sidebar Kanan"
             aria-label="Dock review panel to right sidebar"
           >
             <PanelRight className="ic" style={{ width: 14, height: 14 }} aria-hidden="true" />
           </button>
           <button
             type="button"
-            className="ib"
-            style={{ width: 26, height: 26 }}
+            className="ib sm"
             onClick={() => setReviewWindowOpen(false)}
-            title="Sembunyikan panel (tool review tetap aktif — buka lagi dari Navbar atau Sidebar kanan)"
+            title="Sembunyikan jendela (tool review tetap aktif — buka lagi dari Navbar atau Sidebar kanan)"
             aria-label="Hide review window without cancelling review"
           >
             <Minus className="ic" style={{ width: 14, height: 14 }} aria-hidden="true" />

@@ -784,7 +784,7 @@ export function listAgentToolDefs(): AgentToolDef[] {
     {
       wireName: 'agent__review_user',
       description:
-        'Mandatory turn-completion review gate: once ALL todos are completed, call this tool to present your completed work to the user for Accept / Decline review. Pauses (with no timeout) until the user decides in the Review User panel. Returns { status: "accepted" } when approved (unlocking turn completion), or { status: "declined", reason: "<feedback>" } when rejected (forcing you to immediately fix the reported issues in the same turn and call agent__review_user again). Never end a turn without an accepted verdict from this tool, and never call it while open todos remain.',
+        'Mandatory task-completion review gate: whenever you execute todos or modify workspace files in a turn, call this tool once ALL todos are completed to present your finished work to the user for Accept / Decline review. Pauses (with no timeout) until the user decides in the Review User panel. Returns { status: "accepted" } when approved (unlocking turn completion), or { status: "declined", reason: "<feedback>" } when rejected (forcing you to immediately fix the reported issues in the same turn and call agent__review_user again). Do NOT call this tool on plain greetings, casual conversation, clarifications, or read-only Q&A where no todos or file edits occurred, and never call it while open todos remain.',
       inputSchema: {
         type: 'object',
         properties: {

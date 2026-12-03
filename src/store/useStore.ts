@@ -177,6 +177,7 @@ interface AppState {
   toggleReviewWindow: () => void;
   setReviewWindowCollapsed: (collapsed: boolean) => void;
   openReviewPanelInDock: () => void;
+  clearReviewHistory: (sessionId?: string) => void;
 
   
   importConversation: (conversation: Conversation) => string;
@@ -2122,9 +2123,12 @@ export const useStore = create<AppState>((set, get) => ({
   pushReviewRequest: (request) => {
     if (!request.id) return;
     if (get().pendingReviews.some((entry) => entry.id === request.id)) return;
+    const filtered = request.sessionId
+      ? get().pendingReviews.filter((entry) => entry.sessionId !== request.sessionId)
+      : get().pendingReviews;
     const dockedToReview = get().settingsOpen && get().rightPanelMode === 'review';
     set({
-      pendingReviews: [...get().pendingReviews, request],
+      pendingReviews: [...filtered, request],
       reviewWindowCollapsed: false,
       ...(dockedToReview ? {} : { reviewWindowOpen: true }),
     });
@@ -2207,6 +2211,14 @@ export const useStore = create<AppState>((set, get) => ({
     });
     storage.saveSettingsOpen(true);
     storage.saveRightPanelMode('review');
+  },
+
+  clearReviewHistory: (sessionId) => {
+    set({
+      reviewHistory: sessionId
+        ? get().reviewHistory.filter((entry) => entry.sessionId && entry.sessionId !== sessionId)
+        : [],
+    });
   },
 
   setModel: (model) => {

@@ -159,7 +159,22 @@ export function RightDockSlot({
                   <Check className="ic mck" aria-hidden="true" />
                   <span style={{ flex: 1, textAlign: 'left' }}>{item.label}</span>
                   {item.badge ? (
-                    <span className="badge" style={{ marginLeft: 6 }}>
+                    <span
+                      style={{
+                        marginLeft: 6,
+                        minWidth: 16,
+                        height: 16,
+                        padding: '0 5px',
+                        borderRadius: 999,
+                        background: 'rgb(var(--c-accent))',
+                        color: 'rgb(var(--c-accent-ink))',
+                        fontSize: 10,
+                        fontWeight: 700,
+                        lineHeight: '16px',
+                        textAlign: 'center',
+                        flexShrink: 0,
+                      }}
+                    >
                       {item.badge}
                     </span>
                   ) : null}

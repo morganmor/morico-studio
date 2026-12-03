@@ -224,14 +224,52 @@ export function wrapUpInstruction(reason: LoopStopReason): string {
 import type { AskAnswer as AskAnswerWire, AskUserRequest } from '../agents/tools/ask.js';
 import {
   collectOpenTodoItems,
+  hasSessionTodoOrGoalWork,
   reviewVerdictFromToolOutput,
   type ReviewUserRequest,
 } from '../agents/tools/reviewUser.js';
 
 const VOLUNTARY_STOP_REASONS = new Set(['stop', 'end_turn', 'STOP']);
 
+const REVIEW_TRIGGER_WIRE_TOOLS = new Set([
+  'agent__todo_create',
+  'agent__todo_update',
+  'agent__goal_create',
+  'agent__goal_update',
+  'agent__write',
+  'agent__edit_file',
+  'agent__multi_edit',
+  'agent__edit_lines',
+  'agent__edit_between',
+  'agent__insert_at_line',
+  'agent__apply_patch',
+  'agent__layout_edit',
+  'agent__delete',
+  'agent__rename',
+  'agent__move',
+  'agent__scaffold',
+]);
+
+const POST_REVIEW_INVALIDATION_TOOLS = new Set([
+  'agent__todo_create',
+  'agent__goal_create',
+  'agent__write',
+  'agent__edit_file',
+  'agent__multi_edit',
+  'agent__edit_lines',
+  'agent__edit_between',
+  'agent__insert_at_line',
+  'agent__apply_patch',
+  'agent__layout_edit',
+  'agent__delete',
+  'agent__rename',
+  'agent__move',
+  'agent__scaffold',
+]);
+
 export interface TurnCompletionGate {
   readonly enabled: boolean;
+  readonly reviewRequired: boolean;
   readonly reviewAccepted: boolean;
   observeFollowUp(followUp: Array<Record<string, unknown>>): void;
   evaluateStop(finishReason?: string): { reason: 'open_todos' | 'review_required'; prompt: string } | null;
@@ -242,24 +280,36 @@ export function createTurnCompletionGate(options: {
   sessionId?: string;
 }): TurnCompletionGate {
   const { enabled, sessionId } = options;
+  let reviewRequired = enabled ? hasSessionTodoOrGoalWork(sessionId) : false;
   let reviewAccepted = false;
 
   return {
     get enabled() {
       return enabled;
     },
+    get reviewRequired() {
+      return reviewRequired;
+    },
     get reviewAccepted() {
       return reviewAccepted;
     },
     observeFollowUp(followUp) {
       if (!enabled) return;
+      if (hasSessionTodoOrGoalWork(sessionId)) {
+        reviewRequired = true;
+      }
       for (const output of followUp) {
-        const wire = String(output.wireName ?? output.name ?? '');
-        if (wire === 'agent__review_user' || wire === 'review_user') {
+        const rawWire = String(output.wireName ?? output.name ?? '');
+        const wire = rawWire.includes('__') ? rawWire : `agent__${rawWire}`;
+        if (REVIEW_TRIGGER_WIRE_TOOLS.has(wire) && output.ok !== false) {
+          reviewRequired = true;
+        }
+        if (wire === 'agent__review_user') {
+          reviewRequired = true;
           const rawText = String(output.text ?? output.output ?? '');
           const verdict = output.ok !== false ? reviewVerdictFromToolOutput(rawText) : null;
           reviewAccepted = verdict === 'accepted';
-        } else if (reviewAccepted && (wire === 'agent__todo_create' || wire === 'agent__goal_create')) {
+        } else if (reviewAccepted && POST_REVIEW_INVALIDATION_TOOLS.has(wire) && output.ok !== false) {
           reviewAccepted = false;
         }
       }
@@ -273,6 +323,7 @@ export function createTurnCompletionGate(options: {
 
       const openTodos = collectOpenTodoItems(sessionId);
       if (openTodos.length > 0) {
+        reviewRequired = true;
         reviewAccepted = false;
         return {
           reason: 'open_todos',
@@ -286,12 +337,21 @@ export function createTurnCompletionGate(options: {
         };
       }
 
+      if (hasSessionTodoOrGoalWork(sessionId)) {
+        reviewRequired = true;
+      }
+
+      // Pure conversational / greeting / read-only Q&A turns with no todos and no mutations finish freely.
+      if (!reviewRequired) {
+        return null;
+      }
+
       if (!reviewAccepted) {
         return {
           reason: 'review_required',
           prompt: [
             '[Harness Gate — TURN END BLOCKED (REVIEW_USER REQUIRED)]',
-            'All todos are completed (or none are open), so unilateral turn completion is LOCKED until the user approves your work.',
+            'All todos for this task are completed, so unilateral turn completion is LOCKED until the user approves your work.',
             'Call agent__review_user NOW (passing a concise summary of what you completed and verified) and wait for the user\'s Accept or Decline decision. The turn can only end after agent__review_user returns { "status": "accepted" }.',
           ].join('\n'),
         };

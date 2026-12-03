@@ -1199,13 +1199,13 @@ export default function App() {
           ) : null}
           <div
             className={`fold${settingsOpen && settingsPanelReady ? ' fold-open' : ''}`}
-            style={{ width: settingsOpen && settingsPanelReady ? dockWidth + 4 : 0 }}
+            style={{ width: settingsOpen && settingsPanelReady ? dockWidth + 4 : 0, height: '100%', minHeight: 0 }}
             aria-hidden={!settingsOpen}
             data-demo-dock="true"
           >
             <Suspense fallback={null}>
               {}
-              <div key={rightPanelMode} className="dock-panel-in" style={{ height: '100%' }}>
+              <div key={rightPanelMode} className="dock-panel-in" style={{ height: '100%', minHeight: 0 }}>
                 {rightPanelMode === 'tree' ? (
                   <LazyProjectTreePanel width={dockWidth} />
                 ) : rightPanelMode === 'addons' ? (

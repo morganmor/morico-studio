@@ -28,11 +28,23 @@ export interface ReviewUserResolvedEvent {
 
 interface PendingReview {
   request: ReviewUserRequest;
+  promise: Promise<{ status: 'accepted' | 'declined'; reason: string; aborted?: boolean }>;
   resolve: (outcome: { status: 'accepted' | 'declined'; reason: string; aborted?: boolean }) => void;
   onAbort?: () => void;
 }
 
 const pending = new Map<string, PendingReview>();
+
+export function hasSessionTodoOrGoalWork(sessionId?: string): boolean {
+  if (!sessionId) return false;
+  for (const todo of listTodos(sessionId)) {
+    if (!todo.sweptAt) return true;
+  }
+  for (const goal of listGoals(sessionId)) {
+    if (goal.status === 'running') return true;
+  }
+  return false;
+}
 
 export function collectOpenTodoItems(sessionId?: string): string[] {
   if (!sessionId) return [];
@@ -95,6 +107,44 @@ export async function reviewUserTool(
     .map((item) => item.trim())
     .slice(0, 20);
 
+  if (ctx.sessionId) {
+    const existingForSession = [...pending.values()].find(
+      (item) => item.request.sessionId === ctx.sessionId,
+    );
+    if (existingForSession) {
+      const sharedOutcome = await existingForSession.promise;
+      if (sharedOutcome.aborted) {
+        return {
+          ok: false,
+          isError: true,
+          errorCode: 'aborted',
+          text: '[aborted — the generation was stopped before review_user completed]',
+        };
+      }
+      if (sharedOutcome.status === 'accepted') {
+        const payload: Record<string, unknown> = { status: 'accepted' };
+        if (sharedOutcome.reason) payload.note = sharedOutcome.reason;
+        return {
+          ok: true,
+          isError: false,
+          text:
+            `${JSON.stringify(payload)}\n\n` +
+            'The user ACCEPTED your review. The turn lock is now released — conclude your turn concisely now without repeating your full report.',
+        };
+      }
+      const effectiveSharedReason =
+        sharedOutcome.reason ||
+        'Declined by user without extra text — inspect the live output carefully and fix remaining issues.';
+      return {
+        ok: true,
+        isError: false,
+        text:
+          `${JSON.stringify({ status: 'declined', reason: effectiveSharedReason })}\n\n` +
+          'REVIEW DECLINED BY USER. Turn completion stays LOCKED. Immediately address every point in "reason" using your tools, then call agent__review_user again once resolved.',
+      };
+    }
+  }
+
   const id = randomUUID();
   const request: ReviewUserRequest = {
     id,
@@ -104,44 +154,52 @@ export async function reviewUserTool(
     ...(checklist && checklist.length > 0 ? { checklist } : {}),
   };
 
-  const outcome = await new Promise<{ status: 'accepted' | 'declined'; reason: string; aborted?: boolean }>((resolve) => {
-    let settled = false;
-    const entry: PendingReview = {
-      request,
-      resolve: () => undefined,
-    };
+  let resolvePromise!: (outcome: { status: 'accepted' | 'declined'; reason: string; aborted?: boolean }) => void;
+  const reviewPromise = new Promise<{ status: 'accepted' | 'declined'; reason: string; aborted?: boolean }>((resolve) => {
+    resolvePromise = resolve;
+  });
 
-    const settle = (decision: { status: 'accepted' | 'declined'; reason: string; aborted?: boolean }): void => {
-      if (settled) return;
-      settled = true;
-      if (entry.onAbort && ctx.signal) {
-        ctx.signal.removeEventListener('abort', entry.onAbort);
-      }
-      pending.delete(id);
-      ctx.onReviewUserResolved?.({
-        id,
-        sessionId: ctx.sessionId,
-        status: decision.status,
-        ...(decision.reason ? { reason: decision.reason } : {}),
-        ...(decision.aborted ? { aborted: true } : {}),
-      });
-      resolve(decision);
-    };
+  let settled = false;
+  const entry: PendingReview = {
+    request,
+    promise: reviewPromise,
+    resolve: () => undefined,
+  };
 
-    entry.resolve = settle;
-    if (ctx.signal) {
-      if (ctx.signal.aborted) {
-        settle({ status: 'declined', reason: 'The run was stopped before the user decided.', aborted: true });
-        return;
-      }
+  const settle = (decision: { status: 'accepted' | 'declined'; reason: string; aborted?: boolean }): void => {
+    if (settled) return;
+    settled = true;
+    if (entry.onAbort && ctx.signal) {
+      ctx.signal.removeEventListener('abort', entry.onAbort);
+    }
+    pending.delete(id);
+    ctx.onReviewUserResolved?.({
+      id,
+      sessionId: ctx.sessionId,
+      status: decision.status,
+      ...(decision.reason ? { reason: decision.reason } : {}),
+      ...(decision.aborted ? { aborted: true } : {}),
+    });
+    resolvePromise(decision);
+  };
+
+  entry.resolve = settle;
+  if (ctx.signal) {
+    if (ctx.signal.aborted) {
+      settle({ status: 'declined', reason: 'The run was stopped before the user decided.', aborted: true });
+    } else {
       entry.onAbort = () =>
         settle({ status: 'declined', reason: 'The run was stopped before the user decided.', aborted: true });
       ctx.signal.addEventListener('abort', entry.onAbort, { once: true });
     }
+  }
 
+  if (!settled) {
     pending.set(id, entry);
     ctx.onReviewUserRequest?.(request);
-  });
+  }
+
+  const outcome = await reviewPromise;
 
   if (outcome.aborted) {
     return {
