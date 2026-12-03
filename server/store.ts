@@ -17,6 +17,10 @@ export interface StoredProvider {
   
   modelHints?: Record<string, ProviderModelHint>;
   
+  strictTools?: boolean;
+  
+  strictCheckedAt?: string;
+  
   imageAdapter?: string;
   imageConfig?: Record<string, unknown>;
   createdAt: string;
@@ -41,6 +45,8 @@ interface ProvidersFile {
   builtInModelConfigs?: Record<string, Record<string, ProviderModelConfig>>;
   
   builtInModelHints?: Record<string, Record<string, ProviderModelHint>>;
+  
+  builtInStrictTools?: Record<string, boolean>;
 }
 
 interface ApiKeysFile {
@@ -83,6 +89,7 @@ export class ProviderStore {
             : {},
         builtInModelConfigs: normalizeConfigMapOfMaps(parsed.builtInModelConfigs),
         builtInModelHints: normalizeHintMapOfMaps(parsed.builtInModelHints),
+        builtInStrictTools: normalizeStrictMap(parsed.builtInStrictTools),
       };
     } catch {
       this.providersCache = structuredClone(EMPTY_PROVIDERS);
@@ -151,6 +158,14 @@ export class ProviderStore {
     const store = await this.load();
     const existingIndex = store.providers.findIndex((provider) => provider.id === input.id);
     const existing = existingIndex >= 0 ? store.providers[existingIndex] : undefined;
+    const sameEndpoint =
+      existing && existing.baseUrl === input.baseUrl && existing.kind === input.kind;
+    const preservedStrict =
+      typeof input.strictTools === 'boolean'
+        ? input.strictTools
+        : sameEndpoint
+          ? existing?.strictTools
+          : undefined;
     const record: StoredProvider = {
       id: input.id || randomUUID(),
       label: input.label,
@@ -159,6 +174,15 @@ export class ProviderStore {
       models: input.models,
       modelConfigs: input.modelConfigs ?? existing?.modelConfigs,
       modelHints: input.modelHints ?? existing?.modelHints,
+      ...(typeof preservedStrict === 'boolean'
+        ? {
+            strictTools: preservedStrict,
+            strictCheckedAt:
+              typeof input.strictTools === 'boolean'
+                ? new Date().toISOString()
+                : existing?.strictCheckedAt,
+          }
+        : {}),
       imageAdapter: input.imageAdapter,
       imageConfig: input.imageConfig,
       createdAt: input.createdAt ?? existing?.createdAt ?? new Date().toISOString(),
@@ -328,6 +352,44 @@ export class ProviderStore {
     return providers[index];
   }
 
+  async getStrictTools(id: string): Promise<boolean | undefined> {
+    const store = await this.load();
+    const custom = store.providers.find((provider) => provider.id === id);
+    if (custom) return typeof custom.strictTools === 'boolean' ? custom.strictTools : undefined;
+    const builtInVal = store.builtInStrictTools?.[id];
+    return typeof builtInVal === 'boolean' ? builtInVal : undefined;
+  }
+
+  async setStrictTools(id: string, strictTools: boolean | undefined): Promise<void> {
+    const store = await this.load();
+    const index = store.providers.findIndex((provider) => provider.id === id);
+    if (index >= 0) {
+      const providers = [...store.providers];
+      const next = { ...providers[index] };
+      if (typeof strictTools === 'boolean') {
+        next.strictTools = strictTools;
+        next.strictCheckedAt = new Date().toISOString();
+      } else {
+        delete next.strictTools;
+        delete next.strictCheckedAt;
+      }
+      providers[index] = next;
+      await this.persistProviders({ ...store, providers });
+      return;
+    }
+
+    const builtInStrictTools = { ...(store.builtInStrictTools ?? {}) };
+    if (typeof strictTools === 'boolean') {
+      builtInStrictTools[id] = strictTools;
+    } else {
+      delete builtInStrictTools[id];
+    }
+    await this.persistProviders({
+      ...store,
+      builtInStrictTools: Object.keys(builtInStrictTools).length > 0 ? builtInStrictTools : undefined,
+    });
+  }
+
 }
 
 
@@ -342,12 +404,23 @@ function normalizeStoredProvider(raw: StoredProvider): StoredProvider {
     : [];
   const configs = normalizeConfigMap(raw.modelConfigs);
   const hints = normalizeHintMap(raw.modelHints);
+  const strictTools = typeof raw.strictTools === 'boolean' ? raw.strictTools : undefined;
   return {
     ...raw,
     models,
+    ...(typeof strictTools === 'boolean' ? { strictTools } : {}),
     ...(Object.keys(configs).length > 0 ? { modelConfigs: configs } : {}),
     ...(Object.keys(hints).length > 0 ? { modelHints: hints } : {}),
   };
+}
+
+function normalizeStrictMap(raw: Record<string, boolean> | undefined): Record<string, boolean> | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const out: Record<string, boolean> = {};
+  for (const [id, value] of Object.entries(raw)) {
+    if (typeof value === 'boolean') out[id] = value;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
 }
 
 

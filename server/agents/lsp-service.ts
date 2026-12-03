@@ -10,6 +10,7 @@ interface ServiceEntry {
 
 
 const services: Array<{ root: string; entry: ServiceEntry }> = [];
+const versionBumps = new Map<string, number>();
 const MAX_SERVICES = 3;
 
 interface ResolvedProject {
@@ -160,9 +161,10 @@ export function getLanguageService(absFile: string, root: string): ts.LanguageSe
     getScriptFileNames: () => [...files],
     getScriptVersion: (fileName: string) => {
       try {
-        return String(statSync(fileName).mtimeMs);
+        const key = path.normalize(fileName);
+        return `${statSync(fileName).mtimeMs}:${versionBumps.get(key) ?? 0}`;
       } catch {
-        return '0';
+        return `0:${versionBumps.get(path.normalize(fileName)) ?? 0}`;
       }
     },
     getScriptSnapshot: (fileName: string) => {
@@ -196,4 +198,14 @@ export function invalidateFile(absFile: string, root: string): void {
   const project = projectFor(absFile, root);
   const idx = services.findIndex((s) => s.root === project.key);
   if (idx >= 0) services.splice(idx, 1);
+}
+
+
+/**
+ * Force the language service to re-read a file even when the filesystem mtime
+ * has not changed (fast successive writes on coarse-grained filesystems).
+ */
+export function bumpFileVersion(absFile: string): void {
+  const key = path.normalize(absFile);
+  versionBumps.set(key, (versionBumps.get(key) ?? 0) + 1);
 }

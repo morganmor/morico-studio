@@ -1,10 +1,10 @@
 
 import { useEffect, useRef } from 'react';
+import { clamp } from '../lib/uiHelpers';
 
 type RGB = [number, number, number, number];
 
 const TAU = Math.PI * 2;
-const clamp = (v: number, a: number, b: number) => (v < a ? a : v > b ? b : v);
 const smooth = (a: number, b: number, v: number) => {
   const t = clamp((v - a) / (b - a), 0, 1);
   return t * t * (3 - 2 * t);

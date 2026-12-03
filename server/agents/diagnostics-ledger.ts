@@ -1,4 +1,20 @@
 
+import { statSync } from 'node:fs';
+
+const touched = new Map<string, number>();
+
+export function markTouched(absolute: string): void {
+  try {
+    touched.set(absolute, statSync(absolute).mtimeMs);
+  } catch {
+    touched.set(absolute, Date.now());
+  }
+}
+
+export function touchedFiles(): string[] {
+  return [...touched.keys()];
+}
+
 export interface UnresolvedDiagnostic {
   line: number;
   column: number;

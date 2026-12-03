@@ -39,7 +39,7 @@ export interface AddonApiOptions {
 }
 
 
-function isInside(root: string, abs: string): boolean {
+export function isInside(root: string, abs: string): boolean {
   const rel = path.relative(path.resolve(root), path.resolve(abs));
   return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
 }

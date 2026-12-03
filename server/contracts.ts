@@ -122,6 +122,8 @@ export interface ProviderPublic {
   
   modelHints?: Record<string, ProviderModelHint>;
   
+  strictTools?: boolean;
+  
   hasServerKey: boolean;
   
   userSuppliedKey: boolean;
@@ -256,6 +258,8 @@ export interface CustomProviderInput {
   
   modelHints?: Record<string, ProviderModelHint>;
   
+  strictTools?: boolean;
+  
   imageAdapter?: string;
   
   imageConfig?: Record<string, unknown>;
@@ -300,6 +304,8 @@ harness?: {
   resumeFrom?: string;
   
   compaction?: boolean;
+  
+  compactionState?: import('../shared/contextPlan.js').PlanCompaction;
 }
 
 export interface ContextBucketsSnapshot {
@@ -523,6 +529,18 @@ export type StreamEvent =
       id: string;
       answers: Array<{ id: string; answer?: string; skipped?: boolean }>;
       timedOut: boolean;
+    }
+  | {
+      type: 'review_user_request';
+      request: import('./agents/tools/reviewUser.js').ReviewUserRequest;
+    }
+  | {
+      type: 'review_user_result';
+      id: string;
+      sessionId?: string;
+      status: 'accepted' | 'declined';
+      reason?: string;
+      aborted?: boolean;
     }
   | {
       

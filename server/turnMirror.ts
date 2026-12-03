@@ -1,10 +1,18 @@
 
 import type { StreamEvent } from './contracts.js';
-import { applyTurnPatches, getStoredConversation, setStoredLiveContext } from './conversationStore.js';
+import {
+  appendStoredTurnSegments,
+  applyTurnPatches,
+  getStoredConversation,
+  setStoredLiveContext,
+  updateTurnInMemory,
+} from './conversationStore.js';
 import { recordUsage } from './usageLedger.js';
 
 
-export const MIRROR_FLUSH_MS = 400;
+export const MIRROR_FLUSH_MS = 5_000;
+const MEMORY_MIRROR_MS = 400;
+const DISK_BATCH_SEGMENT_THRESHOLD = 25;
 
 export interface MirrorLiveContext {
   promptTokens: number;
@@ -314,11 +322,63 @@ export function startTurnMirror(options: {
     providerId: options.providerId,
   });
   const interval = options.flushIntervalMs ?? MIRROR_FLUSH_MS;
-  let lastFlushAt = 0;
+  const inFlightToolKeys = new Set<string>();
+  let anonymousToolSeq = 0;
+  let flushedSegmentCount = 0;
+  let lastMemorySyncAt = 0;
+  let lastDiskFlushAt = Date.now();
+  let diskBatchDue = false;
 
-  const flush = (): void => {
+  const sealedPrefixEnd = (): number => {
+    let end = flushedSegmentCount;
+    for (let i = flushedSegmentCount; i < state.segments.length; i += 1) {
+      const seg = state.segments[i];
+      if (seg.type === 'tool' && seg.summary === undefined) break;
+      const isTrailingOpenText =
+        i === state.segments.length - 1 &&
+        !state.terminal &&
+        (seg.type === 'text' || seg.type === 'reasoning');
+      if (isTrailingOpenText) break;
+      end = i + 1;
+    }
+    return end;
+  };
+
+  const syncMemory = (): void => {
     if (state.liveContext) {
-      setStoredLiveContext(options.conversationId, state.liveContext, state.terminal);
+      setStoredLiveContext(options.conversationId, state.liveContext, false);
+    }
+    if (storeTurnIsTerminal(options.conversationId, options.turnId)) return;
+    updateTurnInMemory(options.conversationId, options.turnId, serializeMirrorTurn(state));
+    lastMemorySyncAt = Date.now();
+  };
+
+  const flushCompletedBatchToDisk = (): void => {
+    if (storeTurnIsTerminal(options.conversationId, options.turnId)) return;
+    if (inFlightToolKeys.size > 0) {
+      diskBatchDue = true;
+      return;
+    }
+    const end = sealedPrefixEnd();
+    if (end <= flushedSegmentCount) {
+      diskBatchDue = false;
+      lastDiskFlushAt = Date.now();
+      return;
+    }
+    const batch = state.segments.slice(flushedSegmentCount, end).map((seg) => ({ ...seg }));
+    const sealedSnapshot: Record<string, unknown> = {
+      ...serializeMirrorTurn(state),
+      segments: state.segments.slice(0, end).map((seg) => ({ ...seg })),
+    };
+    appendStoredTurnSegments(options.conversationId, options.turnId, batch, sealedSnapshot);
+    flushedSegmentCount = end;
+    diskBatchDue = false;
+    lastDiskFlushAt = Date.now();
+  };
+
+  const flushTerminal = (): void => {
+    if (state.liveContext) {
+      setStoredLiveContext(options.conversationId, state.liveContext, true);
     }
     if (storeTurnIsTerminal(options.conversationId, options.turnId)) return;
     applyTurnPatches([
@@ -328,27 +388,66 @@ export function startTurnMirror(options: {
         turn: serializeMirrorTurn(state),
       },
     ]);
-    lastFlushAt = Date.now();
+    flushedSegmentCount = state.segments.length;
+    diskBatchDue = false;
+    lastDiskFlushAt = Date.now();
+    lastMemorySyncAt = Date.now();
   };
 
   return {
     apply(event: StreamEvent): void {
+      if (event.type === 'tool_call') {
+        const key = event.toolCallId ?? `${event.toolName ?? '?'}#${++anonymousToolSeq}`;
+        inFlightToolKeys.add(key);
+      } else if (event.type === 'tool_result') {
+        if (event.toolCallId && inFlightToolKeys.has(event.toolCallId)) {
+          inFlightToolKeys.delete(event.toolCallId);
+        } else {
+          const prefix = `${event.toolName ?? '?'}#`;
+          for (const key of inFlightToolKeys) {
+            if (key.startsWith(prefix)) {
+              inFlightToolKeys.delete(key);
+              break;
+            }
+          }
+        }
+      }
+
       applyMirrorEvent(state, event, { suppressText: options.suppressText });
-      if (event.type === 'tool_call' || event.type === 'tool_result' || state.terminal) {
-        flush();
+
+      if (state.terminal) {
+        flushTerminal();
         return;
       }
-      if (Date.now() - lastFlushAt >= interval) flush();
+
+      const now = Date.now();
+      if (
+        event.type === 'tool_call' ||
+        event.type === 'tool_result' ||
+        event.type === 'steer' ||
+        event.type === 'harness_injection' ||
+        now - lastMemorySyncAt >= MEMORY_MIRROR_MS
+      ) {
+        syncMemory();
+      }
+
+      const pendingCompleted = sealedPrefixEnd() - flushedSegmentCount;
+      if (now - lastDiskFlushAt >= interval || pendingCompleted >= DISK_BATCH_SEGMENT_THRESHOLD) {
+        diskBatchDue = true;
+      }
+      if (diskBatchDue && inFlightToolKeys.size === 0) {
+        flushCompletedBatchToDisk();
+      }
     },
     flushFinal(): void {
-      flush();
+      flushTerminal();
     },
     
     stopStopped(): void {
       if (state.terminal) return;
       state.finishReason = 'user_stop';
       state.terminal = true;
-      flush();
+      flushTerminal();
     },
   };
 }

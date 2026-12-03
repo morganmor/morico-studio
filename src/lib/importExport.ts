@@ -11,6 +11,7 @@ import type {
   TrustTier,
 } from '../types';
 import { DEFAULT_SETTINGS } from '../store/useStore';
+import { clamp } from './uiHelpers';
 
 
 
@@ -26,9 +27,6 @@ function asBoolean(value: unknown, fallback = false): boolean {
   return typeof value === 'boolean' ? value : fallback;
 }
 
-function clamp(value: number, min: number, max: number): number {
-  return Math.min(max, Math.max(min, value));
-}
 
 function sanitizeSettings(value: unknown): ChatSettings {
   const raw = (value ?? {}) as Partial<ChatSettings>;

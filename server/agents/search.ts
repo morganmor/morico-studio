@@ -3,7 +3,7 @@
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import path from 'node:path';
 
-import { addonsSrcRoot, getActiveWorkspace } from './workspace.js';
+import { addonsSrcRoot, getActiveWorkspace, pathsEqual } from './workspace.js';
 
 const BLOCK_LINES = 50;
 const MAX_INDEX_FILES = 4000;
@@ -31,17 +31,12 @@ function searchRoots(sessionId?: string): Array<{ root: string; prefix: string }
   const ws = getActiveWorkspace(sessionId);
   if (ws) roots.push({ root: ws.path, prefix: '' });
   const src = addonsSrcRoot();
-  if (src && !roots.some((entry) => isSameRoot(entry.root, src))) {
+  if (src && !roots.some((entry) => pathsEqual(entry.root, src))) {
     roots.push({ root: src, prefix: 'addons-src/' });
   }
   return roots;
 }
 
-function isSameRoot(a: string, b: string): boolean {
-  return process.platform === 'win32'
-    ? a.toLowerCase() === b.toLowerCase()
-    : a === b;
-}
 
 interface Doc {
   file: string;

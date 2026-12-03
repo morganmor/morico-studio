@@ -33,10 +33,15 @@ import { AGENT_WORKFLOW_OPTIONS, DEFAULT_AGENT_WORKFLOW_ID, resolveAgentWorkflow
 import {
   fetchVisionConfig,
   fetchWorkflows,
+  getBrowserEngine,
   providerHasKey,
+  readStoredBrowserEngine,
   saveVisionConfig,
+  setBrowserEngine,
   updateBuiltInProvider,
   type AgentWorkflowDTO,
+  type BrowserEngineMode,
+  type BrowserEngineStatus,
   type VisionConfig,
 } from '../lib/api';
 import { WorkflowEditor } from './WorkflowEditor';
@@ -806,6 +811,7 @@ export function SettingsPanel({ onOpenProviders, onNavigate, onClose, width }: S
               checked={settings.webAccess}
               onChange={(value) => updateSettings({ webAccess: value })}
             />
+            <BrowserEngineRow sessionId={activeConversation?.id} />
             <ToolToggle
               icon={<Braces className="ic" aria-hidden="true" />}
               label="Structured outputs"
@@ -1704,6 +1710,113 @@ function ToolToggle({
         </span>
         <Toggle checked={checked} onChange={onChange} label={label} hideLabel disabled={disabled} />
       </div>
+  );
+}
+
+
+function BrowserEngineRow({ sessionId }: { sessionId?: string }) {
+  const [engine, setEngine] = useState<BrowserEngineMode>(() => readStoredBrowserEngine());
+  const [status, setStatus] = useState<BrowserEngineStatus | null>(null);
+  const [switching, setSwitching] = useState(false);
+  const [errorText, setErrorText] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    void getBrowserEngine(sessionId)
+      .then((next) => {
+        if (!active) return;
+        setEngine(next.engine);
+        setStatus(next);
+        setErrorText(null);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [sessionId]);
+
+  const handleSelect = (nextValue: string) => {
+    if (switching) return;
+    const nextEngine: BrowserEngineMode = nextValue === 'nodriver' ? 'nodriver' : 'playwright';
+    if (nextEngine === engine) return;
+    setSwitching(true);
+    setErrorText(null);
+    void setBrowserEngine(nextEngine, {
+      sessionId,
+      persistDefault: true,
+      relaunch: true,
+    })
+      .then((updated) => {
+        setEngine(updated.engine);
+        setStatus(updated);
+      })
+      .catch((error: unknown) => {
+        setErrorText(error instanceof Error ? error.message : String(error));
+      })
+      .finally(() => {
+        setSwitching(false);
+      });
+  };
+
+  const hint = errorText
+    ? errorText
+    : switching
+      ? `Switching to ${engine === 'nodriver' ? 'Playwright' : 'Nodriver'}…`
+      : engine === 'nodriver'
+        ? status?.nativeChrome?.found
+          ? `Native ${status.nativeChrome.channel ?? 'Chrome'} · Clean profile · Isolated CDP`
+          : 'Clean profile · Isolated CDP'
+        : 'Managed Chromium engine';
+
+  return (
+    <div
+      className="trow"
+      style={{
+        flexDirection: 'column',
+        alignItems: 'stretch',
+        gap: 6,
+        padding: '6px 4px',
+        opacity: switching ? 0.72 : 1,
+      }}
+    >
+      <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+        <span className="tic" aria-hidden="true">
+          <Gauge className="ic" aria-hidden="true" />
+        </span>
+        <span style={{ minWidth: 0, flex: 1 }}>
+          <span style={{ display: 'block', fontSize: 13, color: 'rgb(var(--c-ink))' }}>Browser Engine</span>
+          <span
+            style={{
+              display: 'block',
+              fontSize: 11,
+              color: errorText ? 'rgb(var(--c-err))' : 'var(--faint)',
+            }}
+          >
+            {hint}
+          </span>
+        </span>
+      </div>
+      <div style={{ paddingLeft: 28 }}>
+        <Segmented
+          small
+          value={engine}
+          ariaLabel="Browser engine"
+          options={[
+            {
+              value: 'playwright',
+              label: 'Playwright',
+              tip: 'Managed Playwright Chromium engine (default)',
+            },
+            {
+              value: 'nodriver',
+              label: 'Nodriver',
+              tip: 'Clean native Chrome with fresh temp profile and isolated CDP',
+            },
+          ]}
+          onChange={handleSelect}
+        />
+      </div>
+    </div>
   );
 }
 

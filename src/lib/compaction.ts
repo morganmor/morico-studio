@@ -18,6 +18,10 @@ import {
   type PriceMessage,
 } from '../../shared/contextAccounting';
 import {
+  buildCompactionSystemInjection,
+  selectActiveCheckpointTurnsForSummarizer,
+} from '../../shared/compactionChain.js';
+import {
   allCoveredTurnIds as sharedAllCoveredTurnIds,
   appendWireTurnStop,
   contextPlan as sharedContextPlan,
@@ -174,6 +178,8 @@ function collectSystemAndToolWeights(
     if (covered.has(turn.id)) continue;
     addInjections(turn.injections);
   }
+  const cpInjection = buildCompactionSystemInjection(conversation.compaction);
+  if (cpInjection) addInjections([cpInjection]);
   const toolsDefsWeight = Math.max(0, conversation.harnessContext?.toolsDefsChars ?? 0);
   return { systemWeight, toolsDefsWeight };
 }
@@ -739,16 +745,7 @@ export function compactCandidate(conversation: Conversation): {
   
   goalBlock: string;
 } | null {
-  const alreadyCovered = new Set(allCoveredTurnIds(conversation.compaction));
-  let covered = conversation.turns.filter(
-    (turn) =>
-      !alreadyCovered.has(turn.id) &&
-      (turn.role === 'user' || turn.role === 'assistant') &&
-      turn.kind !== 'compaction' &&
-      turn.kind !== 'probation' &&
-      turn.kind !== 'restore' &&
-      turn.kind !== 'harness-event',
-  );
+  let covered = selectActiveCheckpointTurnsForSummarizer(conversation);
   if (covered.length === 0) return null;
 
   const render = (turn: Turn): string => {

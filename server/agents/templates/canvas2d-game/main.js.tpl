@@ -50,7 +50,7 @@ function render() {
   }
 }
 
-// dev-only probe hook for agent__game_probe
+// dev-only debug hook
 if (import.meta.env?.DEV) {
   window.__MORIKO_PROBE__ = { scene: () => scene, player: () => ({ ...player }) };
 }

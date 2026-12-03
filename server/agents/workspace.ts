@@ -177,7 +177,7 @@ export function getSessionWorkspaceId(sessionId: string): string | null {
 }
 
 
-function pathsEqual(a: string, b: string): boolean {
+export function pathsEqual(a: string, b: string): boolean {
   return process.platform === 'win32'
     ? a.toLowerCase() === b.toLowerCase()
     : a === b;

@@ -3,6 +3,7 @@ import {
   type PlanCompaction,
   type PlanTurn,
 } from '../shared/contextPlan.js';
+import { buildCompactionSystemInjection } from '../shared/compactionChain.js';
 import { buildHarnessInjections } from './agents/systemPrompt.js';
 import { toGeminiDeclaration } from './adapters/geminiSchema.js';
 import type {
@@ -237,9 +238,10 @@ export async function computeServerLiveContext(
   const effectiveLimit =
     manual !== null && (rawLimit === null || manual < rawLimit) ? manual : rawLimit;
 
+  const compactionInjection = buildCompactionSystemInjection(compaction);
   const meter = createContextMeter({
     systemInstruction,
-    systemSegments: [],
+    systemSegments: compactionInjection ? [compactionInjection.content] : [],
     toolDefsChars,
     messages: plan.messages,
     replayReasoning,

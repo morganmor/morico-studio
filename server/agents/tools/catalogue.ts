@@ -26,7 +26,7 @@ export function listAgentToolDefs(): AgentToolDef[] {
     },
     {
       wireName: 'agent__grep',
-      description: 'Regex content search ("path:line: text"; pattern or patterns[] in one walk). NO scope quotas: maxMatches is honoured as given (default 500, max 10000) and matched files are never capped to 10/20 unless you pass maxFiles explicitly. context: 0-10 or wholeLines: true returns whole-line windows WITH edit read receipts (edit directly without read_file); every file whose lines are returned gets its read receipt — not only the first 10. Scope with subpath/subpaths and glob/globs (anchor broad keywords with \\b); directory walk covers up to 25000 files. Supports caseSensitive, sort "path"|"density" ("density" is not paginable), continueFrom "g:file:line".',
+      description: 'Regex content search ("path:line: text"; pattern or patterns[] in one walk). NO scope quotas: max_matches is honoured as given (default 500, max 10000) and matched files are never capped to 10/20 unless you pass max_files explicitly. context: 0-10 or whole_lines: true returns whole-line windows WITH edit read receipts (edit directly without read_file); every file whose lines are returned gets its read receipt — not only the first 10. Scope with subpath/subpaths and glob/globs (anchor broad keywords with \\b); directory walk covers up to 25000 files. Supports case_sensitive, sort "path"|"density" ("density" is not paginable), continue_from "g:file:line".',
       inputSchema: {
         type: 'object',
         properties: {
@@ -37,8 +37,8 @@ export function listAgentToolDefs(): AgentToolDef[] {
           subpath: { type: 'string', description: 'File/dir scope (alias "path").' },
           subpaths: { type: 'array', items: { type: 'string' }, description: 'Multiple scopes, merged.' },
           caseSensitive: { type: 'boolean', description: 'Default false.' },
-          maxMatches: { type: 'number', description: 'Match cap, honoured as given (default 500, max 10000) — no scope-based budget shrinks it. Alias: max_results/maxResults.' },
-          maxFiles: { type: 'number', description: 'Optional cap on matched files. Omitted = no file cap at all. Alias: max_files.' },
+          maxMatches: { type: 'number', description: 'Match cap, honoured as given (default 500, max 10000) — no scope-based budget shrinks it. Alias: max_results.' },
+          maxFiles: { type: 'number', description: 'Optional cap on matched files. Omitted = no file cap at all.' },
           context: { type: 'number', description: 'Context lines 0-10 (receipt mode).' },
           wholeLines: { type: 'boolean', description: 'Whole match lines (receipt mode).' },
           sort: { type: 'string', enum: ['path', 'density'], description: '"path" (default) or "density".' },
@@ -48,7 +48,7 @@ export function listAgentToolDefs(): AgentToolDef[] {
     },
     {
       wireName: 'agent__read_file',
-      description: 'Read a file with whole lines, sha256 + read# receipt footer (opens workspace/attachment images inline for vision-capable models). Modes: "window" (default, 400 lines, max 1000; pass footer next:"r:…" verbatim as continueFrom), "outline" (line-numbered symbol map — NOT an edit receipt), "fold" (signature tree with collapsed bodies — NOT an edit receipt). Extras: ranges [[from,to],...] (max 6, 2000 lines), line: N (one full line), showWhitespace: true. Repeated reads of an unchanged file return an automatic stub unless refresh: true.',
+      description: 'Read a file with whole lines, sha256 + read# receipt footer (opens workspace/attachment images inline for vision-capable models). Modes: "window" (default, 400 lines, max 1000; pass footer next:"r:…" verbatim as continue_from), "outline" (line-numbered symbol map — NOT an edit receipt), "fold" (signature tree with collapsed bodies — NOT an edit receipt). Extras: ranges [[from,to],...] (max 6, 2000 lines), line: N (one full line), show_whitespace: true. Repeated reads of an unchanged file return an automatic stub unless refresh: true.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -68,7 +68,7 @@ export function listAgentToolDefs(): AgentToolDef[] {
     },
     {
       wireName: 'agent__read_all',
-      description: 'Read whole file as a folded signature tree (bodies collapsed as ⋯ N lines; maxDepth default 2, max 8); structural map only — NOT an edit read receipt.',
+      description: 'Read whole file as a folded signature tree (bodies collapsed as ⋯ N lines; max_depth default 2, max 8); structural map only — NOT an edit read receipt.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -80,7 +80,7 @@ export function listAgentToolDefs(): AgentToolDef[] {
     },
     {
       wireName: 'agent__edit_file',
-      description: 'DEFAULT single-region edit: replace exact unique oldString (copied from receipted read output) with newString; supports replaceAll, lineHint (disambiguate multi-match), dryRun (preview; pass pre-edit hash as expectedReadHash on apply), expectedReadHash (blocks if file changed), preserveEol (default true), verifySyntax (default true, rolls back broken .json/.js/.ts), wordLevel diff.',
+      description: 'DEFAULT single-region edit: replace exact unique old_string (copied from receipted read output) with new_string; supports replace_all, line_hint (disambiguate multi-match), dry_run (preview; pass pre-edit hash as expected_read_hash on apply), expected_read_hash (blocks if file changed), preserve_eol (default true), verify_syntax (default true, rolls back broken .json/.js/.ts), word_level diff.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -100,7 +100,7 @@ export function listAgentToolDefs(): AgentToolDef[] {
     },
     {
       wireName: 'agent__write',
-      description: 'Create a brand-new file (refuses if the file already exists — replace it with agent__overwrite instead); supports dryRun and verifySyntax (default true).',
+      description: 'Create a brand-new file (refuses if the file already exists — replace it with agent__overwrite instead); always put path FIRST before content; supports dry_run and verify_syntax (default true).',
       inputSchema: {
         type: 'object',
         properties: {
@@ -114,7 +114,7 @@ export function listAgentToolDefs(): AgentToolDef[] {
     },
     {
       wireName: 'agent__overwrite',
-      description: 'Replace the FULL content of an existing file (read-before-overwrite gate: needs a current read receipt, optional expectedReadHash; prior content vaulted; syntax probe + rollback).',
+      description: 'Replace the FULL content of an existing file (read-before-overwrite gate: needs a current read receipt, optional expected_read_hash; always put path FIRST before content; prior content vaulted; syntax probe + rollback).',
       inputSchema: {
         type: 'object',
         properties: {
@@ -129,7 +129,7 @@ export function listAgentToolDefs(): AgentToolDef[] {
     },
     {
       wireName: 'agent__multi_edit',
-      description: 'Atomic batch edit on one read file: edits[] (max 50) applied all-or-nothing with every nth edit verified against the (n-1)th result; supports dryRun, expectedReadHash, preserveEol, verifySyntax.',
+      description: 'Atomic batch edit on one read file: edits[] (max 50, each { old_string, new_string, replace_all? }) applied all-or-nothing with every nth edit verified against the (n-1)th result; supports dry_run, expected_read_hash, preserve_eol, verify_syntax.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -157,7 +157,7 @@ export function listAgentToolDefs(): AgentToolDef[] {
     },
     {
       wireName: 'agent__edit_lines',
-      description: 'Replace a receipted 1-based inclusive line range { from, to } with newString; supports dryRun, expectedReadHash, preserveEol, verifySyntax.',
+      description: 'Replace a receipted 1-based inclusive line range { from, to } with new_string; supports dry_run, expected_read_hash, preserve_eol, verify_syntax.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -175,7 +175,7 @@ export function listAgentToolDefs(): AgentToolDef[] {
     },
     {
       wireName: 'agent__edit_between',
-      description: 'Replace content between two UNIQUE anchors { start, end } (for regions in flux); includeAnchors: false (default) keeps both anchors, includeAnchors: true replaces them too.',
+      description: 'Replace content between two UNIQUE anchors { start, end } (for regions in flux); include_anchors: false (default) keeps both anchors, include_anchors: true replaces them too.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -193,7 +193,7 @@ export function listAgentToolDefs(): AgentToolDef[] {
     },
     {
       wireName: 'agent__insert_at_line',
-      description: 'Insert newString BEFORE 1-based line insertAtLine or at EOF (append: true) on a read file; supports dryRun, expectedReadHash, verifySyntax.',
+      description: 'Insert new_string BEFORE 1-based line insert_at_line or at EOF (append: true) on a read file; supports dry_run, expected_read_hash, verify_syntax.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -307,13 +307,13 @@ export function listAgentToolDefs(): AgentToolDef[] {
     {
       wireName: 'agent__todo_update',
       description:
-        'Mark standalone todos completed, or change text/priority/notes. Pass todoId for one todo or todoIds[] to complete several in one call. Any state moves directly to completed — no in_progress step is required, and there is no single-in_progress limit. Do NOT use this for cleanup: completed todos are purged automatically at turn end.',
+        'Mark standalone todos completed, or change text/priority/notes. Pass todo_id for one todo or todo_ids[] to complete several in one call. Any state moves directly to completed — no in_progress step is required, and there is no single-in_progress limit. Do NOT use this for cleanup: completed todos are purged automatically at turn end.',
       inputSchema: {
         type: 'object',
         properties: {
           todoId: { type: 'string', description: 'Todo id.' },
           todoIds: { type: 'array', items: { type: 'string' }, description: 'Several todo ids — same patch applied to each.' },
-          state: { type: 'string', enum: ['pending', 'in_progress', 'completed'], description: 'Explicit state. pending/in_progress to completed is allowed in one call; activeForm is optional.' },
+          state: { type: 'string', enum: ['pending', 'in_progress', 'completed'], description: 'Explicit state. pending/in_progress to completed is allowed in one call; active_form is optional.' },
           activeForm: { type: 'string', description: 'Optional present-continuous label (defaults to the todo text).' },
           text: { type: 'string', description: 'New text.' },
           done: { type: 'boolean', description: 'Legacy shorthand: true = completed, false = pending.' },
@@ -404,7 +404,7 @@ export function listAgentToolDefs(): AgentToolDef[] {
     },
     {
       wireName: 'agent__vault_diff',
-      description: 'Preview unified diff between a vault snapshot (snapshotId) and the current file (or "to" path) without writing.',
+      description: 'Preview unified diff between a vault snapshot (snapshot_id) and the current file (or "to" path) without writing.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -416,7 +416,7 @@ export function listAgentToolDefs(): AgentToolDef[] {
     },
     {
       wireName: 'agent__vault_restore',
-      description: 'Restore a vault snapshot — full file (default) or surgical line splice (rangeFrom..rangeTo, 1-based inclusive); snapshots existing target first ("pre-restore"), dryRun previews.',
+      description: 'Restore a vault snapshot — full file (default) or surgical line splice (range_from..range_to, 1-based inclusive); snapshots existing target first ("pre-restore"), dry_run previews.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -454,24 +454,6 @@ export function listAgentToolDefs(): AgentToolDef[] {
         },
         required: ['subcommand'],
       },
-    },
-    {
-      wireName: 'agent__remind',
-      description: 'Schedule a reminder for this conversation.',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          label: { type: 'string', description: 'What to remind about.' },
-          at: { type: 'string', description: 'ISO timestamp (or inMinutes).' },
-          inMinutes: { type: 'number', description: 'Relative minutes.' },
-        },
-        required: ['label'],
-      },
-    },
-    {
-      wireName: 'agent__harness_reload',
-      description: 'Apply harness/source changes: typecheck gate, then graceful server reload.',
-      inputSchema: { type: 'object', properties: {} },
     },
     {
       wireName: 'agent__vision',
@@ -547,19 +529,19 @@ export function listAgentToolDefs(): AgentToolDef[] {
     {
       wireName: 'agent__batch_read',
       description:
-        'Read ANY number of files in one call. Each entry reads from line 1 for maxLines, from offsetLine for maxLines, or exactly the requested ranges ([[81,105]] returns lines 81–105 with the range header and a per-range read receipt usable by edit_file/multi_edit). There is no file-count cap and no output truncation; an entry needs either ranges or maxLines.',
+        'Read ANY number of files in one call. Each entry reads from line 1 for max_lines, from offset_line for max_lines, or exactly the requested ranges ([[81,105]] returns lines 81–105 with the range header and a per-range read receipt usable by edit_file/multi_edit). There is no file-count cap and no output truncation; an entry needs either ranges or max_lines.',
       inputSchema: {
         type: 'object',
         properties: {
           files: {
             type: 'array',
-            description: 'Files to read — unlimited count. Each entry needs ranges or maxLines.',
+            description: 'Files to read — unlimited count. Each entry needs ranges or max_lines.',
             items: {
               type: 'object',
               properties: {
                 path: { type: 'string', description: 'File path.' },
-                maxLines: { type: 'number', description: 'Per-file line limit (required unless ranges is given; default 400 with offsetLine).' },
-                offsetLine: { type: 'number', description: '1-based first line (default 1). Alias: offset_line/start_line.' },
+                maxLines: { type: 'number', description: 'Per-file line limit (required unless ranges is given; default 400 with offset_line).' },
+                offsetLine: { type: 'number', description: '1-based first line (default 1). Alias: start_line.' },
                 ranges: {
                   type: 'array',
                   items: { type: 'array', items: { type: 'number' } },
@@ -608,17 +590,8 @@ export function listAgentToolDefs(): AgentToolDef[] {
       },
     },
     {
-      wireName: 'agent__deps',
-      description: 'Import graph for one file: direct imports, dependents, and blast radius (≤3 hops). Check before renaming, moving, or changing signatures of shared files.',
-      inputSchema: {
-        type: 'object',
-        properties: { path: { type: 'string', description: 'File to inspect.' } },
-        required: ['path'],
-      },
-    },
-    {
       wireName: 'agent__glob',
-      description: 'Flat file-path finder by pattern or patterns[] (OR), scoped via subpath, sorted by name|modified, maxResults default 200 (max 1000). Walk covers up to 25000 files; heavy dirs (node_modules, .git, dist, build, .next, .turbo, coverage) are skipped.',
+      description: 'Flat file-path finder by pattern or patterns[] (OR), scoped via subpath, sorted by name|modified, max_results default 200 (max 1000). Walk covers up to 25000 files; heavy dirs (node_modules, .git, dist, build, .next, .turbo, coverage) are skipped.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -652,12 +625,13 @@ export function listAgentToolDefs(): AgentToolDef[] {
           fullPage: { type: 'boolean', description: 'Capture beyond the viewport.' },
           selector: { type: 'string', description: 'Photograph ONE element instead of the viewport.' },
           full: { type: 'boolean', description: 'Widen the interactive map (40 vs 20 elements).' },
+          maxElements: { type: 'number', description: 'Agent-defined max interactive elements to include (no upper cap).' },
         },
       },
     },
     {
       wireName: 'agent__backend',
-      description: 'SQLite & OpenAPI contract tool (inert until a DB is opened). Modes: "open" ({ name } ephemeral in-memory SQLite, or { name, filePath } file-backed), "exec"/"query" (bounded SQL, max 500 rows, bound params[]), "fork" ({ name, forkName } clones schema+data for risky migrations without touching source), "discard", "list", "seed" (deterministic rows from table spec — kinds int/pick/name/email…, seed default 42), "contract_lint" (OpenAPI unresolved $refs / missing responses via spec or specPath), "contract_check" (validate request body against schema).',
+      description: 'SQLite & OpenAPI contract tool (inert until a DB is opened). Modes: "open" ({ name } ephemeral in-memory SQLite, or { name, file_path } file-backed), "exec"/"query" (bounded SQL, max 500 rows, bound params[]), "fork" ({ name, fork_name } clones schema+data for risky migrations without touching source), "discard", "list", "seed" (deterministic rows from table spec — kinds int/pick/name/email…, seed default 42), "contract_lint" (OpenAPI unresolved $refs / missing responses via spec or spec_path), "contract_check" (validate request body against schema).',
       inputSchema: {
         type: 'object',
         properties: {
@@ -678,7 +652,7 @@ export function listAgentToolDefs(): AgentToolDef[] {
     },
     {
       wireName: 'agent__spatial',
-      description: 'Layout IR & UI geometry analyzer (prefer flow/flex/grid over magic-number absolute px). Modes: "map" (static layout candidates; snapshot:true returns raw JSON baseline), "check" (overlap candidates), "diff" (compare before/after baselines — only target regions may move, no new collisions), "runtime" ({ url } measures real DOM boxes in headless browser: hard overlaps, viewport overflow, tiny touch targets, screenshot; saveBaseline:true before UI edits; compareStatic:true shows source-vs-render drift), "mockup" ({ path|url|dataUrl } converts a design image into an estimated target Layout IR).',
+      description: 'Layout IR & UI geometry analyzer (prefer flow/flex/grid over magic-number absolute px). Modes: "map" (static layout candidates; snapshot:true returns raw JSON baseline), "check" (overlap candidates), "diff" (compare before/after baselines — only target regions may move, no new collisions), "runtime" ({ url } measures real DOM boxes in headless browser: hard overlaps, viewport overflow, tiny touch targets, screenshot; save_baseline:true before UI edits; compare_static:true shows source-vs-render drift), "mockup" ({ path|url|data_url } converts a design image into an estimated target Layout IR).',
       inputSchema: {
         type: 'object',
         properties: {
@@ -698,7 +672,7 @@ export function listAgentToolDefs(): AgentToolDef[] {
     },
     {
       wireName: 'agent__layout_edit',
-      description: 'Preferred declarative UI layout editor: apply a relation (move-right-of | move-below | swap | resize-relative | align) between target and reference region ids; compiler computes coordinates and vaults the file before write (dryRun to preview).',
+      description: 'Preferred declarative UI layout editor: apply a relation (move-right-of | move-below | swap | resize-relative | align) between target and reference region ids; compiler computes coordinates and vaults the file before write (dry_run to preview).',
       inputSchema: {
         type: 'object',
         properties: {
@@ -731,7 +705,7 @@ export function listAgentToolDefs(): AgentToolDef[] {
     },
     {
       wireName: 'agent__task_start',
-      description: 'Start a non-blocking background process (dev servers, long builds), returns taskId (48 KB rolling buffer, max 10 in-memory tasks).',
+      description: 'Start a non-blocking background process (dev servers, long builds), returns task_id (48 KB rolling buffer, max 10 in-memory tasks).',
       inputSchema: {
         type: 'object',
         properties: {
@@ -743,7 +717,7 @@ export function listAgentToolDefs(): AgentToolDef[] {
     },
     {
       wireName: 'agent__task_output',
-      description: 'Read a background task output buffer and status (running/exited); optional waitMs (max 30000).',
+      description: 'Read a background task output buffer and status (running/exited); optional wait_ms (max 30000).',
       inputSchema: {
         type: 'object',
         properties: {
@@ -755,7 +729,7 @@ export function listAgentToolDefs(): AgentToolDef[] {
     },
     {
       wireName: 'agent__task_stop',
-      description: 'Kill and remove a background task by taskId.',
+      description: 'Kill and remove a background task by task_id.',
       inputSchema: {
         type: 'object',
         properties: { taskId: { type: 'string', description: 'Task id.' } },
@@ -781,7 +755,7 @@ export function listAgentToolDefs(): AgentToolDef[] {
     },
     {
       wireName: 'agent__ask_user',
-      description: 'Ask the user 1..8 concrete, one-sentence questions in one card ("text" free-form or "choice" with 2-8 options and optional allowCustom) for genuine ambiguity, design decisions, or missing info instead of guessing. Pauses until answered; if skipped/timed out, proceed with a sensible default, state the assumption, offer to revisit, and never re-block on the same question.',
+      description: 'Ask the user 1..8 concrete, one-sentence questions in one card ("text" free-form or "choice" with 2-8 options and optional allow_custom) for genuine ambiguity, design decisions, or missing info instead of guessing. Pauses until answered; if skipped/timed out, proceed with a sensible default, state the assumption, offer to revisit, and never re-block on the same question.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -808,8 +782,27 @@ export function listAgentToolDefs(): AgentToolDef[] {
       },
     },
     {
+      wireName: 'agent__review_user',
+      description:
+        'Mandatory turn-completion review gate: once ALL todos are completed, call this tool to present your completed work to the user for Accept / Decline review. Pauses (with no timeout) until the user decides in the Review User panel. Returns { status: "accepted" } when approved (unlocking turn completion), or { status: "declined", reason: "<feedback>" } when rejected (forcing you to immediately fix the reported issues in the same turn and call agent__review_user again). Never end a turn without an accepted verdict from this tool, and never call it while open todos remain.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          summary: {
+            type: 'string',
+            description: 'Concise summary of what was completed, verified, and where the user can inspect it.',
+          },
+          checklist: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Optional list of concrete deliverables, routes, or checks for the user to inspect.',
+          },
+        },
+      },
+    },
+    {
       wireName: 'agent__tree_outline',
-      description: 'ASCII outline of the in-memory realtime project-structure index (depth 1-8 default 3, filter, maxEntries); use FIRST to orient.',
+      description: 'ASCII outline of the in-memory realtime project-structure index (depth 1-8 default 3, filter, max_entries); use FIRST to orient.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -861,12 +854,13 @@ export function listAgentToolDefs(): AgentToolDef[] {
     },
     {
       wireName: 'agent__browser_open',
-      description: 'Navigate the active tab (http(s) only; persistent profile, live panel + harness cursor; Google search via https://www.google.com/search?q=<encoded>). Always follow with agent__browser_wait before reading.',
+      description: 'Navigate a browser tab (http(s) only; persistent profile + live panel). When comparing a reference site with a local dev server (localhost), pass new_tab:true so the reference tab stays open for agent__browser_visual_diff({ compare_tab_id }). When the target page renders a 3D/WebGL <canvas>, pass capture_webgl:true before navigation so agent__browser_inspect_webgl can read compiled GLSL shaders and uniforms without reloading. Always follow with agent__browser_wait.',
       inputSchema: {
         type: 'object',
         properties: {
           url: { type: 'string', description: 'http(s) URL.' },
-          newTab: { type: 'boolean', description: 'Open in a new tab.' },
+          newTab: { type: 'boolean', description: 'Open in a new tab (keep reference tab alive in Tab 1 while opening localhost in Tab 2).' },
+          captureWebgl: { type: 'boolean', description: 'Opt-in page-scoped WebGL/GLSL shader, program, uniform & STATIC_DRAW buffer capture before page scripts run (default false to preserve stealth).' },
         },
         required: ['url'],
       },
@@ -880,6 +874,8 @@ export function listAgentToolDefs(): AgentToolDef[] {
           selector: { type: 'string', description: 'Read just this element.' },
           frame: { type: 'string', description: 'iframe selector.' },
           maskSensitive: { type: 'boolean', description: 'Mask passwords/cards (default true).' },
+          refresh: { type: 'boolean', description: 'Bypass short-lived DOM cache.' },
+          tabId: { type: 'string', description: 'Optional tab ID (default active tab).' },
         },
       },
     },
@@ -892,6 +888,7 @@ export function listAgentToolDefs(): AgentToolDef[] {
           fullPage: { type: 'boolean', description: 'Capture beyond the viewport.' },
           selector: { type: 'string', description: 'Clip to this element.' },
           frame: { type: 'string', description: 'Capture inside this iframe.' },
+          tabId: { type: 'string', description: 'Optional tab ID (default active tab).' },
         },
       },
     },
@@ -906,6 +903,10 @@ export function listAgentToolDefs(): AgentToolDef[] {
           selector: { type: 'string', description: 'Photograph ONE element instead of the viewport.' },
           fullPage: { type: 'boolean', description: 'Capture beyond the viewport.' },
           full: { type: 'boolean', description: 'Widen the interactive map (40 vs 20 elements).' },
+          maxElements: { type: 'number', description: 'Agent-defined max interactive elements to include (no upper cap).' },
+          maxDiagnostics: { type: 'number', description: 'Agent-defined max console/error/HTTP entries (default 8; 0 = all).' },
+          allTabs: { type: 'boolean', description: 'Include diagnostics from all tabs instead of isolating to this tab (default false).' },
+          tabId: { type: 'string', description: 'Optional tab ID (default active tab).' },
         },
       },
     },
@@ -922,18 +923,19 @@ export function listAgentToolDefs(): AgentToolDef[] {
           text: { type: 'string', description: 'Body text to appear.' },
           function: { type: 'string', description: 'JS returning truthy.' },
           frame: { type: 'string', description: 'iframe selector.' },
-          timeoutMs: { type: 'number', description: 'Default 15000, max 60000.' },
+          timeoutMs: { type: 'number', description: 'Timeout ms (default 15000; agent-defined, no upper cap).' },
         },
       },
     },
     {
       wireName: 'agent__browser_eval',
-      description: 'Evaluate JS in the page context (not Node); getBoundingClientRect for coordinates.',
+      description: 'Evaluate JS in the page DOM context (subject to page CORS and closure limits). Do NOT use browser_eval to iterate document.styleSheets (cross-origin CDN stylesheets throw SecurityError), hunt minified JS bundles, guess WebGL shaders, or write repetitive manual scroll/click loops — instead use agent__browser_record_activity (Record One) for full-page scroll/DOM/CSS/canvas/network activity tracing to workspace, agent__browser_record_interactions (Record Two) to probe all buttons/tabs/menus and save state diffs to workspace, agent__browser_inspect({ selector, include_styles:true }) for CORS-immune CDP CSS rules/@keyframes/computed styles/animations, agent__browser_search_scripts for searching loaded JS bundle source via CDP, agent__browser_network_log for loaded asset/chunk URLs, and agent__browser_inspect_webgl for GLSL shaders/uniforms.',
       inputSchema: {
         type: 'object',
         properties: {
-          script: { type: 'string', description: 'JS expression/function.' },
+          script: { type: 'string', description: 'JS expression or IIFE returning a JSON-serializable value.' },
           frame: { type: 'string', description: 'iframe selector.' },
+          tabId: { type: 'string', description: 'Optional tab ID (default active tab).' },
         },
         required: ['script'],
       },
@@ -945,13 +947,13 @@ export function listAgentToolDefs(): AgentToolDef[] {
     },
     {
       wireName: 'agent__browser_click',
-      description: 'Click at coordinates or selector; blocked during takeover.',
+      description: 'Click at viewport coordinates or a CSS selector. Blocked during user takeover.',
       inputSchema: {
         type: 'object',
         properties: {
           x: { type: 'number', description: 'Viewport px.' },
           y: { type: 'number', description: 'Viewport px.' },
-          selector: { type: 'string', description: 'CSS selector (scrolls into view).' },
+          selector: { type: 'string', description: 'CSS selector (scrolls into view and clicks).' },
           frame: { type: 'string', description: 'iframe selector.' },
           button: { type: 'string', description: 'left (default) | right.' },
           clickCount: { type: 'number', description: 'Clicks to send (default 1).' },
@@ -967,7 +969,7 @@ export function listAgentToolDefs(): AgentToolDef[] {
           text: { type: 'string', description: 'Text.' },
           selector: { type: 'string', description: 'Field selector.' },
           pressEnter: { type: 'boolean', description: 'Enter after typing.' },
-          delayMs: { type: 'number', description: 'Per keystroke 0-250 (default 0).' },
+          delayMs: { type: 'number', description: 'Per keystroke delay ms (default 0; agent-defined, no upper cap).' },
         },
         required: ['text'],
       },
@@ -992,8 +994,9 @@ export function listAgentToolDefs(): AgentToolDef[] {
         type: 'object',
         properties: {
           direction: { type: 'string', description: 'up | down (default) | left | right.' },
-          amount: { type: 'number', description: 'Px (50-5000, default 900).' },
+          amount: { type: 'number', description: 'Scroll px (default 900; agent-defined, no upper cap).' },
           selector: { type: 'string', description: 'Hover first for inner containers.' },
+          tabId: { type: 'string', description: 'Optional tab ID (default active tab).' },
         },
       },
     },
@@ -1054,9 +1057,9 @@ export function listAgentToolDefs(): AgentToolDef[] {
           fromY: { type: 'number', description: 'Start Y.' },
           toX: { type: 'number', description: 'End X.' },
           toY: { type: 'number', description: 'End Y.' },
-          steps: { type: 'number', description: 'Interpolation (default 24, max 200).' },
+          steps: { type: 'number', description: 'Interpolation steps (default 24; agent-defined, no upper cap).' },
           button: { type: 'string', description: 'left (default) | right | middle.' },
-          delayMs: { type: 'number', description: 'Per step (default 8).' },
+          delayMs: { type: 'number', description: 'Per step delay ms (default 8; agent-defined, no upper cap).' },
         },
         required: ['fromX', 'fromY', 'toX', 'toY'],
       },
@@ -1122,19 +1125,33 @@ export function listAgentToolDefs(): AgentToolDef[] {
     },
     {
       wireName: 'agent__browser_reload',
-      description: 'Reload the active page.',
-      inputSchema: { type: 'object', properties: {} },
-    },
-    {
-      wireName: 'agent__browser_inspect',
-      description: 'What element sits at (x,y); read-only, verifies a click target.',
+      description: 'Reload a browser tab (supports hard reload via CDP ignoreCache and waitUntil).',
       inputSchema: {
         type: 'object',
         properties: {
-          x: { type: 'number', description: 'X px.' },
-          y: { type: 'number', description: 'Y px.' },
+          ignoreCache: { type: 'boolean', description: 'Hard reload bypassing HTTP cache via CDP Page.reload (default false).' },
+          waitUntil: { type: 'string', description: 'commit | domcontentloaded (default) | load | networkidle.' },
+          tabId: { type: 'string', description: 'Optional tab ID (default active tab).' },
         },
-        required: ['x', 'y'],
+      },
+    },
+    {
+      wireName: 'agent__browser_inspect',
+      description: 'Primary DOM + CSS + Animation inspector (prefer over browser_eval getComputedStyle/styleSheets loops): inspect an element by CSS selector OR (x,y) and fetch CORS-immune CDP matched CSS rules (including cross-origin CDN stylesheets), :root/inherited --* custom properties, key computed layout/typography/visual styles, @keyframes stops, and running Web Animations API state in one call.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          selector: { type: 'string', description: 'CSS selector to inspect (automatically enables include_styles:true).' },
+          x: { type: 'number', description: 'Viewport X px (when selector omitted).' },
+          y: { type: 'number', description: 'Viewport Y px (when selector omitted).' },
+          includeStyles: { type: 'boolean', description: 'Fetch CORS-immune CDP matched CSS rules, custom --* vars, computed styles, and @keyframes (default true when selector is set).' },
+          includeAnimations: { type: 'boolean', description: 'Include active Web Animations API snapshot (default true when include_styles is enabled).' },
+          maxRules: { type: 'number', description: 'Optional agent-defined cap on matched CSS rules (omit or 0 = all).' },
+          maxKeyframes: { type: 'number', description: 'Optional agent-defined cap on @keyframes rules (omit or 0 = all).' },
+          maxAnimations: { type: 'number', description: 'Optional agent-defined cap on animations (omit or 0 = all).' },
+          animationSubtree: { type: 'boolean', description: 'Include descendant animations (default false).' },
+          tabId: { type: 'string', description: 'Optional tab ID to inspect without switching active tab.' },
+        },
       },
     },
     {
@@ -1144,8 +1161,8 @@ export function listAgentToolDefs(): AgentToolDef[] {
         type: 'object',
         properties: {
           selector: { type: 'string', description: 'Scope sub-tree (default body).' },
-          maxDepth: { type: 'number', description: 'DOM depth (default 8).' },
-          maxElements: { type: 'number', description: 'Default 200.' },
+          maxDepth: { type: 'number', description: 'DOM depth (default 8; 0 = unlimited; agent-defined, no upper cap).' },
+          maxElements: { type: 'number', description: 'Max elements (default 200; 0 = unlimited; agent-defined, no upper cap).' },
         },
       },
     },
@@ -1198,13 +1215,21 @@ export function listAgentToolDefs(): AgentToolDef[] {
     },
     {
       wireName: 'agent__browser_save_images',
-      description: 'Download the page images into a workspace dir.',
+      description: 'Download page images/assets (live <img>, <noscript> fallbacks, <picture>, <video poster>, CSS background-image, or explicit urls[]) using browser session cookies & Cloudflare clearance, plus optional luminance point-cloud extraction to JSON.',
       inputSchema: {
         type: 'object',
         properties: {
           dir: { type: 'string', description: 'Workspace dir.' },
-          minWidth: { type: 'number', description: 'Skip narrower (default 100).' },
-          limit: { type: 'number', description: 'Default 30, max 100.' },
+          minWidth: { type: 'number', description: 'Skip live <img> narrower than this px (default 100; hidden/<noscript>/explicit urls bypass).' },
+          limit: { type: 'number', description: 'Max assets to download (default 30; 0 = all; agent-defined, no upper cap).' },
+          includeHidden: { type: 'boolean', description: 'Also discover <noscript>, <picture>, <video poster>, and CSS background-image assets (default true).' },
+          urls: { type: 'array', items: { type: 'string' }, description: 'Optional explicit asset URLs (e.g. from browser_network_log) to download with browser cookies.' },
+          samplePoints: { type: 'number', description: 'Optional: extract N luminance-weighted [nx,ny,lum,r,g,b] points into JSON (agent-defined, no upper cap).' },
+          minLuminance: { type: 'number', description: 'Minimum pixel brightness 1-254 for point-cloud sampling (default 40).' },
+          maxWidth: { type: 'number', description: 'Sampling grid width px (default 512; pass 0 for full native resolution).' },
+          sampleTarget: { type: 'string', description: 'Target for point-cloud sampling: "canvas", CSS selector, or filename substring of a downloaded image.' },
+          sampleOut: { type: 'string', description: 'Output JSON filename inside dir (default "point-cloud.json").' },
+          tabId: { type: 'string', description: 'Optional tab ID (default active tab).' },
         },
         required: ['dir'],
       },
@@ -1242,6 +1267,7 @@ export function listAgentToolDefs(): AgentToolDef[] {
         properties: {
           selector: { type: 'string', description: 'Table selector.' },
           format: { type: 'string', description: 'json (default) | csv | tsv.' },
+          maxRows: { type: 'number', description: 'Optional max data rows (omit or 0 = all rows; agent-defined, no upper cap).' },
         },
       },
     },
@@ -1266,7 +1292,8 @@ export function listAgentToolDefs(): AgentToolDef[] {
           itemSelector: { type: 'string', description: 'Item selector.' },
           nextSelector: { type: 'string', description: 'Next-page selector.' },
           extract: { type: 'string', description: '(el) => ({...}) per item.' },
-          maxPages: { type: 'number', description: 'Default 10, max 50.' },
+          maxPages: { type: 'number', description: 'Max pages to crawl (default 10; agent-defined, no upper cap).' },
+          maxItemsPerPage: { type: 'number', description: 'Optional max items per page (omit or 0 = all; agent-defined, no upper cap).' },
           path: { type: 'string', description: 'Dataset JSON path.' },
         },
         required: ['itemSelector', 'nextSelector', 'extract'],
@@ -1290,8 +1317,13 @@ export function listAgentToolDefs(): AgentToolDef[] {
     },
     {
       wireName: 'agent__browser_audit_log',
-      description: 'Session browser action trail (last 500).',
-      inputSchema: { type: 'object', properties: {} },
+      description: 'Session browser action trail (agent-defined limit).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          limit: { type: 'number', description: 'Max recent entries to return (omit or 0 = all captured entries).' },
+        },
+      },
     },
     {
       wireName: 'agent__browser_request_approval',
@@ -1310,19 +1342,22 @@ export function listAgentToolDefs(): AgentToolDef[] {
       inputSchema: {
         type: 'object',
         properties: {
-          steps: { type: 'array', items: { type: 'string' }, description: 'Ordered steps (max 20).' },
+          steps: { type: 'array', items: { type: 'string' }, description: 'Ordered steps (agent-defined count, no upper cap).' },
         },
         required: ['steps'],
       },
     },
     {
       wireName: 'agent__browser_debug',
-      description: 'Diagnostics since the last action (console, page errors, HTTP, top element).',
+      description: 'Tab-isolated diagnostics since the last action (console, page errors, HTTP, DOM mutations, top element).',
       inputSchema: {
         type: 'object',
         properties: {
           x: { type: 'number', description: 'Optional click point.' },
           y: { type: 'number', description: 'Optional click point.' },
+          limit: { type: 'number', description: 'Max entries per category (default 50; 0 = all; agent-defined).' },
+          allTabs: { type: 'boolean', description: 'Include diagnostics from all tabs instead of isolating to this tab (default false).' },
+          tabId: { type: 'string', description: 'Optional tab ID (default active tab).' },
         },
       },
     },
@@ -1334,7 +1369,7 @@ export function listAgentToolDefs(): AgentToolDef[] {
         properties: {
           name: { type: 'string', description: 'Unique name.' },
           matches: { type: 'string', description: 'URL glob.' },
-          script: { type: 'string', description: 'JS source (≤20k chars).' },
+          script: { type: 'string', description: 'JS source (no forced char cap; requires user approval).' },
         },
         required: ['name', 'matches', 'script'],
       },
@@ -1364,11 +1399,19 @@ export function listAgentToolDefs(): AgentToolDef[] {
     },
     {
       wireName: 'agent__browser_visual_diff',
-      description: 'Pixel-compare the page against a saved baseline (inline diff image).',
+      description: 'Visual-compare the active page against a saved baseline .png OR another live tab (compare_tab_id), at FULL native resolution by default (pass scale:"downscale" or downscale:true to shrink). Returns inline diff/side-by-side PNG + pixel diff % + coarse block-luminance similarity.',
       inputSchema: {
         type: 'object',
-        properties: { path: { type: 'string', description: 'Baseline .png.' } },
-        required: ['path'],
+        properties: {
+          path: { type: 'string', description: 'Workspace baseline .png (required unless compare_tab_id is set).' },
+          compareTabId: { type: 'string', description: 'Live reference tab ID to compare against the active tab.' },
+          scrollY: { type: 'number', description: 'Optional scroll_y (px) to align both pages before capturing.' },
+          layout: { type: 'string', enum: ['side-by-side', 'overlay', 'both'], description: 'Visual output layout (default side-by-side for compare_tab_id, overlay for baseline path).' },
+          scale: { type: 'string', enum: ['full', 'downscale'], description: 'Output resolution: "full" (DEFAULT, full native viewport) or "downscale" (640px per side).' },
+          full: { type: 'boolean', description: 'Explicit shorthand for full native resolution (default true).' },
+          downscale: { type: 'boolean', description: 'Explicit shorthand for downscaled output (default false).' },
+          maxRegions: { type: 'number', description: 'Max diverging regions to report (default 5; 0 = all).' },
+        },
       },
     },
     {
@@ -1386,12 +1429,13 @@ export function listAgentToolDefs(): AgentToolDef[] {
     },
     {
       wireName: 'agent__browser_fan_out',
-      description: 'Open 1-10 URLs in parallel ephemeral tabs, extract, collect.',
+      description: 'Open URLs in parallel ephemeral tabs (agent-defined count & concurrency), extract, collect.',
       inputSchema: {
         type: 'object',
         properties: {
-          urls: { type: 'array', items: { type: 'string' }, description: 'URLs (1-10).' },
+          urls: { type: 'array', items: { type: 'string' }, description: 'URLs to extract (agent-defined count, no upper cap).' },
           extract: { type: 'string', description: 'JS per page.' },
+          concurrency: { type: 'number', description: 'Parallel ephemeral tabs worker count (default min(urls.length, 5); agent-defined).' },
           path: { type: 'string', description: 'Save results JSON.' },
         },
         required: ['urls', 'extract'],
@@ -1404,7 +1448,7 @@ export function listAgentToolDefs(): AgentToolDef[] {
         type: 'object',
         properties: {
           selector: { type: 'string', description: 'Element.' },
-          note: { type: 'string', description: 'Note (≤300 chars).' },
+          note: { type: 'string', description: 'Note text (no forced char cap).' },
           persistent: { type: 'boolean', description: 'Store in localStorage.' },
         },
         required: ['selector', 'note'],
@@ -1434,7 +1478,7 @@ export function listAgentToolDefs(): AgentToolDef[] {
         type: 'object',
         properties: {
           name: { type: 'string', description: 'Macro name.' },
-          speed: { type: 'number', description: 'Multiplier 0.1-10 (default 1).' },
+          speed: { type: 'number', description: 'Speed multiplier > 0 (default 1; agent-defined, no upper cap).' },
         },
         required: ['name'],
       },
@@ -1468,10 +1512,130 @@ export function listAgentToolDefs(): AgentToolDef[] {
       inputSchema: { type: 'object', properties: {} },
     },
     {
+      wireName: 'agent__browser_network_log',
+      description: 'Inventory all network responses loaded by the page (JS bundle chunks, CSS stylesheets, WebGL textures/models .webp/.glb/.bin/.wasm, fonts .woff2, fetch/XHR JSON) from the stealth-safe session ring buffer. Use this first to discover exact bundle and asset URLs before calling agent__browser_search_scripts or agent__browser_save_images({ urls }).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          type: { type: 'string', description: 'Comma-separated resource types (e.g. "script,stylesheet,image,fetch,font,other").' },
+          query: { type: 'string', description: 'Case-insensitive substring filter on URL or MIME type.' },
+          tabId: { type: 'string', description: 'Filter to one tab ID.' },
+          limit: { type: 'number', description: 'Max entries to return (default 60; 0 = all captured; agent-defined, no upper cap).' },
+          clear: { type: 'boolean', description: 'Clear session network buffer after reading.' },
+        },
+      },
+    },
+    {
+      wireName: 'agent__browser_search_scripts',
+      description: 'Search inside all loaded JS bundles (including cross-origin CDN chunks, Next.js/Vite chunks, and inline scripts) via CDP Debugger.searchInContent and return de-minified context snippets. Use this to extract exact scroll animation math, shader strings, state machines, or hashed class logic that cannot be accessed via browser_eval.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: 'Text or regex pattern to search across loaded scripts (e.g. class hash, uniform name, "scrollY", "requestAnimationFrame").' },
+          isRegex: { type: 'boolean', description: 'Treat query as regex (default false).' },
+          caseSensitive: { type: 'boolean', description: 'Case-sensitive match (default false).' },
+          urlFilter: { type: 'string', description: 'Optional substring filter on script URL (e.g. "chunks/").' },
+          contextChars: { type: 'number', description: 'Chars around match for minified lines (default 420; agent-defined, no upper cap).' },
+          contextLines: { type: 'number', description: 'Context lines around multi-line matches (default 6; agent-defined).' },
+          maxMatches: { type: 'number', description: 'Max matches to return (default 12; agent-defined, no upper cap).' },
+          pretty: { type: 'boolean', description: 'Format minified JS snippets across readable lines (default true).' },
+          tabId: { type: 'string', description: 'Optional tab ID (default active tab).' },
+        },
+        required: ['query'],
+      },
+    },
+    {
+      wireName: 'agent__browser_scroll_sequence',
+      description: 'One-call scroll animation & layout visual filmstrip: scrub from start_y to end_y across agent-defined stops (no upper cap), returning ONE labeled contact-sheet PNG plus per-step :root --* CSS variable deltas, active Web Animations counts, and optional target element rect/opacity/transform trajectory. For full JSON telemetry saved to workspace, prefer agent__browser_record_activity.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          startY: { type: 'number', description: 'Starting scroll_y px (default 0).' },
+          endY: { type: 'number', description: 'Ending scroll_y px (default start_y + 2*viewportHeight).' },
+          steps: { type: 'number', description: 'Number of frames to capture (default 6; agent-defined, no upper cap).' },
+          settleMs: { type: 'number', description: 'Wait ms after rAF settle at each step (default 180; agent-defined, no upper cap).' },
+          tileWidth: { type: 'number', description: 'Optional downscale tile width px (default 520).' },
+          selector: { type: 'string', description: 'Optional CSS selector to track rect/opacity/transform deltas per step.' },
+          scale: { type: 'string', enum: ['full', 'downscale'], description: 'Tile resolution (default downscale; pass full for native tiles).' },
+          full: { type: 'boolean', description: 'Shorthand for full-resolution tiles.' },
+          downscale: { type: 'boolean', description: 'Shorthand for downscaled tiles.' },
+          restoreScroll: { type: 'boolean', description: 'Restore initial scrollY after capture (default true).' },
+          tabId: { type: 'string', description: 'Optional tab ID (default active tab).' },
+        },
+      },
+    },
+    {
+      wireName: 'agent__browser_inspect_webgl',
+      description: 'Opt-in WebGL/WebGL2 GPU pipeline inspector: captures compiled GLSL vertex & fragment shader source, linked programs, latest uniform values (e.g. time/scroll/morph uniforms), STATIC_DRAW geometry buffer float samples, and draw-call counts. Auto-installs the page-scoped hook and reloads once if capture_webgl was not set on browser_open.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          reload: { type: 'boolean', description: 'Force reload after installing hook (auto-true on first call if not already hooked; set false to install without reloading).' },
+          settleMs: { type: 'number', description: 'Wait ms after init/reload for WebGL frames (default 1500; agent-defined, no upper cap).' },
+          includeShaderSource: { type: 'boolean', description: 'Include full GLSL source text (default true).' },
+          includeBuffers: { type: 'boolean', description: 'Include buffer metadata & STATIC_DRAW float samples (default true).' },
+          shaderFilter: { type: 'string', description: 'Optional substring filter on GLSL source.' },
+          maxShaders: { type: 'number', description: 'Optional agent-defined cap on shaders returned (omit or 0 = all).' },
+          maxPrograms: { type: 'number', description: 'Optional agent-defined cap on programs returned (omit or 0 = all).' },
+          maxBuffers: { type: 'number', description: 'Optional agent-defined cap on buffers returned (omit or 0 = all).' },
+          maxShaderChars: { type: 'number', description: 'Optional agent-defined cap on chars per shader source (omit or 0 = full).' },
+          maxUniformItems: { type: 'number', description: 'Optional agent-defined cap on array items per uniform (default 256; 0 = all).' },
+          maxSampleFloats: { type: 'number', description: 'Optional agent-defined cap on sampled floats per buffer (default 256; 0 = all).' },
+          tabId: { type: 'string', description: 'Optional tab ID (default active tab).' },
+        },
+      },
+    },
+    {
+      wireName: 'agent__browser_record_activity',
+      description: 'RECORD ONE — Full-page scroll & activity recorder: sweeps the page vertically from start_y to end_y (default full scrollHeight, expanding dynamically if lazy-load grows the page), recording every observable DOM mutation, element style/visibility/transform/CSS-variable delta, active Web Animations, rAF-synced <canvas>/WebGL luminance & spatial metrics, and tab-isolated network/diagnostic events chronologically into a workspace JSON report (plus optional PNG frames). All limits/steps are agent-controlled with no forced upper cap.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          outPath: { type: 'string', description: 'Workspace-relative .json output path (e.g. "recon/scroll-activity.json").' },
+          framesDir: { type: 'string', description: 'Optional workspace-relative directory to save PNG screenshots at each stop.' },
+          startY: { type: 'number', description: 'Starting scrollY px (default 0).' },
+          endY: { type: 'number', description: 'Optional ending scrollY px (default full page max scrollY, expanding on lazy load).' },
+          stepPx: { type: 'number', description: 'Scroll step size in px (default ~50% viewport height; ignored if steps is provided).' },
+          steps: { type: 'number', description: 'Optional explicit number of stops across [startY..endY] — agent-controlled, no upper cap.' },
+          settleMs: { type: 'number', description: 'Wait ms after rAF settle at each stop (default 220; agent-controlled, no upper cap).' },
+          trackSelectors: { type: 'array', items: { type: 'string' }, description: 'Optional extra CSS selectors always captured in full at every stop.' },
+          includeCanvasMetrics: { type: 'boolean', description: 'Sample <canvas>/WebGL luminance histogram, alpha, color split & 5x4 grid via rAF + compositor fallback (default true).' },
+          includeAnimations: { type: 'boolean', description: 'Record document.getAnimations() state per stop (default true).' },
+          includeNetwork: { type: 'boolean', description: 'Record tab-isolated network requests triggered at each stop (default true).' },
+          includeDomMutations: { type: 'boolean', description: 'Record MutationObserver childList/attribute/text changes per stop (default true).' },
+          restoreScroll: { type: 'boolean', description: 'Restore initial scrollY after sweep (default true).' },
+          tabId: { type: 'string', description: 'Optional tab ID (default active tab).' },
+        },
+        required: ['outPath'],
+      },
+    },
+    {
+      wireName: 'agent__browser_record_interactions',
+      description: 'RECORD TWO — Automated UI button/tab/menu interaction & state-diff recorder: discovers visible interactive controls (including position:fixed headers), probes hover + click with a navigation/popup/dialog guard so the page stays intact, records full DOM mutations, attribute deltas, opened overlays/menus/modals, controlled tabpanel/SVG/table content, and tab-isolated network/diagnostics, and saves the complete State-Flow Map JSON to the workspace. All limits are agent-controlled with no forced upper cap.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          outPath: { type: 'string', description: 'Workspace-relative .json output path (e.g. "recon/interactions-map.json").' },
+          scopeSelector: { type: 'string', description: 'Optional CSS selector to scope discovery (default "body").' },
+          includeSelectors: { type: 'array', items: { type: 'string' }, description: 'Optional selectors forced into the probe queue.' },
+          excludeSelectors: { type: 'array', items: { type: 'string' }, description: 'Optional selectors skipped during discovery.' },
+          maxInteractions: { type: 'number', description: 'Optional max controls to probe — agent-controlled, no upper cap (omit to probe all safe controls).' },
+          includeHover: { type: 'boolean', description: 'Probe hover before clicking to capture dropdowns/mega-menus/tooltips (default true).' },
+          allowNavigation: { type: 'boolean', description: 'Allow main-frame navigations/popups (default false — navigation guard active).' },
+          resetStateAfterEach: { type: 'boolean', description: 'Close opened overlays with Escape and restore initial active tab per tablist (default true).' },
+          settleMs: { type: 'number', description: 'Wait ms after each click for transitions/fetches (default 280; agent-controlled, no upper cap).' },
+          screenshotsDir: { type: 'string', description: 'Optional workspace-relative dir to save PNG screenshots for state-changing interactions.' },
+          restoreScroll: { type: 'boolean', description: 'Restore initial scrollY after probing (default true).' },
+          tabId: { type: 'string', description: 'Optional tab ID (default active tab).' },
+        },
+        required: ['outPath'],
+      },
+    },
+    {
       wireName: 'agent__addon_manage',
       description:
         `Manage Moriko addons — the Addon Manager. Builtin addons live in addons-src/<id>/ (always agent-accessible; full file tools also work on addons-src/... paths; builtin ids: ${builtinAddonIds().join(', ')}). ` +
-        'Actions: list | read { id, file? } | write { id, file, content } | enable/disable { id } | install { id, name?, description?, version?, registerCode?, clientCode? } | edit { id, ...same fields } | remove { id } (USER-ONLY — always refused; user removes via Addon Hub) | reload. ' +
+        'Actions: list | read { id, file? } | write { id, file, content } | enable/disable { id } | install { id, name?, description?, version?, register_code?, client_code? } | edit { id, ...same fields } | remove { id } (USER-ONLY — always refused; user removes via Addon Hub) | reload. ' +
         'For builtin ids, read/write/install/edit operate on addons-src/<id>/ and go live when the user clicks Disable/Reload in the Addon Hub (tell the user when done); third-party addons live under ~/.moriko-studio/addons/<id>/ and hot-reload immediately (fix loadError by reading/rewriting register.ts). ' +
         'Authoring pattern (register.ts): export register(on, $); register hooks via on(event, matcher?, async ($, e, next) => ...) on events "tool.call" {tool,args}, "tool.result" {tool,result}, "turn.start"/"turn.end", "session.open", "command.run" {command,args}, "ui.render" {site} — return next(e) to observe, next({ ...e, ... }) to rewrite, or { deny: "reason" } without next to block (.catch(fn) fails closed per hook). ' +
         '$ API: $.tool.register({ name, description, inputSchema, execute }) / $.tool.call(wireName, args), $.ui.draw(site, { type: "widget", component: "./client/index.tsx" }) (sites: thread-sidebar, composer-band, right-dock, floating) + $.ui.log/toast, $.command.register({ name, description }), $.store (get/set/delete), $.http.fetch, $.fs (addon-root scoped), $.workspace (ACTIVE workspace jailed read/write/list/exists), $.bus.publish/subscribe (cross-session pub/sub + SSE /api/addons/events), $.context.provide(title, lines)/revoke(title) (live system-prompt block across sessions), $.clock.every/after/sleep. ' +
@@ -1498,7 +1662,7 @@ export function listAgentToolDefs(): AgentToolDef[] {
         'Tool-call orchestrator: run ONE JS program (top-level await supported) composing multiple tools in a Node vm sandbox with zero model round-trips; nested calls still pass all harness gates (schema, read/spatial gates, workspace jail, approvals, audit). ' +
         'Use for 3+ parallel reads/searches (Promise.allSettled), conditional chains, or paging/retry loops; skip for 1-2 sequential calls, and yield to the model before visual judgment steps. ' +
         'Sandbox globals ONLY: tools.<shortName>(args) (e.g. tools.read_file, tools.grep — each returns { ok, isError, text }), text(out) (ONLY text() output re-enters model context — filter aggressively), store(k,v)/load(k) (persist across exec calls in session), notify(msg), exit(), setTimeout/clearTimeout, JS intrinsics (no Node, require, process, fs, or network). ' +
-        'Limits: timeout 30s default (max 120s via timeoutMs), max 200 nested calls, 48k chars output.',
+        'Limits: timeout 30s default (max 120s via timeout_ms), max 200 nested calls, 48k chars output.',
       inputSchema: {
         type: 'object',
         properties: {

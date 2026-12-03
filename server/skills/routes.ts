@@ -1,7 +1,7 @@
 import { Router } from 'express';
 
 import { asyncRoute, HttpError } from '../http.js';
-import { listSkills, loadSkill, listSkillFiles } from '../skills/store.js';
+import { activeWorkspaceRoot, listSkills, loadSkill, listSkillFiles } from './store.js';
 
 
 export function skillsRouter(): Router {
@@ -9,7 +9,7 @@ export function skillsRouter(): Router {
 
   router.get('/', (req, res) => {
     const sessionId = typeof req.query.sessionId === 'string' ? req.query.sessionId : undefined;
-    const workspace = resolveWorkspace(sessionId);
+    const workspace = activeWorkspaceRoot(sessionId);
     res.json({ skills: listSkills(workspace) });
   });
 
@@ -17,21 +17,11 @@ export function skillsRouter(): Router {
     '/:name',
     asyncRoute(async (req, res) => {
       const sessionId = typeof req.query.sessionId === 'string' ? req.query.sessionId : undefined;
-      const skill = loadSkill(req.params.name, resolveWorkspace(sessionId));
+      const skill = loadSkill(req.params.name, activeWorkspaceRoot(sessionId));
       if (!skill) throw new HttpError(404, `No skill named "${req.params.name}".`);
       res.json({ skill: { ...skill, files: listSkillFiles(skill.dir) } });
     }),
   );
 
   return router;
-}
-
-import { getActiveWorkspace } from '../agents/workspace.js';
-
-function resolveWorkspace(sessionId?: string): string | undefined {
-  try {
-    return getActiveWorkspace(sessionId)?.path;
-  } catch {
-    return undefined;
-  }
 }

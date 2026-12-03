@@ -1,25 +1,20 @@
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
+import { isInside } from '../../addons/api.js';
 import { ADDONS_ROOT, reloadAddon } from '../../addons/loader.js';
 import { validateManifest } from '../../addons/manifest.js';
 import { getAddon, listAddons } from '../../addons/registry.js';
 import { requestApproval } from '../permissions.js';
 import { defineTool } from './registry.js';
 import type { AgentToolContext, HarnessToolResult } from './shared.js';
-import { bool, str } from './shared.js';
+import { bool, str, toolErr as err, toolOk as ok } from './shared.js';
 
 
 const ADDON_ID_RE = /^[a-z][a-z0-9-]{1,31}$/;
 const TOOL_NAME_RE = /^[a-z][a-z0-9_]{0,63}$/;
 
-const ok = (text: string): HarnessToolResult => ({ ok: true, isError: false, text });
-const err = (text: string, errorCode = 'schema_error'): HarnessToolResult => ({
-  ok: false,
-  isError: true,
-  errorCode,
-  text,
-});
+
 
 interface CustomToolSpec {
   name: string;
@@ -52,10 +47,6 @@ function safeAddonDir(id: string): { dir: string } | { error: string } {
   return { dir };
 }
 
-function isInside(root: string, abs: string): boolean {
-  const rel = path.relative(path.resolve(root), path.resolve(abs));
-  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
-}
 
 function parseTools(value: unknown): { ok: true; tools: CustomToolSpec[] } | { ok: false; error: string } {
   if (value === undefined) return { ok: true, tools: [] };
@@ -403,7 +394,7 @@ export const morikoCustomizeSpec = defineTool({
   def: {
     wireName: 'agent__moriko_customize',
     description:
-      'Create or update a Moriko addon / custom tool through Addon API v2 (addon.json + main.ts exporting activate({ api })). Writes ONLY inside ~/.moriko-studio/addons/<id> (id ^[a-z][a-z0-9-]{1,31}$; traversal refused), validates the manifest, and reloads the addon so new tools (agent__<id>_<tool>) are live immediately. create/update/reload pause for USER APPROVAL. remove is user-only. Provide tools[] with { name, description, inputSchema, readOnly?, execute? } where execute is the JS body of async execute(args).',
+      'Create or update a Moriko addon / custom tool through Addon API v2 (addon.json + main.ts exporting activate({ api })). Writes ONLY inside ~/.moriko-studio/addons/<id> (id ^[a-z][a-z0-9-]{1,31}$; traversal refused), validates the manifest, and reloads the addon so new tools (agent__<id>_<tool>) are live immediately. create/update/reload pause for USER APPROVAL. remove is user-only. Provide tools[] with { name, description, input_schema, read_only?, execute? } where execute is the JS body of async execute(args).',
     inputSchema: {
       type: 'object',
       properties: {

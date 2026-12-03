@@ -33,7 +33,14 @@ import {
   X,
 } from './icons';
 
-import { attachmentRefUrl, storeBytesRef, uploadAttachment } from '../lib/api';
+import {
+  attachmentRefUrl,
+  fetchHarnessStatusApi,
+  setHarnessPolicyModeApi,
+  storeBytesRef,
+  uploadAttachment,
+  type HarnessQueueSnapshot,
+} from '../lib/api';
 
 import { uid } from '../lib/storage';
 import { contextBreakdown, reasoningFootprint } from '../lib/compaction';
@@ -267,6 +274,8 @@ export function Composer({
   
   const [planMode, setPlanMode] = useState(false);
   const [planModeLock, setPlanModeLock] = useState<{ status: string; title: string } | null>(null);
+  const [harnessSnapshot, setHarnessSnapshot] = useState<HarnessQueueSnapshot | null>(null);
+  const [harnessBusy, setHarnessBusy] = useState(false);
   const bannerFull = settings.agentMode ? 'AGENT MODE ACTIVE' : 'CHAT MODE ONLY';
   const { text: bannerText, done: bannerDone } = useTypewriterStatus(bannerFull, 10_000);
   const updateSettings = useStore((state) => state.updateSettings);
@@ -285,7 +294,53 @@ export function Composer({
   );
   const activeChatId = useStore((state) => state.activeId);
 
-  
+  const refreshHarnessStatus = useCallback(async () => {
+    if (!activeChatId || !settings.agentMode) {
+      setHarnessSnapshot(null);
+      return;
+    }
+    try {
+      const snap = await fetchHarnessStatusApi(activeChatId);
+      setHarnessSnapshot(snap);
+    } catch (error) {
+      showNotice('slash.runFailed', {
+        detail: `Failed to load harness lock state: ${error instanceof Error ? error.message : String(error)}`,
+      });
+    }
+  }, [activeChatId, settings.agentMode, showNotice]);
+
+  useEffect(() => {
+    void refreshHarnessStatus();
+  }, [refreshHarnessStatus, streaming]);
+
+  useEffect(() => {
+    const onChanged = () => {
+      void refreshHarnessStatus();
+    };
+    window.addEventListener('moriko:harness-changed', onChanged);
+    return () => window.removeEventListener('moriko:harness-changed', onChanged);
+  }, [refreshHarnessStatus]);
+
+  const harnessPolicyMode = harnessSnapshot?.policyMode ?? 'strict';
+  const isOpenFree = harnessPolicyMode === 'openfree';
+
+  const toggleHarnessPolicy = useCallback(async () => {
+    if (!activeChatId || harnessBusy) return;
+    setHarnessBusy(true);
+    try {
+      const nextMode = isOpenFree ? 'strict' : 'openfree';
+      const res = await setHarnessPolicyModeApi(activeChatId, nextMode);
+      setHarnessSnapshot(res.snapshot);
+      window.dispatchEvent(new CustomEvent('moriko:harness-changed'));
+    } catch (error) {
+      showNotice('slash.runFailed', {
+        detail: `Could not switch harness policy: ${error instanceof Error ? error.message : String(error)}`,
+      });
+    } finally {
+      setHarnessBusy(false);
+    }
+  }, [activeChatId, harnessBusy, isOpenFree, showNotice]);
+
   const refreshPlanMode = useCallback(async () => {
     if (!activeChatId) {
       setPlanMode(false);
@@ -786,6 +841,33 @@ export function Composer({
               agent={settings.agentMode}
               onToggle={() => updateSettings({ agentMode: !settings.agentMode })}
             />
+
+            {settings.agentMode ? (
+              <Tip
+                label={
+                  isOpenFree
+                    ? 'Harness OPENFREE — silent supervision. Click to switch to STRICT mode'
+                    : 'Harness STRICT — advisory supervision, never blocks a mutation. Click to switch to OPENFREE mode'
+                }
+              >
+                <button
+                  type="button"
+                  className={cx('ib', isOpenFree && 'on')}
+                  disabled={!activeChatId || harnessBusy}
+                  aria-pressed={isOpenFree}
+                  aria-label={isOpenFree ? 'Harness openfree — click for strict mode' : 'Harness strict — click for openfree mode'}
+                  onClick={() => void toggleHarnessPolicy()}
+                  style={{
+                    position: 'relative',
+                    ...(isOpenFree
+                      ? { color: 'rgb(var(--c-accent))', borderColor: 'rgb(var(--c-accent) / 0.45)' }
+                      : {}),
+                  }}
+                >
+                  <ShieldCheck className="ic" aria-hidden="true" />
+                </button>
+              </Tip>
+            ) : null}
 
             {}
             <div style={{ position: 'relative', display: 'flex', alignItems: 'center', gap: 6 }} data-plus-popover>
@@ -1400,9 +1482,10 @@ function ContextChip({ streaming }: { streaming: boolean }) {
       setThrottledConversation(activeConversation);
       return;
     }
+    const throttleMs = streaming ? 1_000 : 150;
     const now = Date.now();
     const elapsed = now - lastComputeRef.current;
-    if (elapsed >= 150) {
+    if (elapsed >= throttleMs) {
       lastComputeRef.current = now;
       setThrottledConversation(activeConversation);
       return;
@@ -1411,7 +1494,7 @@ function ContextChip({ streaming }: { streaming: boolean }) {
       trailingTimerRef.current = null;
       lastComputeRef.current = Date.now();
       setThrottledConversation(activeConversation);
-    }, 150 - elapsed);
+    }, throttleMs - elapsed);
     return () => {
       if (trailingTimerRef.current !== null) {
         window.clearTimeout(trailingTimerRef.current);

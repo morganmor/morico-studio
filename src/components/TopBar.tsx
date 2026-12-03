@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bell,
   Check,
+  CheckSquare,
   ChevronDown,
   Download,
   Folder,
@@ -211,7 +212,13 @@ function CouncilSwitcher() {
 
 export function TopBar({ title, onShare, onOpenNav, onPickWorkspace, workspaceLabel }: TopBarProps) {
   const settingsOpen = useStore((state) => state.settingsOpen);
+  const rightPanelMode = useStore((state) => state.rightPanelMode);
   const toggleSettings = useStore((state) => state.toggleSettings);
+  const pendingReviewCount = useStore((state) => state.pendingReviews.length);
+  const reviewWindowOpen = useStore((state) => state.reviewWindowOpen);
+  const reviewWindowCollapsed = useStore((state) => state.reviewWindowCollapsed);
+  const setReviewWindowOpen = useStore((state) => state.setReviewWindowOpen);
+  const setReviewWindowCollapsed = useStore((state) => state.setReviewWindowCollapsed);
   const sidebarCollapsed = useStore((state) => state.sidebarCollapsed);
   const toggleSidebar = useStore((state) => state.toggleSidebar);
   const newConversation = useStore((state) => state.newConversation);
@@ -498,6 +505,43 @@ export function TopBar({ title, onShare, onOpenNav, onPickWorkspace, workspaceLa
             style={{ position: 'absolute', top: -3, right: -3, minWidth: 15, height: 15, padding: '0 4px', fontSize: 9.5, lineHeight: '15px' }}
           >
             {runningProcesses}
+          </span>
+        ) : null}
+      </button>
+
+      <button
+        type="button"
+        className={cx(
+          'ib',
+          (reviewWindowOpen || (settingsOpen && rightPanelMode === 'review')) && 'on',
+        )}
+        onClick={() => {
+          if (reviewWindowOpen && reviewWindowCollapsed) {
+            setReviewWindowCollapsed(false);
+          } else {
+            setReviewWindowOpen(!reviewWindowOpen);
+          }
+        }}
+        title={
+          pendingReviewCount > 0
+            ? `Review User (${pendingReviewCount} menunggu keputusan)`
+            : 'Buka panel Review User'
+        }
+        aria-label="Review User"
+        aria-expanded={reviewWindowOpen}
+        style={{ position: 'relative' }}
+      >
+        <CheckSquare
+          className="ic"
+          style={pendingReviewCount > 0 ? { color: 'rgb(var(--c-accent))' } : undefined}
+          aria-hidden="true"
+        />
+        {pendingReviewCount > 0 ? (
+          <span
+            className="badge"
+            style={{ position: 'absolute', top: -3, right: -3, minWidth: 15, height: 15, padding: '0 4px', fontSize: 9.5, lineHeight: '15px' }}
+          >
+            {pendingReviewCount}
           </span>
         ) : null}
       </button>

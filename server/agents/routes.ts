@@ -13,6 +13,7 @@ import {
 import { listBgTasks, stopBgTaskAsUser } from './tools/bg-task.js';
 import { decideGate, listPendingGates } from './operatorGates.js';
 import { answerQuestions, extendQuestionTimeout, listPendingQuestions } from './tools/ask.js';
+import { decideReviewUser, listPendingReviews } from './tools/reviewUser.js';
 import {
   addAllowedDir,
   addWorkspace,
@@ -27,6 +28,7 @@ import {
 import { callAgentTool, listAgentToolDefs } from './tools/index.js';
 import { publishBusEvent } from '../addons/bus.js';
 import { resolveVisualPick, VISUAL_BUS_TOPICS } from './tools/visual.js';
+import { normalizeBrowserEngineMode } from './browser/engine.js';
 import { browserManager } from './browser/manager.js';
 import { harnessReloadNow } from './reload.js';
 import { jobStore, type JobRecord, type RunSummary } from './journal.js';
@@ -42,6 +44,11 @@ import {
   subscribeTree,
 } from './treeIndex.js';
 import type { IgnoreRules } from './treeIndex.js';
+import {
+  getHarnessQueueSnapshot,
+  normalizeHarnessPolicyMode,
+  setHarnessPolicyMode,
+} from './harness-state.js';
 
 
 function sanitizeTreeRules(input: unknown): IgnoreRules {
@@ -115,6 +122,49 @@ export function agentRouter(): Router {
             : undefined;
       await browserManager.setWebAccess(body?.on === true, rawSid);
       res.json({ ok: true, webAccess: body?.on === true, sessionId: rawSid ?? null });
+    }),
+  );
+
+  router.get(
+    '/browser/engine',
+    asyncRoute(async (req, res) => {
+      const rawSid =
+        typeof req.query.session === 'string' && req.query.session.trim()
+          ? req.query.session.trim()
+          : typeof req.query.sessionId === 'string' && req.query.sessionId.trim()
+            ? req.query.sessionId.trim()
+            : undefined;
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(browserManager.getEngineStatus(rawSid));
+    }),
+  );
+
+  router.post(
+    '/browser/engine',
+    asyncRoute(async (req, res) => {
+      const body = (req.body ?? {}) as {
+        engine?: unknown;
+        sessionId?: unknown;
+        session?: unknown;
+        persistDefault?: unknown;
+        relaunch?: unknown;
+      };
+      const engine = normalizeBrowserEngineMode(body.engine);
+      if (!engine) {
+        throw new HttpError(400, 'Invalid "engine". Expected "playwright" or "nodriver".');
+      }
+      const rawSid =
+        typeof body.sessionId === 'string' && body.sessionId.trim()
+          ? body.sessionId.trim()
+          : typeof body.session === 'string' && body.session.trim()
+            ? body.session.trim()
+            : undefined;
+      const status = await browserManager.setEngineMode(engine, {
+        sessionId: rawSid,
+        persistDefault: body.persistDefault !== false,
+        relaunch: body.relaunch !== false,
+      });
+      res.json({ ok: true, ...status });
     }),
   );
 
@@ -565,6 +615,38 @@ export function agentRouter(): Router {
   );
 
 
+  router.get('/reviews', (req, res) => {
+    const sessionId =
+      typeof req.query.sessionId === 'string' && req.query.sessionId.trim()
+        ? req.query.sessionId.trim()
+        : undefined;
+    res.json({ requests: listPendingReviews(sessionId) });
+  });
+
+  router.post(
+    '/reviews/:id/decision',
+    asyncRoute(async (req, res) => {
+      const body = (req.body ?? {}) as { status?: unknown; verdict?: unknown; reason?: unknown };
+      const rawStatus = body.status ?? body.verdict;
+      const status =
+        rawStatus === 'accepted' || rawStatus === 'accept'
+          ? 'accepted'
+          : rawStatus === 'declined' || rawStatus === 'decline' || rawStatus === 'reject'
+            ? 'declined'
+            : null;
+      if (!status) {
+        throw new HttpError(400, 'A "status" of "accepted" or "declined" is required.');
+      }
+      const reason = typeof body.reason === 'string' ? body.reason : '';
+      const resolved = decideReviewUser(req.params.id, status, reason);
+      if (!resolved) {
+        throw new HttpError(404, 'Unknown or already-decided user review request.');
+      }
+      res.json({ ok: true, status, request: resolved });
+    }),
+  );
+
+
   router.get('/vault', (req, res) => {
     const session = typeof req.query.session === 'string' ? req.query.session : undefined;
     if (!session) throw new HttpError(400, 'A "session" query parameter is required.');
@@ -630,6 +712,54 @@ export function agentRouter(): Router {
   router.get('/allowlist', (_req, res) => {
     res.json({ dirs: listAllowedDirs() });
   });
+
+
+  router.get('/harness', (req, res) => {
+    const session = typeof req.query.session === 'string' && req.query.session.trim()
+      ? req.query.session.trim()
+      : '__default__';
+    res.json(getHarnessQueueSnapshot(session));
+  });
+
+  router.get('/harness/status', (req, res) => {
+    const session = typeof req.query.session === 'string' && req.query.session.trim()
+      ? req.query.session.trim()
+      : '__default__';
+    res.json(getHarnessQueueSnapshot(session));
+  });
+
+  router.get('/harness/state', (req, res) => {
+    const session = typeof req.query.session === 'string' ? req.query.session.trim() : '';
+    if (!session) throw new HttpError(400, 'A "session" query parameter is required.');
+    res.json(getHarnessQueueSnapshot(session));
+  });
+
+
+  router.get('/harness/policy', (req, res) => {
+    const session = typeof req.query.session === 'string' && req.query.session.trim()
+      ? req.query.session.trim()
+      : '__default__';
+    res.json(getHarnessQueueSnapshot(session));
+  });
+
+
+  router.post(
+    '/harness/policy',
+    asyncRoute(async (req, res) => {
+      const body = (req.body ?? {}) as { sessionId?: unknown; session?: unknown; mode?: unknown };
+      const targetSession =
+        (typeof body.sessionId === 'string' && body.sessionId.trim()) ||
+        (typeof body.session === 'string' && body.session.trim()) ||
+        '__default__';
+      if (body.mode !== 'strict' && body.mode !== 'openfree') {
+        throw new HttpError(400, '"mode" must be either "strict" or "openfree".');
+      }
+      const snapshot = setHarnessPolicyMode(targetSession, normalizeHarnessPolicyMode(body.mode));
+      res.json({ ok: true, snapshot });
+    }),
+  );
+
+
 
   router.post(
     '/allowlist',

@@ -10,6 +10,12 @@ import {
   type ThinkingScrubState,
 } from '../src/lib/reasoningLexer.js';
 import {
+  createReasoningWatchdog,
+  type ReasoningViolation,
+} from './agents/harness-stream-watchdog.js';
+import { isHarnessOpenFree } from './agents/harness-state.js';
+import { recordStreamInterception } from './agents/harness-state.js';
+import {
   isCataloguedProvider,
   lookupExactProviderModel,
   lookupModelMetadata,
@@ -206,20 +212,41 @@ export {
 };
 
 
-export interface ReasoningBlockEmitter {
-  
-  push: (text: string | null | undefined) => void;
-  
-  end: () => void;
-  
-  readonly lastBlockText: string;
+export interface ReasoningBlockGuard {
+  /**
+   * Fired synchronously the moment a shortcut-rationalization pattern is found.
+   * The adapter must abort its in-flight upstream stream here.
+   */
+  onViolation: (violation: ReasoningViolation) => void;
 }
 
-export function createReasoningBlockEmitter(onEvent: StreamHandler): ReasoningBlockEmitter {
+export interface ReasoningBlockEmitter {
+
+  push: (text: string | null | undefined) => void;
+
+  end: () => void;
+
+  readonly lastBlockText: string;
+
+  readonly violation: ReasoningViolation | null;
+
+  readonly reasoningWindow: string;
+}
+
+export function createReasoningBlockEmitter(
+  onEvent: StreamHandler,
+  guard?: ReasoningBlockGuard,
+  sessionId?: string,
+): ReasoningBlockEmitter {
   let counter = 0;
   let openId: string | null = null;
   let current = '';
   let lastClosed = '';
+  // OpenFree disables the stream watchdog entirely: reasoning is never cut
+  // mid-flight, so no reprimand can ever re-enter the next turn.
+  const watchdogEnabled = guard !== undefined && !isHarnessOpenFree(sessionId);
+  const watchdog = watchdogEnabled ? createReasoningWatchdog() : null;
+  let violation: ReasoningViolation | null = null;
   return {
     push(text) {
       if (!text) return;
@@ -231,6 +258,13 @@ export function createReasoningBlockEmitter(onEvent: StreamHandler): ReasoningBl
       }
       current += text;
       onEvent({ type: 'reasoning', delta: text, blockId: openId } satisfies StreamEvent);
+      if (watchdog && violation === null) {
+        const found = watchdog.push(text);
+        if (found) {
+          violation = found;
+          guard?.onViolation(found);
+        }
+      }
     },
     end() {
       if (openId === null) return;
@@ -238,12 +272,38 @@ export function createReasoningBlockEmitter(onEvent: StreamHandler): ReasoningBl
       openId = null;
       if (current.trim()) lastClosed = current;
       current = '';
+      watchdog?.reset();
       onEvent({ type: 'reasoning_end', blockId: id } satisfies StreamEvent);
     },
     get lastBlockText() {
       return openId !== null ? current : lastClosed;
     },
+    get violation() {
+      return violation;
+    },
+    get reasoningWindow() {
+      return watchdog?.snapshot() ?? '';
+    },
   };
+}
+
+
+export function concludeStreamIntercept(params: {
+  onEvent: StreamHandler;
+  sessionId?: string;
+  violation: ReasoningViolation;
+  snapshot: string;
+  onViolation?: (snapshot: string) => void;
+}): void {
+  const recorded = recordStreamInterception(params.sessionId, params.violation);
+  params.onViolation?.(params.snapshot);
+  params.onEvent({
+    type: 'harness_injection',
+    id: `harness-stream-intercept-${recorded.strikeCount}`,
+    title: 'System prompt · HARNESS STREAM INTERCEPT',
+    content: recorded.notice,
+  });
+  params.onEvent({ type: 'done', finishReason: 'harness_stream_intercept' });
 }
 
 

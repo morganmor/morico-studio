@@ -1,4 +1,9 @@
 import { estimateTokens } from './contextAccounting.js';
+import {
+  extractPrimaryToolError,
+  orderToolJsonString,
+  sanitizeToolArgsForModelHistory,
+} from './toolWire.js';
 
 export type PlanMessageContentPart =
   | { type: 'text'; text: string }
@@ -274,9 +279,14 @@ function repairPartialArgs(raw: string): string {
 }
 
 function wireToolSegment(segment: { toolName: string; args?: string; summary?: string; ok?: boolean }): string {
-  const args = shortArgs(segment.args);
+  const safeArgs =
+    segment.ok === false
+      ? sanitizeToolArgsForModelHistory(segment.args, false)
+      : orderToolJsonString(segment.args ?? '');
+  const args = safeArgs === '{}' && segment.ok === false ? '' : shortArgs(safeArgs);
   const header = `[tool ${segment.toolName}${args ? ` ${args}` : ''} — ${toolSegmentState(segment)}]`;
-  const summary = segment.summary?.trim() ?? '';
+  const rawSummary = segment.summary?.trim() ?? '';
+  const summary = segment.ok === false && rawSummary ? extractPrimaryToolError(rawSummary) : rawSummary;
   return summary ? `${header}\n${summary}` : header;
 }
 
@@ -451,6 +461,7 @@ export function wireMessages(
     id: string;
     wireName: string;
     args: string;
+    ok?: boolean;
     result: string | undefined;
     images?: Array<{ mime: string; dataUrl?: string; dataRef?: PlanDataRef }>;
   }> = [];
@@ -476,7 +487,12 @@ export function wireMessages(
       if (pendingText.trim()) parts.push(pendingText.trim());
       for (const call of pendingCalls) {
         parts.push(
-          wireToolSegment({ toolName: call.wireName, args: repairPartialArgs(call.args), summary: call.result }),
+          wireToolSegment({
+            toolName: call.wireName,
+            args: call.ok === false ? call.args : repairPartialArgs(call.args),
+            summary: call.result,
+            ok: call.ok,
+          }),
         );
       }
       if (parts.length) {
@@ -499,12 +515,27 @@ export function wireMessages(
       tool_calls: pendingCalls.map((call) => ({
         id: call.id,
         type: 'function' as const,
-        function: { name: call.wireName, arguments: repairPartialArgs(call.args || '{}') },
+        function: {
+          name: call.wireName,
+          arguments:
+            call.ok === false
+              ? sanitizeToolArgsForModelHistory(
+                  call.args || '{}',
+                  false,
+                  /Missing required argument|must be of type|must be an integer/i.test(call.result ?? '')
+                    ? 'schema_error'
+                    : undefined,
+                )
+              : orderToolJsonString(repairPartialArgs(call.args || '{}')),
+        },
       })),
     });
     for (const call of pendingCalls) {
       const images = call.images ?? [];
-      const text = toolResultContent(call.result ?? '');
+      const rawResult = call.result ?? '';
+      const text = toolResultContent(
+        call.ok === false ? extractPrimaryToolError(rawResult) : rawResult,
+      );
       messages.push({
         role: 'tool',
         content: images.length
@@ -553,6 +584,7 @@ export function wireMessages(
         id: segment.toolCallId ?? '',
         wireName,
         args: segment.args?.trim() || '{}',
+        ok: segment.ok,
         result: segment.summary === undefined ? undefined : segment.summary,
         images: segment.toolImages,
       });
@@ -586,10 +618,8 @@ export interface ContextPlan<M extends PlanWireMessage = PlanWireMessage> {
   tags: Array<string | null>;
   coveredTurnIds: string[];
   hasSummary: boolean;
+  compactionSummary: string | null;
 }
-
-const CHECKPOINT_PREAMBLE =
-  'This is an automatically generated checkpoint condensing an earlier span of the conversation to free up context. Treat the captured context as established background and build on it without restating it. Continue the task directly from the messages that follow, without acknowledging this checkpoint.';
 
 export function contextPlan<M extends PlanWireMessage = PlanWireMessage>(
   conversation: PlanConversation,
@@ -600,15 +630,7 @@ export function contextPlan<M extends PlanWireMessage = PlanWireMessage>(
   const covered = new Set(coveredList);
   const messages: M[] = [];
   const tags: Array<string | null> = [];
-
-  if (checkpoints.length > 0) {
-    const combinedSummary = formatCumulativeSummary(checkpoints);
-    messages.push({
-      role: 'user',
-      content: `${CHECKPOINT_PREAMBLE}\n\n<compacted-summary>\n${combinedSummary}\n</compacted-summary>`,
-    } as M);
-    tags.push(null);
-  }
+  const compactionSummary = checkpoints.length > 0 ? formatCumulativeSummary(checkpoints) : null;
 
   const turns = conversation.turns ?? [];
   for (let index = 0; index < turns.length; index += 1) {
@@ -657,5 +679,6 @@ export function contextPlan<M extends PlanWireMessage = PlanWireMessage>(
     tags,
     coveredTurnIds: coveredList,
     hasSummary: checkpoints.length > 0,
+    compactionSummary,
   };
 }

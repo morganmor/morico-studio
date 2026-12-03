@@ -244,6 +244,13 @@ export function listLiveStreams(): Array<{ id: string; conversationId: string | 
 }
 
 
+export function touchStream(id: string): void {
+  const stream = streams.get(id);
+  if (!stream || stream.ended) return;
+  stream.lastFrameAt = Date.now();
+}
+
+
 export function publishFrame(id: string, frame: string): void {
   const stream = streams.get(id);
   if (!stream || stream.ended) return;

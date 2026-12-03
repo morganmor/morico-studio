@@ -349,6 +349,7 @@ export const MESSAGE_CATALOG = {
   'permission.decideFailed': { text: 'Could not deliver the decision.', tone: 'error', surface: 'notice' },
   'ask.deliverFailed': { text: 'Could not deliver the answers.', tone: 'error', surface: 'notice' },
   'gate.decideFailed': { text: 'Could not deliver the verdict.', tone: 'error', surface: 'notice' },
+  'review.decideFailed': { text: 'Could not deliver the review decision.', tone: 'error', surface: 'notice' },
   'tasks.stopFailed': { text: 'Could not stop the process.', tone: 'error', surface: 'notice' },
 
 

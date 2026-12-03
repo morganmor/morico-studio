@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { clamp } from '../lib/uiHelpers';
 
 
 
@@ -55,7 +56,6 @@ interface SkillListing {
   scope: 'global' | 'workspace' | 'compat';
 }
 
-const clamp = (value: number, min: number, max: number): number => Math.max(min, Math.min(max, value));
 
 
 export function useSlashMenu(

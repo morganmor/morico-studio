@@ -1,9 +1,10 @@
 
 import type { HarnessToolResult, AgentToolContext } from './shared.js';
-import { bool, checkWebAccessUrl, str } from './shared.js';
+import { bool, checkWebAccessUrl, num, str } from './shared.js';
 import { browserManager } from '../browser/manager.js';
+import { resolveBrowserTab } from './browser-cdp.js';
 import { lookupModelMetadata } from '../../modelMetadata.js';
-import { CAPTURE_SCRIPT, type CaptureReport } from './page-report.js';
+import { buildCaptureScript, type CaptureReport } from './page-report.js';
 
 const MAX_ELEMENTS = 20;
 const MAX_ELEMENTS_FULL = 40;
@@ -28,7 +29,7 @@ export async function browserSnapshotTool(
       if (blocked) {
         return { ok: false, isError: true, errorCode: 'web_access_off', text: blocked };
       }
-      const page = await browserManager.getActivePage(sid);
+      const { page } = await resolveBrowserTab(args, sid);
       await page.goto(target.toString(), { waitUntil: 'commit', timeout: 30_000 });
       await page.waitForLoadState('domcontentloaded', { timeout: 30_000 }).catch(() => undefined);
       await page.waitForTimeout(150);
@@ -44,18 +45,25 @@ export async function browserSnapshotTool(
   }
 
   try {
-    const page = await browserManager.getActivePage(sid);
+    const { page, tabId } = await resolveBrowserTab(args, sid);
     const fullPage = bool(args, 'fullPage');
     const selector = str(args, 'selector');
-    const wantElements = bool(args, 'full') ? MAX_ELEMENTS_FULL : MAX_ELEMENTS;
+    const explicitMaxElements = num(args, 'maxElements');
+    const wantElements = explicitMaxElements !== undefined
+      ? Math.max(1, Math.round(explicitMaxElements))
+      : (bool(args, 'full') ? MAX_ELEMENTS_FULL : MAX_ELEMENTS);
+    const explicitMaxDiag = num(args, 'maxDiagnostics');
+    const maxDiag = explicitMaxDiag !== undefined ? Math.max(0, Math.round(explicitMaxDiag)) : 8;
+    const allTabs = bool(args, 'allTabs') === true;
 
-    const capture = (await page.evaluate(CAPTURE_SCRIPT)) as CaptureReport;
+    const capture = (await page.evaluate(buildCaptureScript({ maxElements: wantElements }))) as CaptureReport;
     const shotBuffer = selector
       ? await page.locator(selector).screenshot({ type: 'jpeg', quality: JPEG_QUALITY, timeout: 10_000 })
       : await page.screenshot({ fullPage, type: 'jpeg', quality: JPEG_QUALITY });
 
-    const diag = browserManager.getDiagnostics(undefined, sid);
-    const fmt = (list: Array<{ text: string }>) => list.slice(-8).map((e) => `    ${e.text.slice(0, 160)}`);
+    const diag = browserManager.getDiagnostics(undefined, sid, { tabId, allTabs });
+    const fmt = (list: Array<{ text: string }>) =>
+      (maxDiag > 0 ? list.slice(-maxDiag) : list).map((e) => `    ${e.text}`);
     const failed = diag.http.filter((h) => /\b[45]\d\d\b/.test(h.text));
     const elements = capture.interactive.slice(0, wantElements);
 

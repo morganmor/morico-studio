@@ -1,7 +1,8 @@
 import type { Server } from 'node:http';
 import { WebSocketServer, type WebSocket } from 'ws';
+import { normalizeBrowserEngineMode } from './engine.js';
 import { browserManager, normalizeSessionId, WS_OPEN, type PanelSubscriber } from './manager.js';
-import { swallow } from './stealth.js';
+import { isTargetClosedError } from './stealth.js';
 import { browserRTC } from './webrtc.js';
 
 export function shutdownBrowserPanels(reason: string, sessionId?: string): void {
@@ -18,6 +19,23 @@ function omniboxTarget(raw: string): URL {
   return browserManager.assertUrl(withScheme, true);
 }
 
+function sendWsError(ws: WebSocket, message: string): void {
+  if (ws.readyState !== WS_OPEN) return;
+  try {
+    ws.send(JSON.stringify({ type: 'error', message }));
+  } catch {
+  }
+}
+
+function runPanelAction(ws: WebSocket, label: string, promise: Promise<unknown>): void {
+  void promise.catch((error: unknown) => {
+    if (ws.readyState !== WS_OPEN && isTargetClosedError(error)) return;
+    const message = `${label}: ${error instanceof Error ? error.message : String(error)}`;
+    console.warn(`[browser:ws] ${message}`);
+    sendWsError(ws, message);
+  });
+}
+
 let wss: WebSocketServer | null = null;
 
 export function attachBrowserPanelWs(server: Server): void {
@@ -29,11 +47,10 @@ export function attachBrowserPanelWs(server: Server): void {
   });
 
   wss.on('connection', (ws: WebSocket, req) => {
-    // Never let a rejected handshake (tab/context closed mid-connect) crash the server.
     void handleConnection(ws, req).catch((error: unknown) => {
-      console.warn(
-        `[browser] panel connection failed: ${error instanceof Error ? error.message : String(error)}`,
-      );
+      const message = error instanceof Error ? error.message : String(error);
+      console.warn(`[browser] panel connection failed: ${message}`);
+      sendWsError(ws, `Browser panel connection failed: ${message}`);
       try {
         ws.close(1011, 'panel-error');
       } catch {
@@ -64,17 +81,18 @@ export function attachBrowserPanelWs(server: Server): void {
     };
     browserManager.subscribe(sub, sessionId);
 
+    let viewport: { width: number; height: number };
     try {
       await browserManager.ensureContext(sessionId);
+      viewport = browserManager.getViewport(sessionId);
     } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
       if (ws.readyState === WS_OPEN) {
-        ws.send(
-          JSON.stringify({
-            type: 'error',
-            message: error instanceof Error ? error.message : String(error),
-          }),
-        );
+        ws.send(JSON.stringify({ type: 'error', message }));
+        ws.send(JSON.stringify({ type: 'rtc-error', error: message }));
       }
+      browserManager.unsubscribe(sub, sessionId);
+      return;
     }
 
     if (ws.readyState !== WS_OPEN) {
@@ -82,23 +100,26 @@ export function attachBrowserPanelWs(server: Server): void {
       return;
     }
 
-    const tabs = await browserManager.listTabs(sessionId).catch(() => []);
+    const tabs = await browserManager.listTabs(sessionId);
+    const engineStatus = browserManager.getEngineStatus(sessionId);
     ws.send(
       JSON.stringify({
         type: 'hello',
         sessionId,
         mode: browserManager.isTakeover(sessionId) ? 'takeover' : 'agent',
+        engine: engineStatus.engine,
+        engineStatus,
         handoverMessage: browserManager.getHandoverMessage(sessionId),
         cursor: browserManager.getCursor(sessionId),
         tabs,
         activeTabId: tabs.find((t) => t.active)?.id ?? '',
-        viewport: browserManager.getViewport(sessionId),
+        viewport,
         pendingDialog: browserManager.getPendingDialog(sessionId),
         pendingFileChooser: browserManager.getPendingFileChooser(sessionId),
       }),
     );
 
-    swallow(browserRTC.startForPanel(sessionId, sub));
+    runPanelAction(ws, 'Video stream start failed', browserRTC.startForPanel(sessionId, sub));
 
     ws.on('message', (raw) => {
       if (browserManager.isWebAccessOn(sessionId) === false) {
@@ -112,20 +133,21 @@ export function attachBrowserPanelWs(server: Server): void {
       let msg: Record<string, unknown>;
       try {
         msg = JSON.parse(raw.toString()) as Record<string, unknown>;
-      } catch {
+      } catch (error) {
+        sendWsError(ws, `Malformed WebSocket message: ${error instanceof Error ? error.message : String(error)}`);
         return;
       }
-      swallow(handlePanelMessage(sessionId, ws, sub, msg));
+      runPanelAction(ws, `Panel action "${String(msg.type ?? 'unknown')}" failed`, handlePanelMessage(sessionId, ws, sub, msg));
     });
 
     ws.on('close', () => {
       browserManager.unsubscribe(sub, sessionId);
-      swallow(browserRTC.stopForPanel(sessionId, sub));
+      void browserRTC.stopForPanel(sessionId, sub).catch(() => undefined);
     });
 
     ws.on('error', () => {
       browserManager.unsubscribe(sub, sessionId);
-      swallow(browserRTC.stopForPanel(sessionId, sub));
+      void browserRTC.stopForPanel(sessionId, sub).catch(() => undefined);
     });
   }
 }
@@ -143,15 +165,28 @@ async function handlePanelMessage(
       return;
     }
     case 'rtc-answer': {
-      if (typeof msg.sdp === 'string') swallow(browserRTC.answer(sessionId, msg.sdp));
+      if (typeof msg.sdp === 'string') await browserRTC.answer(sessionId, msg.sdp);
       return;
     }
     case 'rtc-ice': {
-      if (msg.candidate) swallow(browserRTC.ice(sessionId, msg.candidate));
+      if (msg.candidate) await browserRTC.ice(sessionId, msg.candidate);
       return;
     }
     case 'rtc-restart': {
-      swallow(browserRTC.startForPanel(sessionId, sub));
+      await browserRTC.startForPanel(sessionId, sub);
+      return;
+    }
+    case 'set-engine': {
+      const nextEngine = normalizeBrowserEngineMode(msg.engine);
+      if (!nextEngine) {
+        sendWsError(ws, `Invalid browser engine "${String(msg.engine ?? '')}". Expected "playwright" or "nodriver".`);
+        return;
+      }
+      await browserManager.setEngineMode(nextEngine, {
+        sessionId,
+        persistDefault: msg.persistDefault !== false,
+        relaunch: msg.relaunch !== false,
+      });
       return;
     }
     case 'takeover': {
@@ -160,28 +195,8 @@ async function handlePanelMessage(
       return;
     }
     case 'release': {
-      browserManager.endTakeover(sessionId);
+      await browserManager.endTakeover(sessionId);
       await pushTabs(sessionId);
-      return;
-    }
-    case 'screen-info': {
-      const width = Number(msg.width);
-      const height = Number(msg.height);
-      const dpr = Number(msg.dpr);
-      if (Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0) {
-        browserManager.setScreenInfo(
-          { width, height, dpr: Number.isFinite(dpr) && dpr > 0 ? dpr : 1 },
-          sessionId,
-        );
-      }
-      return;
-    }
-    case 'resize': {
-      const width = Number(msg.width);
-      const height = Number(msg.height);
-      if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return;
-      const vp = await browserManager.setViewport(width, height, sessionId);
-      if (ws.readyState === WS_OPEN) ws.send(JSON.stringify({ type: 'viewport', ...vp }));
       return;
     }
     case 'new-tab': {
@@ -194,7 +209,7 @@ async function handlePanelMessage(
       const tabId = typeof msg.tabId === 'string' ? msg.tabId : '';
       if (!tabId) return;
       if (!browserManager.isTakeover(sessionId)) browserManager.startTakeover('user:switch-tab', '', sessionId);
-      await browserManager.switchTo(tabId, sessionId).catch(() => undefined);
+      await browserManager.switchTo(tabId, sessionId);
       await pushTabs(sessionId);
       return;
     }
@@ -234,34 +249,10 @@ async function handlePanelMessage(
       if (!browserManager.isTakeover(sessionId)) {
         browserManager.startTakeover('user:omnibox', '', sessionId);
       }
-      let target: URL;
-      try {
-        target = omniboxTarget(raw);
-      } catch (error) {
-        if (ws.readyState === WS_OPEN) {
-          ws.send(
-            JSON.stringify({
-              type: 'error',
-              message: error instanceof Error ? error.message : 'Could not open that URL (http/https only).',
-            }),
-          );
-        }
-        return;
-      }
-      try {
-        const page = await browserManager.getActivePage(sessionId);
-        await page.goto(target.toString(), { waitUntil: 'commit', timeout: 30_000 });
-        await page.waitForLoadState('domcontentloaded', { timeout: 10_000 }).catch(() => undefined);
-      } catch (error) {
-        if (ws.readyState === WS_OPEN) {
-          ws.send(
-            JSON.stringify({
-              type: 'error',
-              message: `Navigation failed: ${error instanceof Error ? error.message : String(error)}`,
-            }),
-          );
-        }
-      }
+      const target = omniboxTarget(raw);
+      const page = await browserManager.getActivePage(sessionId);
+      await page.goto(target.toString(), { waitUntil: 'commit', timeout: 30_000 });
+      await page.waitForLoadState('domcontentloaded', { timeout: 10_000 });
       await pushTabs(sessionId);
       return;
     }
@@ -278,7 +269,7 @@ async function handlePanelMessage(
       const y = Number(msg.y);
       const btn = msg.button === 'right' || msg.button === 'middle' ? msg.button : 'left';
       if (Number.isFinite(x) && Number.isFinite(y)) {
-        swallow(browserManager.forwardMouseDown(x, y, btn, sessionId));
+        await browserManager.forwardMouseDown(x, y, btn, sessionId);
       }
       return;
     }
@@ -287,7 +278,7 @@ async function handlePanelMessage(
       const y = Number(msg.y);
       const btn = msg.button === 'right' || msg.button === 'middle' ? msg.button : 'left';
       if (Number.isFinite(x) && Number.isFinite(y)) {
-        swallow(browserManager.forwardMouseUp(x, y, btn, sessionId));
+        await browserManager.forwardMouseUp(x, y, btn, sessionId);
       }
       return;
     }
@@ -296,19 +287,19 @@ async function handlePanelMessage(
       const y = Number(msg.y);
       const btn = msg.button === 'right' || msg.button === 'middle' ? msg.button : 'left';
       if (Number.isFinite(x) && Number.isFinite(y)) {
-        swallow(browserManager.forwardMouseClick(x, y, btn, sessionId));
+        await browserManager.forwardMouseClick(x, y, btn, sessionId);
       }
       return;
     }
     case 'scroll': {
       const dx = Number(msg.deltaX) || 0;
       const dy = Number(msg.deltaY) || 0;
-      swallow(browserManager.forwardScroll(dx, dy, sessionId));
+      await browserManager.forwardScroll(dx, dy, sessionId);
       return;
     }
     case 'keyboardType': {
       const text = typeof msg.text === 'string' ? msg.text : '';
-      if (text) swallow(browserManager.forwardKeyboardType(text, sessionId));
+      if (text) await browserManager.forwardKeyboardType(text, sessionId);
       return;
     }
     case 'keyboardPress': {
@@ -320,16 +311,16 @@ async function handlePanelMessage(
         shiftKey: msg.shiftKey === true,
         metaKey: msg.metaKey === true,
       };
-      swallow(browserManager.forwardKeyboardPress(key, modifiers, sessionId));
+      await browserManager.forwardKeyboardPress(key, modifiers, sessionId);
       return;
     }
     case 'paste': {
       const text = typeof msg.text === 'string' ? msg.text : '';
-      if (text) swallow(browserManager.forwardPaste(text, sessionId));
+      if (text) await browserManager.forwardPaste(text, sessionId);
       return;
     }
     case 'clipboard-copy-req': {
-      const text = await browserManager.copySelection(sessionId).catch(() => '');
+      const text = await browserManager.copySelection(sessionId);
       if (ws.readyState === WS_OPEN) {
         ws.send(JSON.stringify({ type: 'clipboard-copy', text }));
       }
@@ -395,7 +386,7 @@ async function handlePanelMessage(
 }
 
 async function pushTabs(sessionId: string): Promise<void> {
-  const list = await browserManager.listTabs(sessionId).catch(() => []);
+  const list = await browserManager.listTabs(sessionId);
   browserManager.broadcast(
     {
       type: 'tabList',

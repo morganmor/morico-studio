@@ -1,6 +1,8 @@
 
 
 
+import { orderSchemaProperties } from '../../shared/toolWire.js';
+
 const ALLOWED = new Set([
   'type',
   'format',
@@ -75,7 +77,7 @@ function alternatives(node: JsonSchema): unknown[] | null {
 
 export function toGeminiSchema(node: unknown, root?: JsonSchema, depth = 0): JsonSchema | null {
   if (!node || typeof node !== 'object' || depth > 16) return null;
-  const schema = node as JsonSchema;
+  const schema = orderSchemaProperties(node as JsonSchema);
   const base = root ?? schema;
 
   if (typeof schema.$ref === 'string') {
@@ -148,7 +150,8 @@ export function toGeminiDeclaration(tool: {
   description?: string | null;
   inputSchema?: unknown;
 }): Record<string, unknown> {
-  const schema = (tool.inputSchema ?? { type: 'object', properties: {} }) as JsonSchema;
+  const rawSchema = (tool.inputSchema ?? { type: 'object', properties: {} }) as JsonSchema;
+  const schema = orderSchemaProperties(rawSchema);
   return {
     name: geminiToolName(tool.wireName),
     description: tool.description ?? '',

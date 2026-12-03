@@ -117,7 +117,7 @@ const FILE_MUTATION_TOOLS = new Set([
 
 
 const EXECUTION_TOOLS = new Set([
-  'run', 'exec', 'task_start', 'task_stop', 'task_output', 'harness_reload',
+  'run', 'exec', 'task_start', 'task_stop', 'task_output',
 ]);
 
 
@@ -158,8 +158,8 @@ function mutationReason(name: string, args: Record<string, unknown>): string | n
 }
 
 const ALLOWED_NOW =
-  'Allowed now: exploration (read_file, batch_read, grep, glob, read_symbol, context_pack, arch_map, ' +
-  'lsp_symbols, tree_outline, deps, interlinked, list), ask_user, adr, todo_*, and the rsat_* planning tools.';
+  'Allowed now: exploration (read_file, batch_read, grep, glob, read_symbol, context_pack, ' +
+  'lsp_symbols, tree_outline, list), ask_user, adr, todo_*, and the rsat_* planning tools.';
 
 
 export function planGateDenial(

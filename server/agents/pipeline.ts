@@ -5,14 +5,18 @@ import { auditToolCall } from './audit.js';
 import path from 'node:path';
 import { readFileSync } from 'node:fs';
 import { buildSpatialMap, evaluateSpatialGate, invalidateSpatialMapCache } from './spatial.js';
-import { snakeToCamel, camelizeSchemaNode } from './tools/casing.js';
-import { markTouched } from './tools/diagnostics.js';
+import { camelToSnake, snakeToCamel, camelizeSchemaNode } from './tools/casing.js';
+import { markTouched } from './diagnostics-ledger.js';
 import * as ts from 'typescript';
 import { getActiveWorkspace } from './workspace.js';
 import { planGateDenial } from './plan-mode.js';
 import {
   diagnosticSignature, ledgerFiles, recordFileDiagnostics, type UnresolvedDiagnostic,
 } from './diagnostics-ledger.js';
+import {
+  harnessEnforcementHook,
+  harnessPostWriteHook,
+} from './harness-hooks.js';
 
 
 export class ToolPipelineError extends Error {
@@ -37,6 +41,10 @@ export interface PipelineCall {
   gateBefore?: Map<string, string | null>;
   
   diagBefore?: Map<string, Set<string>>;
+
+  harnessMutations?: import('./harness-verify.js').MutationRecord[];
+
+  harnessDiagnosticsBefore?: Map<string, Set<string>>;
 }
 
 
@@ -52,6 +60,17 @@ export interface ToolHook {
 
 
 
+function wireAttrPath(attrPath: string): string {
+  return attrPath
+    .split('.')
+    .map((part) => {
+      const bracketIdx = part.indexOf('[');
+      if (bracketIdx < 0) return camelToSnake(part);
+      return `${camelToSnake(part.slice(0, bracketIdx))}${part.slice(bracketIdx)}`;
+    })
+    .join('.');
+}
+
 function schemaExample(node: Record<string, unknown>, depth = 0): string {
   if (depth > 2) return '…';
   const type = node.type as string | undefined;
@@ -60,7 +79,7 @@ function schemaExample(node: Record<string, unknown>, depth = 0): string {
     if (items && items.type === 'object') {
       const props = items.properties as Record<string, unknown> | undefined;
       const req = Array.isArray(items.required) ? (items.required as string[]) : Object.keys(props ?? {});
-      const sample = req.slice(0, 3).map((k) => `"${k}": "…"`).join(', ');
+      const sample = req.slice(0, 3).map((k) => `"${camelToSnake(k)}": "…"`).join(', ');
       return `[{ ${sample} }]`;
     }
     if (items && items.type === 'string') return '["…", "…"]';
@@ -69,7 +88,7 @@ function schemaExample(node: Record<string, unknown>, depth = 0): string {
   if (type === 'object') {
     const props = node.properties as Record<string, unknown> | undefined;
     const keys = props ? Object.keys(props).slice(0, 3) : [];
-    const sample = keys.map((k) => `"${k}": "…"`).join(', ');
+    const sample = keys.map((k) => `"${camelToSnake(k)}": "…"`).join(', ');
     return `{ ${sample} }`;
   }
   if (type === 'string') return '"…"';
@@ -83,19 +102,20 @@ function checkShape(value: unknown, node: Record<string, unknown>, path: string,
   if (depth > 3) return null;
   const type = node.type as string | undefined;
   if (!type) return null;
+  const wirePath = wireAttrPath(path);
   const actual = Array.isArray(value) ? 'array' : typeof value;
   if (type === 'integer') {
     if (!Number.isInteger(value)) {
-      return `Argument "${path}" must be an integer (got ${actual}).`;
+      return `Argument "${wirePath}" must be an integer (got ${actual}).`;
     }
   } else if (type !== actual) {
-    return `Argument "${path}" must be of type ${type} (got ${actual}). ` +
-      `Pass a NATIVE ${type}, e.g. ${path}: ${schemaExample(node)} — not a JSON-encoded string.`;
+    return `Argument "${wirePath}" must be of type ${type} (got ${actual}). ` +
+      `Pass a NATIVE ${type}, e.g. ${wirePath}: ${schemaExample(node)} — not a JSON-encoded string.`;
   }
   if (type === 'array') {
     const arr = value as unknown[];
     if (typeof node.maxItems === 'number' && arr.length > node.maxItems) {
-      return `Argument "${path}" has ${arr.length} entries (max ${node.maxItems}). Split into smaller calls.`;
+      return `Argument "${wirePath}" has ${arr.length} entries (max ${node.maxItems}). Split into smaller calls.`;
     }
     const items = node.items as Record<string, unknown> | undefined;
     if (items && typeof items === 'object') {
@@ -111,7 +131,7 @@ function checkShape(value: unknown, node: Record<string, unknown>, path: string,
       if (typeof r !== 'string') continue;
       const v = (value as Record<string, unknown>)[r];
       if (v === undefined || v === null) {
-        return `Argument "${path}.${r}" is required (missing). Expected shape: ${schemaExample(node)}.`;
+        return `Argument "${wireAttrPath(`${path}.${r}`)}" is required (missing). Expected shape: ${schemaExample(node)}.`;
       }
     }
     const props = node.properties as Record<string, unknown> | undefined;
@@ -139,7 +159,11 @@ async function schemaFor(call: PipelineCall): Promise<Record<string, unknown> | 
 }
 
 
-function normalizeObjectKeys(obj: Record<string, unknown>, props: Record<string, unknown>): void {
+function normalizeObjectKeys(
+  obj: Record<string, unknown>,
+  props: Record<string, unknown>,
+  requiredSet: ReadonlySet<string>,
+): void {
   for (const key of Object.keys(obj)) {
     const canonical = snakeToCamel(key);
     if (canonical !== key && canonical in props) {
@@ -149,20 +173,32 @@ function normalizeObjectKeys(obj: Record<string, unknown>, props: Record<string,
   }
   for (const [key, node] of Object.entries(props)) {
     const value = obj[key];
+    if (value === null && !requiredSet.has(key)) {
+      delete obj[key];
+      continue;
+    }
     if (value === undefined || value === null) continue;
     const declared = node as Record<string, unknown>;
     const type = declared.type;
     if (type === 'object' && typeof value === 'object' && !Array.isArray(value)) {
       const sub = declared.properties as Record<string, unknown> | undefined;
-      if (sub) normalizeObjectKeys(value as Record<string, unknown>, sub);
+      if (sub) {
+        const subReq = new Set<string>(
+          Array.isArray(declared.required) ? declared.required.filter((r): r is string => typeof r === 'string') : [],
+        );
+        normalizeObjectKeys(value as Record<string, unknown>, sub, subReq);
+      }
     } else if (type === 'array' && Array.isArray(value)) {
       const items = declared.items as Record<string, unknown> | undefined;
       if (items && items.type === 'object') {
         const sub = items.properties as Record<string, unknown> | undefined;
         if (sub) {
+          const subReq = new Set<string>(
+            Array.isArray(items.required) ? items.required.filter((r): r is string => typeof r === 'string') : [],
+          );
           for (const item of value) {
             if (item && typeof item === 'object' && !Array.isArray(item)) {
-              normalizeObjectKeys(item as Record<string, unknown>, sub);
+              normalizeObjectKeys(item as Record<string, unknown>, sub, subReq);
             }
           }
         }
@@ -175,7 +211,10 @@ function normalizeObjectKeys(obj: Record<string, unknown>, props: Record<string,
 function normalizeArgCase(call: PipelineCall, schema: Record<string, unknown>): void {
   const props = schema.properties as Record<string, unknown> | undefined;
   if (!props || typeof props !== 'object') return;
-  normalizeObjectKeys(call.args, props);
+  const requiredSet = new Set<string>(
+    Array.isArray(schema.required) ? schema.required.filter((r): r is string => typeof r === 'string') : [],
+  );
+  normalizeObjectKeys(call.args, props, requiredSet);
 }
 
 
@@ -263,7 +302,7 @@ function checkSchema(call: PipelineCall, schema: Record<string, unknown>): strin
   const required = Array.isArray(schema.required) ? schema.required.filter((r) => typeof r === 'string') : [];
   for (const prop of required) {
     if (!(prop in call.args) || call.args[prop] === undefined || call.args[prop] === null) {
-      return `Missing required argument "${prop}" for ${call.wireName}.`;
+      return `Missing required argument "${camelToSnake(prop)}" for ${call.wireName}.`;
     }
   }
   const properties = schema.properties as Record<string, unknown> | undefined;
@@ -441,6 +480,7 @@ const hooks: ToolHook[] = [
     postExecute() {
     },
   },
+  harnessEnforcementHook,
   {
     name: 'spatialGate',
     async preExecute(call) {
@@ -450,25 +490,6 @@ const hooks: ToolHook[] = [
       return spatialGateHook.transform!(call, result);
     },
     postExecute() {
-    },
-  },
-  {
-    name: 'auditHook',
-    async preExecute() {
-      return null;
-    },
-    postExecute(call, result) {
-      const serialized = JSON.stringify(call.args);
-      auditToolCall({
-        session: call.ctx.sessionId ?? 'default',
-        tool: call.wireName,
-        ok: result.ok,
-        durationMs: call.durationMs ?? 0,
-        args: serialized.slice(0, 300),
-        argsLen: serialized.length,
-        argsTruncated: serialized.length > 300,
-        ...(result.errorCode ? { errorCode: result.errorCode } : {}),
-      });
     },
   },
   {
@@ -525,6 +546,26 @@ const hooks: ToolHook[] = [
       }
     },
     postExecute() {
+    },
+  },
+  harnessPostWriteHook,
+  {
+    name: 'auditHook',
+    async preExecute() {
+      return null;
+    },
+    postExecute(call, result) {
+      const serialized = JSON.stringify(call.args);
+      auditToolCall({
+        session: call.ctx.sessionId ?? 'default',
+        tool: call.wireName,
+        ok: result.ok,
+        durationMs: call.durationMs ?? 0,
+        args: serialized.slice(0, 300),
+        argsLen: serialized.length,
+        argsTruncated: serialized.length > 300,
+        ...(result.errorCode ? { errorCode: result.errorCode } : {}),
+      });
     },
   },
 ];

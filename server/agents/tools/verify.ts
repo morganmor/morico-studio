@@ -2,10 +2,10 @@
 import type { AgentToolContext, HarnessToolResult } from './shared.js';
 import { str, truncateOutput, requireWorkspace } from './shared.js';
 import { runShellCommand } from '../exec.js';
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { defineTool } from './registry.js';
-import { touchedFiles } from './diagnostics.js';
+import { touchedFiles } from '../diagnostics-ledger.js';
 import { RULES_HINT } from './review-rules.js';
 import { approveCommand } from './terminal.js';
 
@@ -43,7 +43,7 @@ async function verifyTool(args: Record<string, unknown>, ctx: AgentToolContext):
       summary: total === 0 ? `${touchedFiles().length} file(s), 0 issues` : `${total} issue(s):\n${details.join('\n')}`,
     });
   } catch (error) {
-    steps.push({ step: 'diagnostics(touched)', ok: true, summary: `skipped (${error instanceof Error ? error.message : 'error'})` });
+    steps.push({ step: 'diagnostics(touched)', ok: false, summary: `failed (${error instanceof Error ? error.message : 'error'})` });
   }
 
   // 2. Review checklist (session).
@@ -55,7 +55,7 @@ async function verifyTool(args: Record<string, unknown>, ctx: AgentToolContext):
     steps.push({ step: 'review_diff(session)', ok: !result.isError, summary: result.text.split('\n').slice(0, 10).join('\n') });
     void count;
   } catch (error) {
-    steps.push({ step: 'review_diff(session)', ok: true, summary: `skipped (${error instanceof Error ? error.message : 'error'})` });
+    steps.push({ step: 'review_diff(session)', ok: false, summary: `failed (${error instanceof Error ? error.message : 'error'})` });
   }
 
   if (level === 'full') {
@@ -83,16 +83,6 @@ async function verifyTool(args: Record<string, unknown>, ctx: AgentToolContext):
       }
     }
 
-    const archPath = path.join(root, '.moriko', 'architecture.json');
-    if (existsSync(archPath)) {
-      try {
-        const { archRulesSpec } = await import('./arch-rules.js');
-        const result = await archRulesSpec.handler({ mode: 'check' }, ctx);
-        steps.push({ step: 'arch_rules(check)', ok: !result.isError, summary: result.text.split('\n').slice(0, 8).join('\n') });
-      } catch (error) {
-        steps.push({ step: 'arch_rules(check)', ok: true, summary: `skipped (${error instanceof Error ? error.message : 'error'})` });
-      }
-    }
   }
 
   const failed = steps.filter((s) => !s.ok);
@@ -120,7 +110,7 @@ async function verifyTool(args: Record<string, unknown>, ctx: AgentToolContext):
 export const verifySpec = defineTool({
   def: {
     wireName: 'agent__verify',
-    description: 'Verification gate (run ONLY when explicitly requested by the user): quick = diagnostics + review_diff; full adds typecheck + arch_rules.',
+    description: 'Verification gate (run ONLY when explicitly requested by the user): quick = touched-file syntax diagnostics + review_diff; full adds typecheck.',
     inputSchema: {
       type: 'object',
       properties: {

@@ -3,6 +3,12 @@ import path from 'node:path';
 
 import { allCoveredTurnIds, stripReasoning, type PlanCompaction, type PlanTurn } from '../shared/contextPlan.js';
 import { atomicWriteJson, atomicWriteJsonAsync } from './atomicWrite.js';
+import {
+  appendSegmentsToJsonTail,
+  hydrateTurnTextFromSegments,
+  writeCanonicalConversationFile,
+  type JsonTailCursor,
+} from './jsonTailStore.js';
 import { appDataDir, conversationDir, conversationIndexFile, conversationManifestFile } from './paths.js';
 import { migrateAttachmentDataUrls, stripAttachmentDataUrls, stripTurnPayloads, INLINE_DATA_URL_LIMIT, putBytes } from './attachmentStore.js';
 
@@ -93,6 +99,7 @@ function adoptOrphanFolders(active: ManifestFile, records: Map<string, StoredCon
         readFileSync(path.join(conversationDir, folder, 'chat-data.json'), 'utf8'),
       );
       if (!isStoredConversation(parsed)) continue;
+      hydrateTurnTextFromSegments(parsed);
       const seq = Number(CHAT_DIR_RE.exec(folder)?.[1] ?? 0);
       active.nextSeq = Math.max(active.nextSeq, seq + 1);
       active.folders[parsed.id] = folder;
@@ -168,7 +175,10 @@ function ensureLoaded(): Map<string, StoredConversation> {
         readFileSync(path.join(conversationDir, folder, 'chat-data.json'), 'utf8'),
       );
       migrateAttachmentDataUrls(id, parsed);
-      if (isStoredConversation(parsed)) map.set(id, parsed);
+      if (isStoredConversation(parsed)) {
+        hydrateTurnTextFromSegments(parsed);
+        map.set(id, parsed);
+      }
     } catch {
       delete active.folders[id];
       active.order = active.order.filter((entry) => entry !== id);
@@ -682,7 +692,10 @@ export function syncStoredConversations(
       delete active.folders[id];
       active.order = active.order.filter((entry) => entry !== id);
       removedFolders.push(folder);
+      manifestDirty = true;
     }
+    tailCursors.delete(id);
+    pendingTailAppends.delete(id);
   }
 
   for (const entry of upsert) {
@@ -801,6 +814,97 @@ export function applyTurnPatches(patches: unknown[]): void {
   scheduleFlush(changed, []);
 }
 
+/**
+ * Update the in-memory conversation cache for an active streaming turn without
+ * triggering a full `chat-data.json` rewrite or synchronous JSON.stringify.
+ */
+export function updateTurnInMemory(
+  conversationId: string,
+  turnId: string,
+  turn: Record<string, unknown>,
+): void {
+  if (!conversationId || !turnId) return;
+  const record = ensureLoaded().get(conversationId);
+  if (!record) return;
+  const turns = (Array.isArray(record.turns) ? record.turns : []) as unknown[];
+  const index = turns.findIndex(
+    (entry) => typeof entry === 'object' && entry !== null && (entry as { id?: unknown }).id === turnId,
+  );
+  if (index === -1) {
+    turns.splice(turnInsertIndex(turns, turn as { createdAt?: unknown; role?: unknown }), 0, turn);
+  } else {
+    turns[index] = turn;
+  }
+  record.turns = turns;
+}
+
+/**
+ * Append a completed batch of segments directly to the tail of `chat-data.json`
+ * without rewriting the preceding conversation body on disk.
+ */
+export function appendStoredTurnSegments(
+  conversationId: string,
+  turnId: string,
+  newSegments: Array<Record<string, unknown>>,
+  turnSnapshot?: Record<string, unknown>,
+): void {
+  if (!conversationId || !turnId || newSegments.length === 0) return;
+  const map = ensureLoaded();
+  const record = map.get(conversationId);
+  if (!record) return;
+
+  const cleaned = newSegments.map((seg) => ({ ...seg }));
+  stripTurnPayloads({ segments: cleaned });
+  if (JSON.stringify(cleaned).length > MAX_RECORD_JSON) return;
+
+  if (turnSnapshot) {
+    const cleanTurn = { ...turnSnapshot };
+    stripTurnPayloads(cleanTurn);
+    updateTurnInMemory(conversationId, turnId, cleanTurn);
+  } else {
+    const turns = (Array.isArray(record.turns) ? record.turns : []) as unknown[];
+    const existing = turns.find(
+      (entry): entry is Record<string, unknown> =>
+        typeof entry === 'object' && entry !== null && (entry as { id?: unknown }).id === turnId,
+    );
+    if (existing) {
+      const prev = Array.isArray(existing.segments) ? (existing.segments as unknown[]) : [];
+      existing.segments = [...prev, ...cleaned];
+    }
+  }
+
+  const queued = pendingTailAppends.get(conversationId);
+  if (queued && queued.turnId === turnId) {
+    queued.segments.push(...cleaned);
+    if (turnSnapshot) queued.snapshot = turnSnapshot;
+  } else {
+    pendingTailAppends.set(conversationId, {
+      turnId,
+      segments: cleaned,
+      snapshot: turnSnapshot,
+    });
+  }
+  scheduleTailAppendFlush();
+}
+
+export function getTailCursorStats(conversationId: string): {
+  hasCursor: boolean;
+  arrayCloseOffset: number;
+  segmentCount: number;
+  tailAppends: number;
+  fullWrites: number;
+} {
+  const cursor = tailCursors.get(conversationId);
+  const counters = tailStats.get(conversationId);
+  return {
+    hasCursor: Boolean(cursor),
+    arrayCloseOffset: cursor?.arrayCloseOffset ?? -1,
+    segmentCount: cursor?.segmentCount ?? 0,
+    tailAppends: counters?.tailAppends ?? 0,
+    fullWrites: counters?.fullWrites ?? 0,
+  };
+}
+
 
 const TRASH_DIR = 'trash';
 
@@ -844,25 +948,114 @@ function moveToTrash(folder: string): void {
 
 const pendingFlushIds = new Set<string>();
 const pendingRemovedFolders = new Set<string>();
+const tailCursors = new Map<string, JsonTailCursor>();
+const pendingTailAppends = new Map<
+  string,
+  { turnId: string; segments: Array<Record<string, unknown>>; snapshot?: Record<string, unknown> }
+>();
+const tailStats = new Map<string, { tailAppends: number; fullWrites: number }>();
+let manifestDirty = false;
 let flushScheduled = false;
+let tailFlushScheduled = false;
+
+function bumpTailStat(conversationId: string, field: 'tailAppends' | 'fullWrites'): void {
+  const entry = tailStats.get(conversationId) ?? { tailAppends: 0, fullWrites: 0 };
+  entry[field] += 1;
+  tailStats.set(conversationId, entry);
+}
+
+function ensureFolderForId(id: string): string | null {
+  const active = manifest!;
+  if (active.folders[id]) return active.folders[id];
+  const record = cache?.get(id);
+  if (!record) return null;
+  const seq = active.nextSeq;
+  active.nextSeq += 1;
+  const folder = chatFolderName(
+    seq,
+    typeof record.createdAt === 'number' ? record.createdAt : 0,
+  );
+  active.folders[id] = folder;
+  active.order.push(id);
+  manifestDirty = true;
+  return folder;
+}
+
+function scheduleTailAppendFlush(): void {
+  if (tailFlushScheduled || pendingTailAppends.size === 0) return;
+  tailFlushScheduled = true;
+  writeChain = writeChain
+    .then(async () => {
+      tailFlushScheduled = false;
+      const entries = [...pendingTailAppends.entries()];
+      pendingTailAppends.clear();
+      if (entries.length === 0) return;
+      mkdirSync(conversationDir, { recursive: true });
+      for (const [id, batch] of entries) {
+        if (pendingFlushIds.has(id)) continue;
+        const record = cache?.get(id);
+        if (!record) continue;
+        const folder = ensureFolderForId(id);
+        if (!folder) continue;
+        const filePath = path.join(conversationDir, folder, 'chat-data.json');
+        const existingCursor = tailCursors.get(id);
+        if (
+          existingCursor &&
+          existingCursor.turnId === batch.turnId &&
+          existingCursor.filePath === filePath
+        ) {
+          const outcome = await appendSegmentsToJsonTail(existingCursor, batch.segments);
+          if (outcome.ok) {
+            tailCursors.set(id, outcome.cursor);
+            bumpTailStat(id, 'tailAppends');
+            continue;
+          }
+          tailCursors.delete(id);
+        }
+        try {
+          const writeRecord: StoredConversation = batch.snapshot
+            ? {
+                ...record,
+                turns: (Array.isArray(record.turns) ? record.turns : []).map((t) =>
+                  typeof t === 'object' && t !== null && (t as { id?: unknown }).id === batch.turnId
+                    ? batch.snapshot
+                    : t,
+                ),
+              }
+            : record;
+          const nextCursor = await writeCanonicalConversationFile(filePath, writeRecord, batch.turnId);
+          if (nextCursor) tailCursors.set(id, nextCursor);
+          bumpTailStat(id, 'fullWrites');
+        } catch {
+        }
+      }
+      if (manifestDirty && manifest) {
+        manifestDirty = false;
+        const order = [...manifest.order];
+        const folders = Object.fromEntries(order.map((id) => [id, manifest!.folders[id]]));
+        await atomicWriteJsonAsync(MANIFEST_FILE, {
+          version: 1,
+          nextSeq: manifest.nextSeq,
+          order,
+          folders,
+        });
+      }
+    })
+    .catch(() => {
+    });
+}
 
 function scheduleFlush(changed: Set<string>, removedFolders: string[]): void {
-  const active = manifest!;
   mkdirSync(conversationDir, { recursive: true });
   for (const id of changed) {
     pendingFlushIds.add(id);
-    if (active.folders[id] || !cache?.has(id)) continue;
-    const record = cache.get(id);
-    const seq = active.nextSeq;
-    active.nextSeq += 1;
-    active.folders[id] = chatFolderName(
-      seq,
-      typeof record?.createdAt === 'number' ? record.createdAt : 0,
-    );
-    active.order.push(id);
+    tailCursors.delete(id);
+    pendingTailAppends.delete(id);
+    ensureFolderForId(id);
   }
   for (const folder of removedFolders) {
     pendingRemovedFolders.add(folder);
+    manifestDirty = true;
   }
   if (flushScheduled || (pendingFlushIds.size === 0 && pendingRemovedFolders.size === 0)) {
     return;
@@ -884,15 +1077,20 @@ function scheduleFlush(changed: Set<string>, removedFolders: string[]): void {
         if (!folder) continue;
         const record = cache?.get(id);
         if (!record) continue;
+        tailCursors.delete(id);
         try {
-          await atomicWriteJsonAsync(path.join(conversationDir, folder, 'chat-data.json'), record);
+          await writeCanonicalConversationFile(path.join(conversationDir, folder, 'chat-data.json'), record);
+          bumpTailStat(id, 'fullWrites');
         } catch {
         }
       }
       for (const folder of batchFolders) {
         moveToTrash(folder);
       }
-      await atomicWriteJsonAsync(MANIFEST_FILE, { version: 1, nextSeq, order, folders });
+      if (manifestDirty || batchFolders.length > 0 || !existsSync(MANIFEST_FILE)) {
+        manifestDirty = false;
+        await atomicWriteJsonAsync(MANIFEST_FILE, { version: 1, nextSeq, order, folders });
+      }
       await atomicWriteJsonAsync(INDEX_FILE, buildIndex());
     })
     .catch(() => {
@@ -901,7 +1099,7 @@ function scheduleFlush(changed: Set<string>, removedFolders: string[]): void {
 
 
 export async function flushConversationWrites(): Promise<void> {
-  while (flushScheduled) {
+  while (flushScheduled || tailFlushScheduled) {
     await writeChain;
   }
   await writeChain;
@@ -995,6 +1193,7 @@ export function restoreFromTrash(folder: string): string | null {
       const seqB = Number(CHAT_DIR_RE.exec(active.folders[b] ?? '')?.[1] ?? 0);
       return seqA - seqB;
     });
+    manifestDirty = true;
     map.set(parsed.id, parsed);
     scheduleFlush(new Set([parsed.id]), []);
     return parsed.id;

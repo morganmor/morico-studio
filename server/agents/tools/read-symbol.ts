@@ -135,7 +135,7 @@ async function readSymbolTool(args: Record<string, unknown>, ctx: AgentToolConte
 
   const header = `# read_symbol — ${resolved.relative} · "${symbol}" · ${spans.length} match(es)`;
   const receiptSummary = includeSignatureOnly
-    ? ` [${resolved.relative} | signatureOnly — NOT a read receipt; re-run without signatureOnly before editing | sha256:${contentHash.slice(0, 12)}]`
+    ? ` [${resolved.relative} | signature_only — NOT a read receipt; re-run without signature_only before editing | sha256:${contentHash.slice(0, 12)}]`
     : ` [${resolved.relative} | read receipt recorded for lines ${recordedSpans.map((s) => `${s.from}–${s.to}`).join(', ')} of ${contentLines.length} | ${eol} | utf-8 | sha256:${contentHash.slice(0, 12)} | read#${lastRev}]`;
   const overflowNote = spans.length > 3 ? `\n[+${spans.length - 3} more overload/match(es) — narrow the symbol name]` : '';
 
@@ -149,7 +149,7 @@ async function readSymbolTool(args: Record<string, unknown>, ctx: AgentToolConte
 export const readSymbolSpec = defineTool({
   def: {
     wireName: 'agent__read_symbol',
-    description: 'Read exactly one named symbol\'s line range (AST for TS/JS, fold fallback) with sha256 + edit read receipt (no prior fold needed; signatureOnly omits body and does not grant an edit receipt).',
+    description: 'Read exactly one named symbol\'s line range (AST for TS/JS, fold fallback) with sha256 + edit read receipt (no prior fold needed; signature_only omits body and does not grant an edit receipt).',
     inputSchema: {
       type: 'object',
       properties: {

@@ -87,7 +87,7 @@ async function scaffoldTool(args: Record<string, unknown>, ctx: AgentToolContext
   }
 
   if (dryRun) {
-    const lines: string[] = [`scaffold "${template}" → ${destRaw} (dry run — pass dryRun:false to write):`];
+    const lines: string[] = [`scaffold "${template}" → ${destRaw} (dry run — pass dry_run:false to write):`];
     for (const f of files) {
       lines.push(`  + ${path.relative(root, f.target).replace(/\\/g, '/')}  (${f.content.split('\n').length} lines)`);
     }
@@ -111,7 +111,7 @@ async function scaffoldTool(args: Record<string, unknown>, ctx: AgentToolContext
 export const scaffoldSpec = defineTool({
   def: {
     wireName: 'agent__scaffold',
-    description: 'Instantiate a project template (react-feature / express-route / addon / three-vite / canvas2d-game / phaser-game); dryRun default.',
+    description: 'Instantiate a project template (react-feature / express-route / addon / three-vite / canvas2d-game / phaser-game); dry_run default.',
     inputSchema: {
       type: 'object',
       properties: {

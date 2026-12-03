@@ -286,6 +286,11 @@ import Lock__raw from 'lucide-react/dist/esm/icons/lock.js';
 const Lock = Lock__raw as unknown as LucideIcon;
 export { Lock };
 
+import LockOpen__raw from 'lucide-react/dist/esm/icons/lock-open.js';
+
+const LockOpen = LockOpen__raw as unknown as LucideIcon;
+export { LockOpen };
+
 import MapPin__raw from 'lucide-react/dist/esm/icons/map-pin.js';
 
 const MapPin = MapPin__raw as unknown as LucideIcon;

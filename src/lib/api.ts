@@ -2,7 +2,10 @@ import type {
   AgentPermissionRequest,
   AskAnswer,
   AskUserRequest,
+  BrowserEngineMode,
+  BrowserEngineStatus,
   OperatorGateRequest,
+  ReviewUserRequest,
   AgentWorkspaceInfo,
   ChatMessage,
   ChatSettings,
@@ -58,12 +61,42 @@ export type { AgentWorkspaceInfo };
 export type { AgentPermissionRequest };
 
 
-export type { OperatorGateRequest };
+export type { OperatorGateRequest, ReviewUserRequest };
 
 // Goals / plans / todos (Context Injection)
 
 
 export type { Goal };
+
+export type HarnessPolicyMode = 'strict' | 'openfree';
+
+export interface HarnessQueueSnapshot {
+  sessionId: string;
+  policyMode: HarnessPolicyMode;
+  streamStrikes: number;
+  pendingReprimands: number;
+}
+
+export async function fetchHarnessStatusApi(sessionId: string): Promise<HarnessQueueSnapshot> {
+  const response = await fetch(`/api/agent/harness?session=${encodeURIComponent(sessionId)}`, {
+    cache: 'no-store',
+  });
+  if (!response.ok) await parseError(response);
+  return (await response.json()) as HarnessQueueSnapshot;
+}
+
+export async function setHarnessPolicyModeApi(
+  sessionId: string,
+  mode: HarnessPolicyMode,
+): Promise<{ ok: boolean; snapshot: HarnessQueueSnapshot }> {
+  const response = await fetch('/api/agent/harness/policy', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sessionId, mode }),
+  });
+  if (!response.ok) await parseError(response);
+  return (await response.json()) as { ok: boolean; snapshot: HarnessQueueSnapshot };
+}
 
 export async function fetchGoals(sessionId: string): Promise<Goal[]> {
   const response = await fetch(`/api/goals?session=${encodeURIComponent(sessionId)}`);
@@ -335,6 +368,58 @@ function extractSessionKey(panelUrl?: string, explicitSessionId?: string): strin
 }
 
 
+export type { BrowserEngineMode, BrowserEngineStatus };
+
+const BROWSER_ENGINE_PREF_KEY = 'moriko:browser-engine';
+
+export function readStoredBrowserEngine(): BrowserEngineMode {
+  try {
+    const raw = window.localStorage?.getItem(BROWSER_ENGINE_PREF_KEY);
+    if (raw === 'nodriver' || raw === 'playwright') return raw;
+  } catch {
+  }
+  return 'playwright';
+}
+
+export function writeStoredBrowserEngine(engine: BrowserEngineMode): void {
+  try {
+    window.localStorage?.setItem(BROWSER_ENGINE_PREF_KEY, engine);
+  } catch {
+  }
+}
+
+export async function getBrowserEngine(sessionId?: string): Promise<BrowserEngineStatus> {
+  const query = sessionId ? `?session=${encodeURIComponent(sessionId)}` : '';
+  const response = await fetch(`/api/agent/browser/engine${query}`, { cache: 'no-store' });
+  if (!response.ok) await parseError(response);
+  const status = (await response.json()) as BrowserEngineStatus;
+  if (status.engine === 'playwright' || status.engine === 'nodriver') {
+    writeStoredBrowserEngine(status.engine);
+  }
+  return status;
+}
+
+export async function setBrowserEngine(
+  engine: BrowserEngineMode,
+  options: { sessionId?: string; persistDefault?: boolean; relaunch?: boolean } = {},
+): Promise<BrowserEngineStatus> {
+  const response = await fetch('/api/agent/browser/engine', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      engine,
+      ...(options.sessionId ? { sessionId: options.sessionId } : {}),
+      persistDefault: options.persistDefault !== false,
+      relaunch: options.relaunch !== false,
+    }),
+  });
+  if (!response.ok) await parseError(response);
+  const status = (await response.json()) as BrowserEngineStatus;
+  writeStoredBrowserEngine(status.engine);
+  return status;
+}
+
+
 export async function getBrowserPanelUrl(sessionId?: string): Promise<string> {
   const query = sessionId ? `?session=${encodeURIComponent(sessionId)}` : '';
   const response = await fetch(`/api/agent/browser/panel-url${query}`);
@@ -579,6 +664,29 @@ export async function decideOperatorGate(
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ verdict, reason }),
+  });
+  if (!response.ok) await parseError(response);
+}
+
+
+export async function fetchPendingReviews(sessionId?: string): Promise<ReviewUserRequest[]> {
+  const query = sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : '';
+  const response = await fetch(`/api/agent/reviews${query}`);
+  if (!response.ok) await parseError(response);
+  const payload = (await response.json()) as { requests?: ReviewUserRequest[] };
+  return payload.requests ?? [];
+}
+
+
+export async function decideReviewUserApi(
+  id: string,
+  status: 'accepted' | 'declined',
+  reason: string,
+): Promise<void> {
+  const response = await fetch(`/api/agent/reviews/${encodeURIComponent(id)}/decision`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ status, reason }),
   });
   if (!response.ok) await parseError(response);
 }
@@ -1003,6 +1111,7 @@ export interface RemoteModelList {
   hints: Record<string, ProviderModelHint>;
   
   family?: string;
+  strictTools?: boolean;
 }
 
 export async function fetchRemoteModels(
@@ -1018,6 +1127,7 @@ export async function fetchRemoteModels(
     entries: payload.entries ?? [],
     hints: payload.hints ?? {},
     family: payload.family,
+    ...(typeof payload.strictTools === 'boolean' ? { strictTools: payload.strictTools } : {}),
   };
 }
 
@@ -1043,6 +1153,7 @@ export async function probeRemoteModels(input: {
     entries: payload.entries ?? [],
     hints: payload.hints ?? {},
     family: payload.family,
+    ...(typeof payload.strictTools === 'boolean' ? { strictTools: payload.strictTools } : {}),
   };
 }
 
@@ -1233,6 +1344,8 @@ export interface ChatStreamOptions {
   
   compaction?: boolean;
   
+  compactionState?: import('../types').ConversationCompaction;
+  
   trust?: {
     level: 1 | 2 | 3 | 4 | 5;
     outputFrozen: boolean;
@@ -1335,9 +1448,7 @@ export function renderableRefUrl(url: string): string {
 }
 
 
-export function attachmentRefWireUrl(hash: string, mime: string): string {
-  return `moriko-ref://${mime}/${hash}`;
-}
+export { attachmentRefWireUrl } from '../../shared/contextPlan.js';
 
 
 export async function storeBytesRef(bytes: ArrayBuffer, mime: string): Promise<{ hash: string; mime: string; byteSize: number } | null> {
@@ -1722,6 +1833,9 @@ export async function* streamChat(options: ChatStreamOptions): AsyncGenerator<St
         conversationId: options.conversationId,
         assistantTurnId: options.assistantTurnId,
         compaction: options.compaction === true,
+        ...(options.compaction !== true && options.compactionState
+          ? { compactionState: options.compactionState }
+          : {}),
       }),
     });
   } catch (error) {
@@ -1861,9 +1975,7 @@ export interface SteerEcho {
 }
 
 
-export function providerHasKey(provider: ProviderPublic | undefined): boolean {
-  return Boolean(provider?.hasServerKey);
-}
+export { isProviderConfigured as providerHasKey } from './providerStatus';
 
 export interface ExportBundle {
   kind: 'moriko-export';

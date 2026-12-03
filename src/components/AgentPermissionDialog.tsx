@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { BookOpen, FolderOpen, Loader2, ShieldAlert, SquareTerminal } from './icons';
 
 import { useStore } from '../store/useStore';
+import { formatToolDisplayName } from '../lib/toolDisplay';
 import { Modal } from './ui';
 import { PermissionRejectPanel } from './PermissionRejectPanel';
 
@@ -134,7 +135,7 @@ export function AgentPermissionDialog() {
                 The agent wants to run a command.
               </p>
               <p style={{ margin: '4px 0 0', fontSize: 13, color: 'var(--muted)' }}>
-                Tool <code style={{ borderRadius: 4, background: 'rgb(var(--c-elev))', padding: '1px 4px', fontSize: 12 }}>{request.tool}</code>{' '}
+                Tool <code style={{ borderRadius: 4, background: 'rgb(var(--c-elev))', padding: '1px 4px', fontSize: 12 }}>{formatToolDisplayName(request.tool)}</code>{' '}
                 will run the following command inside the workspace — review it before approving:
               </p>
             </>
@@ -144,7 +145,7 @@ export function AgentPermissionDialog() {
                 The agent wants to access outside the workspace.
               </p>
               <p style={{ margin: '4px 0 0', fontSize: 13, color: 'var(--muted)' }}>
-                Tool <code style={{ borderRadius: 4, background: 'rgb(var(--c-elev))', padding: '1px 4px', fontSize: 12 }}>{request.tool}</code>{' '}
+                Tool <code style={{ borderRadius: 4, background: 'rgb(var(--c-elev))', padding: '1px 4px', fontSize: 12 }}>{formatToolDisplayName(request.tool)}</code>{' '}
                 will touch the following paths — outside the workspace root, so your approval is required:
               </p>
             </>

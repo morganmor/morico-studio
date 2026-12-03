@@ -4,9 +4,9 @@ import { brandWordmarkSvgUrl } from '../lib/brandAssets';
 import { MorikoCatMark } from './MorikoCatMark';
 import { useStore } from '../store/useStore';
 import { isMotionReduced } from '../lib/appearance';
+import { clamp } from '../lib/uiHelpers';
 
 
-const clamp = (value: number, min: number, max: number): number => Math.max(min, Math.min(max, value));
 
 function greeting(): string {
   const hour = new Date().getHours();

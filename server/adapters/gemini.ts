@@ -1,6 +1,7 @@
 import type { ChatMessage } from '../contracts.js';
 import { parseDataUrl } from '../contracts.js';
 import {
+  concludeStreamIntercept,
   createReasoningBlockEmitter,
   createThinkingScrubState,
   flushNativeReasoning,
@@ -17,6 +18,7 @@ import { drainInjections, injectionText } from '../addons/inject.js';
 import { gateToolImages, imageCapableFor, separateImageParts, IMAGE_OMITTED_NOTE } from './visionGate.js';
 import {
   createLoopGuard,
+  createTurnCompletionGate,
   executeCalls,
   prepareTools,
   toolCallSignature,
@@ -27,6 +29,11 @@ import {
 import { createContextMeter, createTurnUsageAccumulator, type ContextMeter, type RoundUsageInput } from '../mcp/contextMeter.js';
 import { ToolBuildTracker } from './toolCallProgress.js';
 import { geminiToolName, toGeminiDeclaration, toGeminiDeclarationLegacy } from './geminiSchema.js';
+import {
+  extractPrimaryToolError,
+  orderToolJsonValue,
+  sanitizeToolArgsObjectForModelHistory,
+} from '../../shared/toolWire.js';
 
 
 type GeminiRequestPart =
@@ -183,12 +190,7 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
     if (message.role === 'assistant' && message.tool_calls?.length) {
       const all = [...parts];
       for (const call of message.tool_calls) {
-        let args: Record<string, unknown> = {};
-        try {
-          args = JSON.parse(call.function.arguments || '{}') as Record<string, unknown>;
-        } catch {
-          args = { _raw: call.function.arguments };
-        }
+        const args = sanitizeToolArgsObjectForModelHistory(call.function.arguments || '{}', true);
         all.push({ functionCall: { name: call.function.name, args, id: call.id } });
       }
       convo.push({ role: 'model', parts: all });
@@ -205,7 +207,12 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
   
   let compactRequested = false;
   
-  const reasoningBlocks = createReasoningBlockEmitter(onEvent);
+  let activeStreamIdle: { abort: (reason?: unknown) => void } | null = null;
+  const reasoningBlocks = createReasoningBlockEmitter(onEvent, {
+    onViolation: () => {
+      activeStreamIdle?.abort();
+    },
+  }, params.sessionId);
 
   if (prepared.count > 0 && prepared.defs) {
     const defsChars = JSON.stringify(prepared.defs).length;
@@ -228,6 +235,12 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
     continueSeized: params.settings.trust?.continueSeized === true,
     lastReasoning: '',
   };
+  const completionGate = createTurnCompletionGate({
+    enabled:
+      params.reviewGateEnabled ??
+      Boolean(params.sessionId && settings.agentMode === true && !frozen && (settings.enforcement?.level ?? 0) < 2),
+    sessionId: params.sessionId,
+  });
 
   for (;;) {
     if (signal?.aborted) {
@@ -237,6 +250,7 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
       return;
     }
     const streamIdle = idle(signal, STREAM_IDLE_MS, 'STREAM_IDLE');
+    activeStreamIdle = streamIdle;
     try {
     const useTools = prepared.count > 0 && !forcedStop;
 
@@ -323,6 +337,7 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
     }
 
     let finishReason: string | undefined;
+    let roundText = '';
     const calls: Array<{
       id: string;
       name: string;
@@ -389,6 +404,7 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
           meter.maybeEmit(onEvent);
         }
         if (scrubbed.text) {
+          roundText += scrubbed.text;
           meter.addOutputChars(scrubbed.text.length);
           meter.maybeEmit(onEvent);
           onEvent({ type: 'text', delta: scrubbed.text });
@@ -399,6 +415,7 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
         usage = chunk.usageMetadata;
       }
       if (candidate?.finishReason) finishReason = candidate.finishReason;
+      if (reasoningBlocks.violation) break;
     }
 
     const nativeTail = flushNativeReasoning(nativeScrub);
@@ -407,8 +424,24 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
       reasoningBlocks.push(nativeTail);
     }
     reasoningBlocks.end();
+    const intercepted = reasoningBlocks.violation;
+    if (intercepted) {
+      meter.flush(onEvent);
+      flushUsage();
+      concludeStreamIntercept({
+        onEvent,
+        sessionId: params.sessionId,
+        violation: intercepted,
+        snapshot: reasoningBlocks.lastBlockText || intercepted.snippet,
+        onViolation: (snapshot) => {
+          freeze.lastReasoning = snapshot;
+        },
+      });
+      return;
+    }
     const contentTail = flushThinkingScrub(contentScrub);
     if (contentTail) {
+      roundText += contentTail;
       meter.addOutputChars(contentTail.length);
       onEvent({ type: 'text', delta: contentTail });
     }
@@ -436,6 +469,45 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
       : undefined;
 
     if (calls.length === 0) {
+      const gateBlock =
+        useTools && !signal?.aborted ? completionGate.evaluateStop(finishReason) : null;
+      if (gateBlock) {
+        if (roundUsage) {
+          guard.record([`__turn_gate__:${gateBlock.reason}`], roundUsage, 0);
+          meter.recordUsage(roundUsage);
+          usageAcc.record(roundUsage);
+          onEvent({ type: 'context_telemetry', ...guard.telemetry() });
+        } else {
+          guard.record([`__turn_gate__:${gateBlock.reason}`], undefined, 0);
+        }
+        meter.advanceRound({ keepReasoning: false });
+        convo.push({
+          role: 'model',
+          parts: [{ text: roundText.trim() ? roundText : '(attempted to stop)' }],
+        });
+        meter.addInputChars(gateBlock.prompt.length);
+        convo.push({ role: 'user', parts: [{ text: gateBlock.prompt }] });
+        forcedStop = guard.stopReason();
+        if (forcedStop === 'compact') {
+          const telemetry = guard.telemetry();
+          onEvent({
+            type: 'context_compaction_request',
+            liveContextTokens: telemetry.liveContextTokens,
+            contextLimit: telemetry.contextLimit,
+            trigger: 'context-limit',
+          });
+          forcedStop = null;
+          flushUsage();
+          meter.flush(onEvent);
+          onEvent({ type: 'done', finishReason: 'context_compaction' });
+          return;
+        }
+        if (forcedStop) {
+          convo.push({ role: 'user', parts: [{ text: wrapUpInstruction(forcedStop) }] });
+        }
+        meter.flush(onEvent);
+        continue;
+      }
       if (roundUsage) {
         guard.record([], roundUsage, 0);
         meter.recordUsage(roundUsage);
@@ -448,18 +520,13 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
       return;
     }
 
-    const modelParts: GeminiRequestPart[] = calls.map((call) => ({
-      functionCall: { name: geminiToolName(call.name), args: call.args, id: call.id },
-      ...(call.signature ? { thoughtSignature: call.signature } : {}),
-    }));
-    meter.addCompletionToolChars(
-      calls.reduce((sum, call) => sum + call.name.length + JSON.stringify(call.args ?? {}).length, 0),
-    );
     if (roundUsage) {
       meter.recordUsage(roundUsage);
       usageAcc.record(roundUsage);
     }
     meter.advanceRound({ keepReasoning: false });
+
+    const modelParts: GeminiRequestPart[] = [];
     convo.push({ role: 'model', parts: modelParts });
 
     if (signal?.aborted) {
@@ -471,7 +538,11 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
 
     freeze.lastReasoning = reasoningBlocks.lastBlockText;
     const executed = await executeCalls(
-      calls.map((call) => ({ id: call.id, wireName: call.name, rawArgs: JSON.stringify(call.args ?? {}) })),
+      calls.map((call) => ({
+        id: call.id,
+        wireName: call.name,
+        rawArgs: JSON.stringify(orderToolJsonValue(call.args ?? {})),
+      })),
       prepared.byName,
       signal,
       onEvent,
@@ -488,6 +559,36 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
       params.settings.trust?.level,
       freeze,
     );
+
+    const outcomeById = new Map<string, { ok: boolean; errorCode?: string }>();
+    for (const output of executed.followUp) {
+      outcomeById.set(String(output.id), {
+        ok: output.ok !== false,
+        errorCode: output.errorCode as string | undefined,
+      });
+    }
+    for (const call of calls) {
+      const outcome = outcomeById.get(call.id);
+      const sanitizedArgs = sanitizeToolArgsObjectForModelHistory(
+        JSON.stringify(call.args ?? {}),
+        outcome?.ok,
+        outcome?.errorCode,
+      );
+      modelParts.push({
+        functionCall: { name: geminiToolName(call.name), args: sanitizedArgs, id: call.id },
+        ...(call.signature ? { thoughtSignature: call.signature } : {}),
+      });
+    }
+    meter.addCompletionToolChars(
+      modelParts.reduce(
+        (sum, part) =>
+          'functionCall' in part
+            ? sum + part.functionCall.name.length + JSON.stringify(part.functionCall.args ?? {}).length
+            : sum,
+        0,
+      ),
+    );
+
     for (const event of executed.events) {
       if (event.__streamed) continue;
       onEvent(event as Parameters<StreamHandler>[0]);
@@ -518,18 +619,26 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
       }
     }
 
-    const responseParts: GeminiRequestPart[] = executed.followUp.map((output) => {
+    completionGate.observeFollowUp(executed.followUp);
+    const modelToolTexts = executed.followUp.map((output) =>
+      output.ok === false
+        ? extractPrimaryToolError(output.text as string, output.errorCode as string | undefined)
+        : (output.text as string),
+    );
+
+    const responseParts: GeminiRequestPart[] = executed.followUp.map((output, idx) => {
       const gated = gateToolImages(
         output.images as Array<{ mime: string }> | undefined,
         imageCapable,
       );
+      const baseText = modelToolTexts[idx] ?? '';
       const text = gated.omitted > 0
-        ? `${output.text as string}\n\n[image part dropped: ${gated.omitted} inline image(s) — the Gemini functionResponse transport cannot carry images. The image lives in the conversation record; text-only fallback applies.]`
-        : (output.text as string);
+        ? `${baseText}\n\n[image part dropped: ${gated.omitted} inline image(s) — the Gemini functionResponse transport cannot carry images. The image lives in the conversation record; text-only fallback applies.]`
+        : baseText;
       return {
         functionResponse: {
           name: geminiToolName(output.wireName as string),
-          response: { result: text },
+          response: output.ok === false ? { error: text } : { result: text },
           id: output.id as string,
         },
       };
@@ -544,9 +653,7 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
         errorCode: output.errorCode as string | undefined,
       })),
     );
-    meter.addToolChars(
-      executed.followUp.reduce((sum, output) => sum + String(output.text ?? '').length, 0),
-    );
+    meter.addToolChars(modelToolTexts.reduce((sum, item) => sum + item.length, 0));
     forcedStop = guard.stopReason();
 
     {
@@ -595,10 +702,27 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
       return;
     }
     } catch (error) {
+      const intercepted = reasoningBlocks.violation;
+      if (intercepted) {
+        reasoningBlocks.end();
+        meter.flush(onEvent);
+        flushUsage();
+        concludeStreamIntercept({
+          onEvent,
+          sessionId: params.sessionId,
+          violation: intercepted,
+          snapshot: reasoningBlocks.lastBlockText || intercepted.snippet,
+          onViolation: (snapshot) => {
+            freeze.lastReasoning = snapshot;
+          },
+        });
+        return;
+      }
       meter.flush(onEvent);
       flushUsage();
       throw error;
     } finally {
+      activeStreamIdle = null;
       streamIdle.clear();
     }
   }

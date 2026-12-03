@@ -2,6 +2,10 @@
 import type { HarnessToolResult, AgentToolContext, ToolImage } from './shared.js';
 import { str, num, bool, truncateOutput, requireWorkspace, checkWebAccessUrl } from './shared.js';
 import { browserManager } from '../browser/manager.js';
+import { inspectElementStylesCdp, resolveBrowserTab, resolveBrowserTabPage } from './browser-cdp.js';
+import { renderVisualDiffComposite, settleScrollAt } from './browser-visual.js';
+import { discoverPageMediaAssets, enableWebglCaptureOnPage, sampleLuminancePointCloud } from './browser-webgl.js';
+import { decodeDataUrl } from '../../attachmentStore.js';
 import { requestApproval } from '../permissions.js';
 import { lookupModelMetadata } from '../../modelMetadata.js';
 import { htmlToMarkdown } from '../browser/markdown.js';
@@ -79,18 +83,30 @@ export async function browserOpenTool(
   const tracker = browserManager.trackAgentAbort(sid, ctx.signal);
   try {
     const newTab = bool(args, 'newTab');
+    const captureWebgl = bool(args, 'captureWebgl');
     const page = newTab ? (await browserManager.openInNewTab(sid)).page : await browserManager.getActivePage(sid);
+    if (captureWebgl) {
+      await enableWebglCaptureOnPage(page);
+    }
     await raceWithAbort(page.goto(url.toString(), { waitUntil: 'commit', timeout: 30_000 }), tracker.signal);
     await raceWithAbort(page.waitForLoadState('domcontentloaded', { timeout: 30_000 }).catch(() => undefined), tracker.signal);
     await raceWithAbort(page.waitForTimeout(150), tracker.signal);
     const title = await page.title().catch(() => '');
-    browserManager.logAction('open', `${page.url()}${newTab ? ' (new tab)' : ''} — "${title.slice(0, 60)}"`, sid);
+    const challengeFrame = page
+      .frames()
+      .some((frame) => /challenges\.cloudflare\.com|turnstile/i.test(frame.url()));
+    const challengeDetected =
+      /Just a moment|Verify you are human|Checking your browser/i.test(title) || challengeFrame;
+    const challengeNote = challengeDetected
+      ? ' Verification gate detected — automated bypass is disabled; call agent__browser_handover so the user can complete verification directly in the browser panel.'
+      : '';
+    browserManager.logAction('open', `${page.url()}${newTab ? ' (new tab)' : ''} — "${title.slice(0, 60)}"${challengeNote}`, sid);
     const panelQuery = sid ? `?session=${encodeURIComponent(sid)}` : '';
     return {
       ok: true,
       isError: false,
       panelUrl: `/browser-view.html${panelQuery}`,
-      text: `Opened ${page.url()} — title: "${title || '(untitled)'}"`,
+      text: `Opened ${page.url()} — title: "${title || '(untitled)'}"${challengeNote}`,
     };
   } catch (error) {
     if (tracker.signal.aborted && browserManager.isTakeover(sid)) {
@@ -113,16 +129,18 @@ export async function browserReadTool(
 ): Promise<HarnessToolResult> {
   const sid = ctx.sessionId;
   try {
-    const page = await browserManager.getActivePage(sid);
+    const { page, tabId } = await resolveBrowserTab(args, sid);
     const selector = str(args, 'selector');
     const frameSel = str(args, 'frame');
-    // form previews and devtools-style pages DO echo them back; belt and
     const maskSensitive = args.maskSensitive === undefined ? true : args.maskSensitive === true;
+    const bypassCache = bool(args, 'refresh') === true || bool(args, 'noCache') === true;
 
-    const cacheKey = `read:${selector || 'body'}:${maskSensitive ? 'm' : 'r'}`;
-    const cached = browserManager.getCachedDom<string>(cacheKey, page.url(), sid);
-    if (cached !== undefined) {
-      return { ok: true, isError: false, text: truncateOutput(cached) };
+    const cacheKey = `read:${tabId || 'active'}:${frameSel || 'top'}:${selector || 'body'}:${maskSensitive ? 'm' : 'r'}`;
+    if (!bypassCache) {
+      const cached = browserManager.getCachedDom<string>(cacheKey, page.url(), sid);
+      if (cached !== undefined) {
+        return { ok: true, isError: false, text: truncateOutput(cached) };
+      }
     }
 
     const secrets = maskSensitive
@@ -194,7 +212,8 @@ export async function browserScreenshotTool(
     };
   }
   try {
-    const page = await browserManager.getActivePage(sid);
+    const page = await resolveBrowserTabPage(args, sid);
+    await page.bringToFront?.().catch(() => undefined);
     const fullPage = bool(args, 'fullPage');
     const selector = str(args, 'selector');
 
@@ -236,7 +255,7 @@ export async function browserWaitTool(
   const tracker = browserManager.trackAgentAbort(sid, ctx.signal);
   try {
     const page = await browserManager.getActivePage(sid);
-    const timeoutMs = Math.min(Math.max(num(args, 'timeoutMs') ?? 15_000, 1_000), 60_000);
+    const timeoutMs = Math.max(1, Math.round(num(args, 'timeoutMs') ?? 15_000));
     const selector = str(args, 'selector');
     const loadState = str(args, 'loadState');
     const frameSel = str(args, 'frame');
@@ -318,7 +337,8 @@ export async function browserEvalTool(
   const sid = ctx.sessionId;
   if (browserManager.isTakeover(sid)) return takeoverRefusal(sid);
   try {
-    const page = await browserManager.getActivePage(sid);
+    const page = await resolveBrowserTabPage(args, sid);
+    await page.bringToFront?.().catch(() => undefined);
     const script = str(args, 'script');
     const frameSel = str(args, 'frame');
     if (!script.trim()) {
@@ -379,56 +399,68 @@ export async function browserClickTool(
   if (browserManager.isTakeover(sid)) return takeoverRefusal(sid);
   try {
     const page = await browserManager.getActivePage(sid);
-    const selector = str(args, 'selector');
+    const selector = str(args, 'selector').trim();
     const hasCoords = args.x !== undefined || args.y !== undefined;
+    const buttonArg = str(args, 'button');
+    const button: 'left' | 'right' | 'middle' = buttonArg === 'right' || buttonArg === 'middle' ? buttonArg : 'left';
+    const clickCount = Math.max(1, Math.round(num(args, 'clickCount') ?? 1));
 
     if (hasCoords) {
-      const x = num(args, 'x') ?? 0;
-      const y = num(args, 'y') ?? 0;
-      const buttonArg = str(args, 'button');
-      const button = buttonArg === 'right' || buttonArg === 'middle' ? buttonArg : 'left';
-      const clickCount = Math.max(1, Math.min(3, num(args, 'clickCount') ?? 1));
-      await browserManager.moveCursor(x, y, 1, sid);
-      await page.mouse.click(x, y, { button, clickCount });
-      browserManager.broadcastClick(x, y, sid);
-      browserManager.logAction('click', `(${Math.round(x)}, ${Math.round(y)})${button !== 'left' ? ` [${button}]` : ''}${clickCount !== 1 ? ` ×${clickCount}` : ''}${selector ? ` on ${selector}` : ''}`, sid);
+      const x = num(args, 'x');
+      const y = num(args, 'y');
+      if (x === undefined || y === undefined) {
+        return {
+          ok: false,
+          isError: true,
+          errorCode: 'schema_error',
+          text: 'browser_click coordinate mode requires both numeric { x, y } values.',
+        };
+      }
+      const clicked = await browserManager.performAgentClick(x, y, { button, clickCount }, sid);
+      browserManager.logAction('click', `(${clicked.x}, ${clicked.y})${button !== 'left' ? ` [${button}]` : ''}${clickCount !== 1 ? ` ×${clickCount}` : ''}${selector ? ` on ${selector}` : ''}`, sid);
       return {
         ok: true,
         isError: false,
-        text: `Clicked (${Math.round(x)}, ${Math.round(y)})${button !== 'left' ? ` [${button}]` : ''}${clickCount !== 1 ? ` ×${clickCount}` : ''}.`,
+        text: `Clicked (${clicked.x}, ${clicked.y})${button !== 'left' ? ` [${button}]` : ''}${clickCount !== 1 ? ` ×${clickCount}` : ''}.`,
       };
     }
     if (selector) {
       if (str(args, 'frame')) {
         const frameSel = str(args, 'frame') as string;
-        await page.frameLocator(frameSel).locator(selector).click({ timeout: 15_000 });
+        const loc = page.frameLocator(frameSel).locator(selector).first();
+        await loc.scrollIntoViewIfNeeded({ timeout: 10_000 });
+        const box = await loc.boundingBox({ timeout: 5_000 });
+        if (box && box.width > 2 && box.height > 2) {
+          await browserManager.performAgentClick(box.x + box.width / 2, box.y + box.height / 2, { button, clickCount }, sid);
+        } else {
+          await loc.click({ button, clickCount, delay: 58, timeout: 15_000 });
+        }
         browserManager.logAction('click', `${selector} in frame "${frameSel}"`, sid);
         return { ok: true, isError: false, text: `Clicked "${selector}" inside frame "${frameSel}".` };
       }
-      await page.click(selector, { timeout: 15_000 });
-      try {
-        const box = await page.evaluate(
-          ((sel: unknown) => {
-            const el = (globalThis as unknown as { document?: { querySelector(sel: string): { getBoundingClientRect(): { x: number; y: number; width: number; height: number } } | null } }).document?.querySelector(sel as string);
-            if (!el) return null;
-            const r = el.getBoundingClientRect();
-            return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
-          }) as unknown as (sel: string) => { x: number; y: number } | null,
-          selector,
-        );
-        if (box) {
-          browserManager.moveCursor(box.x, box.y, 1, sid).catch(() => undefined);
-          browserManager.broadcastClick(box.x, box.y, sid);
-        }
-      } catch {
+      const allMatches = page.locator(selector);
+      const visibleMatches = typeof allMatches.locator === 'function' ? allMatches.locator('visible=true') : null;
+      const loc = visibleMatches && (await visibleMatches.count().catch(() => 0)) > 0 ? visibleMatches.first() : allMatches.first();
+      await loc.waitFor({ state: 'visible', timeout: 15_000 });
+      await loc.scrollIntoViewIfNeeded({ timeout: 10_000 });
+      const box = await loc.boundingBox({ timeout: 5_000 });
+      if (box && box.width > 2 && box.height > 2) {
+        const clicked = await browserManager.performAgentClick(box.x + box.width / 2, box.y + box.height / 2, { button, clickCount }, sid);
+        browserManager.logAction('click', `${selector} at (${clicked.x}, ${clicked.y})`, sid);
+        return {
+          ok: true,
+          isError: false,
+          text: `Clicked selector "${selector}" at (${clicked.x}, ${clicked.y}).`,
+        };
       }
+      await loc.click({ button, clickCount, delay: 58, timeout: 15_000 });
       return { ok: true, isError: false, text: `Clicked selector "${selector}".` };
     }
     return {
       ok: false,
       isError: true,
       errorCode: 'schema_error',
-      text: 'browser_click needs either { x, y } coordinates or a { selector }. Get positions via browser_eval + getBoundingClientRect.',
+      text: 'browser_click needs either { x, y } coordinates or a { selector }.',
     };
   } catch (error) {
     return {
@@ -454,7 +486,7 @@ export async function browserTypeTool(
     }
     const selector = str(args, 'selector');
     const pressEnter = bool(args, 'pressEnter');
-    const delay = Math.min(Math.max(num(args, 'delayMs') ?? 0, 0), 250);
+    const delay = Math.max(0, Math.round(num(args, 'delayMs') ?? 0));
 
     if (selector) {
       await page.fill(selector, text, { timeout: 15_000 });
@@ -490,7 +522,7 @@ export async function browserCursorMoveTool(
       return { ok: false, isError: true, errorCode: 'schema_error', text: 'browser_cursor_move needs both "x" and "y" (viewport coords, 0,0 = top-left).' };
     }
     const stepsArg = num(args, 'steps');
-    const stepCount = stepsArg !== undefined ? Math.max(1, Math.min(100, Math.round(stepsArg))) : 1;
+    const stepCount = stepsArg !== undefined ? Math.max(1, Math.round(stepsArg)) : 1;
     const cursor = await browserManager.moveCursor(x, y, stepCount, sid);
     return {
       ok: true,
@@ -514,14 +546,14 @@ export async function browserScrollTool(
   const sid = ctx.sessionId;
   if (browserManager.isTakeover(sid)) return takeoverRefusal(sid);
   try {
-    const page = await browserManager.getActivePage(sid);
     const direction = str(args, 'direction') || 'down';
-    const amount = Math.min(Math.max(num(args, 'amount') ?? 900, 50), 5000);
-    const deltaY = direction === 'up' ? -amount : direction === 'down' ? amount : 0;
-    const deltaX = direction === 'left' ? -amount : direction === 'right' ? amount : 0;
     if (!['up', 'down', 'left', 'right'].includes(direction)) {
       return { ok: false, isError: true, errorCode: 'schema_error', text: 'direction must be up | down | left | right.' };
     }
+    const page = await resolveBrowserTabPage(args, sid);
+    const amount = Math.max(1, Math.round(num(args, 'amount') ?? 900));
+    const deltaY = direction === 'up' ? -amount : direction === 'down' ? amount : 0;
+    const deltaX = direction === 'left' ? -amount : direction === 'right' ? amount : 0;
 
     const selector = str(args, 'selector');
     if (selector) {
@@ -531,12 +563,12 @@ export async function browserScrollTool(
     await page.mouse.wheel(deltaX, deltaY);
     browserManager.broadcast({ type: 'scrolled', deltaX, deltaY }, sid);
 
-    await page.evaluate('(() => { delete globalThis.__morikoScrollSettle; return true; })()').catch(() => undefined);
+    await page.evaluate('(() => { globalThis.__morikoScrollSettle = { prev: null, stable: 0 }; return true; })()').catch(() => undefined);
     await page
       .waitForFunction(
-        '(() => { const el = document.scrollingElement; if (!el) return true; const cur = el.scrollTop; if (globalThis.__morikoScrollSettle === cur) return true; globalThis.__morikoScrollSettle = cur; return false; })()',
+        '(() => { const el = document.scrollingElement; if (!el) return true; const cur = Math.round(el.scrollTop) + "," + Math.round(el.scrollLeft); const st = globalThis.__morikoScrollSettle || (globalThis.__morikoScrollSettle = { prev: null, stable: 0 }); if (st.prev === cur) { st.stable += 1; return st.stable >= 2; } st.prev = cur; st.stable = 0; return false; })()',
         undefined,
-        { polling: 'raf', timeout: 1_000 },
+        { polling: 'raf', timeout: 1_500 },
       )
       .catch(() => undefined);
 
@@ -567,8 +599,10 @@ export function browserStatusText(sessionId?: string): string {
   const cursor = browserManager.getCursor(sessionId);
   const live = browserManager.isLive(sessionId);
   const vp = browserManager.getViewport(sessionId);
+  const engine = browserManager.getEngineMode(sessionId);
   return [
     `Browser live: ${live ? 'yes' : 'no (launched on first use)'}`,
+    `Engine: ${engine}`,
     `Mode: ${browserManager.isTakeover(sessionId) ? 'TAKEOVER (user driving)' : 'agent'}`,
     `Cursor: (${Math.round(cursor.x)}, ${Math.round(cursor.y)}) ${cursor.visible ? 'visible' : 'hidden'}`,
     `Viewport: ${vp.width}×${vp.height}`,
@@ -605,11 +639,19 @@ export async function browserReleaseTool(
   if (!browserManager.isTakeover(sid)) {
     return { ok: true, isError: false, text: 'No takeover was active — you already have control.' };
   }
-  browserManager.endTakeover(sid);
+  try {
+    await browserManager.endTakeover(sid);
+  } catch (error) {
+    return {
+      ok: false,
+      isError: true,
+      text: `browser_release ended takeover but failed to persist session storage: ${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
   return {
     ok: true,
     isError: false,
-    text: 'Control returned to the agent (takeover ended). Your input tools work again.',
+    text: 'Control returned to the agent (takeover ended and session storage persisted). Your input tools work again.',
   };
 }
 
@@ -827,8 +869,8 @@ export async function browserDragTool(
         text: 'A stroke is in progress (mouse down from browser_mouse_down) — finish it with browser_mouse_up before starting a drag.',
       };
     }
-    const steps = Math.max(1, Math.min(200, num(args, 'steps') ?? 24));
-    const delayMs = Math.max(0, Math.min(100, num(args, 'delayMs') ?? 8));
+    const steps = Math.max(1, Math.round(num(args, 'steps') ?? 24));
+    const delayMs = Math.max(0, Math.round(num(args, 'delayMs') ?? 8));
     const button = parseButton(args);
     await browserManager.performDrag(fromX, fromY, toX, toY, steps, button, delayMs, sid);
     browserManager.logAction('drag', `(${Math.round(fromX)}, ${Math.round(fromY)}) → (${Math.round(toX)}, ${Math.round(toY)}) ×${steps}`, sid);
@@ -907,23 +949,21 @@ export async function browserHoverTool(
   const sid = ctx.sessionId;
   if (browserManager.isTakeover(sid)) return takeoverRefusal(sid);
   try {
-    const page = await browserManager.getActivePage(sid);
+    const page = await resolveBrowserTabPage(args, sid);
     const selector = str(args, 'selector');
     const x = num(args, 'x');
     const y = num(args, 'y');
     if (selector) {
-      await page.hover(selector, { timeout: 10_000 });
+      const allMatches = page.locator(selector);
+      const visibleMatches = typeof allMatches.locator === 'function' ? allMatches.locator('visible=true') : null;
+      const loc = visibleMatches && (await visibleMatches.count().catch(() => 0)) > 0 ? visibleMatches.first() : allMatches.first();
+      if (typeof loc.hover === 'function') await loc.hover({ timeout: 10_000 });
+      else await page.hover(selector, { timeout: 10_000 });
       try {
-        const box = await page.evaluate(
-          ((sel: unknown) => {
-            const el = (globalThis as unknown as { document?: { querySelector(sel: string): { getBoundingClientRect(): { x: number; y: number; width: number; height: number } } | null } }).document?.querySelector(sel as string);
-            if (!el) return null;
-            const r = el.getBoundingClientRect();
-            return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
-          }) as unknown as (sel: string) => { x: number; y: number } | null,
-          selector,
-        );
-        if (box) await browserManager.moveCursor(box.x, box.y, 1, sid);
+        const box = await loc.boundingBox({ timeout: 3_000 });
+        if (box && box.width > 0 && box.height > 0) {
+          await browserManager.moveCursor(box.x + box.width / 2, box.y + box.height / 2, 1, sid);
+        }
       } catch {
       }
       return { ok: true, isError: false, text: `Hovered "${selector}" — hover states and mouseenter handlers have fired.` };
@@ -959,7 +999,7 @@ export async function browserPressTool(
     if (!key) {
       return { ok: false, isError: true, errorCode: 'schema_error', text: 'browser_press needs "key" (e.g. Escape, Tab, Control+a, ArrowDown).' };
     }
-    const holdMs = Math.max(0, Math.min(5000, num(args, 'holdMs') ?? 0));
+    const holdMs = Math.max(0, Math.round(num(args, 'holdMs') ?? 0));
     const page = await browserManager.getActivePage(sid);
     if (holdMs > 0) {
       await page.keyboard.down(key);
@@ -1040,11 +1080,27 @@ export async function browserReloadTool(
   if (browserManager.isTakeover(sid)) return takeoverRefusal(sid);
   const tracker = browserManager.trackAgentAbort(sid, ctx.signal);
   try {
-    const page = await browserManager.getActivePage(sid);
+    const page = await resolveBrowserTabPage(args, sid);
     const ignoreCache = bool(args, 'ignoreCache') === true;
-    await raceWithAbort(page.reload({ waitUntil: 'commit', timeout: 30_000 }), tracker.signal);
-    browserManager.logAction('reload', page.url(), sid);
-    return { ok: true, isError: false, text: `Reloaded ${page.url()}${ignoreCache ? ' (cache kept — hard-reload needs CDP Page.reload with ignoreCache)' : ''}.` };
+    const rawWait = str(args, 'waitUntil').trim();
+    const waitUntil: 'commit' | 'domcontentloaded' | 'load' | 'networkidle' =
+      rawWait === 'commit' || rawWait === 'load' || rawWait === 'networkidle' ? rawWait : 'domcontentloaded';
+    if (ignoreCache) {
+      await raceWithAbort(
+        browserManager.withPageCdp(page, async (cdp) => {
+          await cdp.send('Page.reload', { ignoreCache: true });
+        }, sid),
+        tracker.signal,
+      );
+      if (waitUntil !== 'commit') {
+        await raceWithAbort(page.waitForLoadState(waitUntil, { timeout: 30_000 }).catch(() => undefined), tracker.signal);
+      }
+    } else {
+      await raceWithAbort(page.reload({ waitUntil, timeout: 30_000 }), tracker.signal);
+    }
+    browserManager.invalidateDomCache(sid);
+    browserManager.logAction('reload', `${page.url()}${ignoreCache ? ' (ignoreCache)' : ''}`, sid);
+    return { ok: true, isError: false, text: `Reloaded ${page.url()}${ignoreCache ? ' (hard reload, cache bypassed)' : ''} [waitUntil=${waitUntil}].` };
   } catch (error) {
     if (tracker.signal.aborted && browserManager.isTakeover(sid)) return takeoverRefusal(sid);
     return {
@@ -1065,37 +1121,64 @@ export async function browserInspectTool(
 ): Promise<HarnessToolResult> {
   const sid = ctx.sessionId;
   try {
+    const selector = str(args, 'selector').trim() || undefined;
     const x = num(args, 'x');
     const y = num(args, 'y');
-    if (x === undefined || y === undefined) {
-      return { ok: false, isError: true, errorCode: 'schema_error', text: 'browser_inspect needs both "x" and "y" (viewport CSS px).' };
+    if (!selector && (x === undefined || y === undefined)) {
+      return {
+        ok: false,
+        isError: true,
+        errorCode: 'schema_error',
+        text: 'browser_inspect needs either "selector" (CSS selector) OR both "x" and "y" (viewport CSS px).',
+      };
     }
-    const page = await browserManager.getActivePage(sid);
+    const includeStyles = args.includeStyles !== undefined ? bool(args, 'includeStyles') : Boolean(selector);
+    const includeAnimations = args.includeAnimations !== false;
+    const page = await resolveBrowserTabPage(args, sid);
     const info = (await page.evaluate(
-      `(() => {
-        const el = document.elementFromPoint(${Number(x)}, ${Number(y)});
+      `((sel, px, py) => {
+        const el = sel ? document.querySelector(sel) : document.elementFromPoint(px, py);
         if (!el) return null;
         const r = el.getBoundingClientRect();
         const attrs = {};
-        for (const a of el.attributes) attrs[a.name] = a.value.slice(0, 120);
+        for (const a of el.attributes) attrs[a.name] = a.value;
         return {
           tag: el.tagName.toLowerCase(),
           role: el.getAttribute('role') || undefined,
-          text: (el.textContent || '').trim().slice(0, 200),
+          text: (el.textContent || '').trim(),
           id: el.id || undefined,
-          classes: typeof el.className === 'string' ? el.className.slice(0, 120) : undefined,
+          classes: typeof el.className === 'string' ? el.className : undefined,
           attrs,
           rect: { x: Math.round(r.x), y: Math.round(r.y), width: Math.round(r.width), height: Math.round(r.height) },
         };
-      })()`,
+      })(${JSON.stringify(selector ?? null)}, ${x !== undefined ? Number(x) : 'null'}, ${y !== undefined ? Number(y) : 'null'})`,
     )) as unknown as {
       tag: string; role?: string; text?: string; id?: string; classes?: string;
       attrs?: Record<string, string>; rect?: { x: number; y: number; width: number; height: number };
     } | null;
     if (!info) {
-      return { ok: false, isError: true, text: `Nothing at (${Math.round(x)}, ${Math.round(y)}) — outside the document or covered by nothing (empty area).` };
+      return {
+        ok: false,
+        isError: true,
+        text: selector
+          ? `No element matched selector "${selector}".`
+          : `Nothing at (${Math.round(x ?? 0)}, ${Math.round(y ?? 0)}) — outside the document or covered by nothing (empty area).`,
+      };
     }
-    return { ok: true, isError: false, text: JSON.stringify(info, null, 2) };
+    if (!includeStyles) {
+      return { ok: true, isError: false, text: JSON.stringify(info, null, 2) };
+    }
+    const cdpStyles = await inspectElementStylesCdp(page, { selector, x, y }, sid, includeAnimations, {
+      maxRules: num(args, 'maxRules'),
+      maxKeyframes: num(args, 'maxKeyframes'),
+      maxAnimations: num(args, 'maxAnimations'),
+      animationSubtree: bool(args, 'animationSubtree') === true,
+    });
+    return {
+      ok: true,
+      isError: false,
+      text: truncateOutput(JSON.stringify({ ...info, styles: cdpStyles }, null, 2)),
+    };
   } catch (error) {
     return { ok: false, isError: true, text: `browser_inspect failed: ${error instanceof Error ? error.message : String(error)}` };
   }
@@ -1110,8 +1193,10 @@ export async function browserSemanticTool(
   try {
     const page = await browserManager.getActivePage(sid);
     const selector = str(args, 'selector') || undefined;
-    const maxDepth = Math.max(1, Math.min(30, num(args, 'maxDepth') ?? 8));
-    const maxElements = Math.max(1, Math.min(500, num(args, 'maxElements') ?? 200));
+    const rawDepth = num(args, 'maxDepth');
+    const maxDepth = rawDepth === 0 ? 10_000 : Math.max(1, Math.round(rawDepth ?? 8));
+    const rawMaxElements = num(args, 'maxElements');
+    const maxElements = rawMaxElements === 0 ? 1_000_000 : Math.max(1, Math.round(rawMaxElements ?? 200));
     const maskSensitive = args.maskSensitive === undefined ? true : args.maskSensitive === true;
     const secrets = maskSensitive
       ? ((await page.evaluate(
@@ -1128,7 +1213,7 @@ export async function browserSemanticTool(
     const out = (await page.evaluate(
       `(() => {
         const root = document.querySelector(${JSON.stringify(scope)}) || document.body;
-        if (!root) return { error: 'selector not found: ${scope.replace(/'/g, '')}' };
+        if (!root) return { error: ${JSON.stringify(`selector not found: ${scope}`)} };
         const INTERACTIVE = 'a,button,input,select,textarea,[role=button],[role=link],[role=checkbox],[role=radio],[role=tab],[onclick]';
         const items = [];
         const walk = (node, depth) => {
@@ -1144,7 +1229,7 @@ export async function browserSemanticTool(
                 items.push({
                   tag: el.tagName.toLowerCase(),
                   ...(isHeading ? { level: Number(el.tagName[1]) } : {}),
-                  text: (el.textContent || '').trim().slice(0, 80) || undefined,
+                  text: (el.textContent || '').trim() || undefined,
                   href: el.getAttribute('href') || undefined,
                   type: el.getAttribute('type') || undefined,
                   name: el.getAttribute('name') || el.id || undefined,
@@ -1191,13 +1276,13 @@ export async function browserFormTool(
       `(() => {
         const forms = ${selector ? `Array.of(document.querySelector(${JSON.stringify(selector)}))` : 'Array.from(document.forms)'};
         const valid = forms.filter(Boolean);
-        if (!valid.length) return { error: 'no form found' + (${selector} ? ' for selector' : ' on this page') };
+        if (!valid.length) return { error: 'no form found' + (${JSON.stringify(Boolean(selector))} ? ' for selector' : ' on this page') };
         const fieldLabel = (el) => {
-          if (el.id) { const l = document.querySelector('label[for="' + CSS.escape(el.id) + '"]'); if (l) return l.textContent.trim().slice(0, 60); }
-          if (el.getAttribute('aria-label')) return el.getAttribute('aria-label').slice(0, 60);
+          if (el.id) { const l = document.querySelector('label[for="' + CSS.escape(el.id) + '"]'); if (l) return l.textContent.trim(); }
+          if (el.getAttribute('aria-label')) return el.getAttribute('aria-label');
           const labelledBy = el.getAttribute('aria-labelledby');
-          if (labelledBy) { const l = document.getElementById(labelledBy); if (l) return l.textContent.trim().slice(0, 60); }
-          if (el.labels && el.labels[0]) return el.labels[0].textContent.trim().slice(0, 60);
+          if (labelledBy) { const l = document.getElementById(labelledBy); if (l) return l.textContent.trim(); }
+          if (el.labels && el.labels[0]) return el.labels[0].textContent.trim();
           return el.getAttribute('placeholder') || undefined;
         };
         const result = valid.map((form, fi) => {
@@ -1208,13 +1293,13 @@ export async function browserFormTool(
               type: el.type || undefined,
               label: fieldLabel(el),
               required: el.required === true ? true : undefined,
-              value: el.type === 'password' ? '••••••••' : String(el.value ?? '').slice(0, 60) || undefined,
+              value: el.type === 'password' ? '••••••••' : String(el.value ?? '') || undefined,
               placeholder: el.getAttribute('placeholder') || undefined,
               checked: el.type === 'checkbox' || el.type === 'radio' ? el.checked : undefined,
               disabled: el.disabled === true ? true : undefined,
             };
             if (el.tagName === 'SELECT') {
-              base.options = Array.from(el.options).slice(0, 30).map((o) => o.value);
+              base.options = Array.from(el.options).map((o) => o.value);
             }
             return base;
           });
@@ -1274,16 +1359,16 @@ export async function browserReadArticleTool(
             if (/^(SCRIPT|STYLE|NAV|ASIDE|FOOTER|FORM)$/.test(el.tagName)) continue;
             if (/^H([1-6])$/.test(el.tagName)) {
               const level = Number(el.tagName[1]);
-              parts.push({ t: 'h', level, text: el.textContent.trim().slice(0, 120) });
+              parts.push({ t: 'h', level, text: el.textContent.trim() });
             } else if (tag === 'p') {
               const txt = el.textContent.trim();
-              if (txt) parts.push({ t: 'p', text: txt.slice(0, 500) });
+              if (txt) parts.push({ t: 'p', text: txt });
             } else if (tag === 'ul' || tag === 'ol') {
-              const items = Array.from(el.querySelectorAll(':scope > li')).map((li) => '- ' + li.textContent.trim().slice(0, 160));
+              const items = Array.from(el.querySelectorAll(':scope > li')).map((li) => '- ' + li.textContent.trim());
               if (items.length) parts.push({ t: 'list', text: items.join('\\n') });
             } else if (tag === 'blockquote' || tag === 'pre') {
               const txt = el.textContent.trim();
-              if (txt) parts.push({ t: 'code', text: txt.slice(0, 300) });
+              if (txt) parts.push({ t: 'code', text: txt });
             } else {
               walk(el);
             }
@@ -1316,7 +1401,7 @@ export async function browserWatchTool(
 ): Promise<HarnessToolResult> {
   const sid = ctx.sessionId;
   try {
-    const page = await browserManager.getActivePage(sid);
+    const page = await resolveBrowserTabPage(args, sid);
     const selector = str(args, 'selector');
     if (!selector) {
       return { ok: false, isError: true, errorCode: 'schema_error', text: 'browser_watch needs a "selector" to monitor.' };
@@ -1326,7 +1411,7 @@ export async function browserWatchTool(
       `(() => {
         const el = document.querySelector(${JSON.stringify(selector)});
         if (!el) return null;
-        return { html: el.innerHTML.slice(0, 4000), text: (el.textContent || '').trim().slice(0, 2000), cls: el.className, exists: true };
+        return { html: el.innerHTML, text: (el.textContent || '').trim(), cls: el.className, exists: true };
       })()`,
     )) as unknown as { html: string; text: string; cls: string; exists: boolean } | null;
     if (snapshot) {
@@ -1355,18 +1440,23 @@ export async function browserWatchResultTool(
 ): Promise<HarnessToolResult> {
   const sid = ctx.sessionId;
   try {
-    const watched = browserManager.listWatched(sid);
-    const selector = str(args, 'selector') || watched?.selector;
-    const before = watched?.snapshot;
+    const requestedSelector = str(args, 'selector').trim();
+    const watchedFallback = requestedSelector ? undefined : browserManager.listWatched(sid);
+    const selector = requestedSelector || watchedFallback?.selector;
     if (selector === undefined) {
       return { ok: false, isError: true, text: 'No watch snapshot — call browser_watch({ selector }) first, then act, then this.' };
     }
-    const page = await browserManager.getActivePage(sid);
+    const lookup = requestedSelector ? browserManager.getWatchSnapshot(requestedSelector, sid) : { found: true, snapshot: watchedFallback?.snapshot };
+    if (!lookup.found) {
+      return { ok: false, isError: true, text: `No watch snapshot stored for "${requestedSelector}" — call browser_watch({ selector: "${requestedSelector}" }) first.` };
+    }
+    const before = lookup.snapshot ?? null;
+    const page = await resolveBrowserTabPage(args, sid);
     const current = (await page.evaluate(
       `(() => {
         const el = document.querySelector(${JSON.stringify(selector)});
         if (!el) return null;
-        return { html: el.innerHTML.slice(0, 4000), text: (el.textContent || '').trim().slice(0, 2000), cls: el.className, exists: true };
+        return { html: el.innerHTML, text: (el.textContent || '').trim(), cls: el.className, exists: true };
       })()`,
     )) as unknown as { html: string; text: string; cls: string; exists: boolean } | null;
     await browserManager.disableWatchObserver(page).catch(() => undefined);
@@ -1379,8 +1469,11 @@ export async function browserWatchResultTool(
       if (before.text !== current.text) {
         const bWords = new Set(before.text.split(/\s+/).filter(Boolean));
         const aWords = new Set(current.text.split(/\s+/).filter(Boolean));
-        const added = [...aWords].filter((w) => !bWords.has(w)).slice(0, 20);
-        const removed = [...bWords].filter((w) => !aWords.has(w)).slice(0, 20);
+        const maxWordsArg = num(args, 'maxWords');
+        const addedAll = [...aWords].filter((w) => !bWords.has(w));
+        const removedAll = [...bWords].filter((w) => !aWords.has(w));
+        const added = maxWordsArg !== undefined && maxWordsArg > 0 ? addedAll.slice(0, Math.round(maxWordsArg)) : addedAll;
+        const removed = maxWordsArg !== undefined && maxWordsArg > 0 ? removedAll.slice(0, Math.round(maxWordsArg)) : removedAll;
         if (added.length) changed.textAdded = added;
         if (removed.length) changed.textRemoved = removed;
         any = true;
@@ -1405,17 +1498,16 @@ export async function browserMetadataTool(
   args: Record<string, unknown>,
   ctx: AgentToolContext,
 ): Promise<HarnessToolResult> {
-  void args;
   const sid = ctx.sessionId;
   try {
-    const page = await browserManager.getActivePage(sid);
+    const page = await resolveBrowserTabPage(args, sid);
     const out = (await page.evaluate(
       `(() => {
         const meta = {};
         for (const m of document.querySelectorAll('meta')) {
           const name = m.getAttribute('name') || m.getAttribute('property') || m.getAttribute('itemprop');
           const content = m.getAttribute('content');
-          if (name && content) meta[name.slice(0, 60)] = content.slice(0, 300);
+          if (name && content) meta[name] = content;
         }
         let jsonLd = null;
         try {
@@ -1427,7 +1519,7 @@ export async function browserMetadataTool(
         const microdata = {};
         for (const el of document.querySelectorAll('[itemprop]')) {
           const prop = el.getAttribute('itemprop');
-          if (prop && !microdata[prop]) microdata[prop] = (el.getAttribute('content') || el.textContent || '').trim().slice(0, 120);
+          if (prop && !microdata[prop]) microdata[prop] = (el.getAttribute('content') || el.textContent || '').trim();
         }
         return { title: document.title, meta, jsonLd, canonical, favicon, microdata };
       })()`,
@@ -1494,16 +1586,17 @@ export async function browserAuditLogTool(
   args: Record<string, unknown>,
   ctx: AgentToolContext,
 ): Promise<HarnessToolResult> {
-  void args;
   const sid = ctx.sessionId;
   try {
-    const log = browserManager.getAuditLog(sid);
-    if (!log.length) {
+    const fullLog = browserManager.getAuditLog(sid);
+    if (!fullLog.length) {
       return { ok: true, isError: false, text: 'Audit log is empty — no browser actions recorded yet this session.' };
     }
+    const limitArg = num(args, 'limit');
+    const log = limitArg !== undefined && limitArg > 0 ? fullLog.slice(-Math.round(limitArg)) : fullLog;
     const lines = log.map((e, i) => {
       const t = new Date(e.ts).toISOString().replace('T', ' ').slice(0, 19);
-      return `${String(i + 1).padStart(3, '0')}  ${t}  ${e.action.padEnd(18)}  ${e.detail.slice(0, 160)}`;
+      return `${String(i + 1).padStart(3, '0')}  ${t}  ${e.action.padEnd(18)}  ${e.detail}`;
     });
     return {
       ok: true,
@@ -1565,7 +1658,7 @@ export async function browserPlanTool(
   const sid = ctx.sessionId;
   try {
     const steps = Array.isArray(args.steps)
-      ? args.steps.filter((s): s is string => typeof s === 'string' && s.trim().length > 0).slice(0, 20)
+      ? args.steps.filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
       : [];
     if (!steps.length) {
       return { ok: false, isError: true, errorCode: 'schema_error', text: 'browser_plan needs "steps" — the ordered list of actions you intend to take, e.g. ["Click Login","Fill email","Fill password","Click Submit"].' };
@@ -1606,13 +1699,14 @@ export async function browserDebugTool(
 ): Promise<HarnessToolResult> {
   const sid = ctx.sessionId;
   try {
-    const page = await browserManager.getActivePage(sid);
-    const diag = browserManager.getDiagnostics(undefined, sid);
+    const { page, tabId } = await resolveBrowserTab(args, sid);
+    const allTabs = bool(args, 'allTabs') === true;
+    const diag = browserManager.getDiagnostics(undefined, sid, { tabId, allTabs });
     const url = page.url();
 
     const mutations = (await page.evaluate(
-      '(() => { const s = (globalThis).__morikoMutations; return s ? { count: s.count, lastAdded: s.lastText } : { count: -1, lastAdded: null }; })()',
-    )) as unknown as { count: number; lastAdded: string | null };
+      '(() => { const s = (globalThis).__morikoMutations; return s ? { count: s.count, lastAdded: s.lastText, attrChanges: s.attrChanges || [] } : { count: -1, lastAdded: null, attrChanges: [] }; })()',
+    )) as unknown as { count: number; lastAdded: string | null; attrChanges?: unknown[] };
 
     let obscured: Record<string, unknown> | undefined;
     const x = num(args, 'x');
@@ -1634,9 +1728,9 @@ export async function browserDebugTool(
       url,
       sinceLastAction: new Date(diag.sinceTs).toISOString(),
       quiet: total === 0,
-      console: diag.console.slice(-20),
-      pageErrors: diag.pageErrors.slice(-20),
-      httpFailures: diag.http.slice(-20),
+      console: (() => { const lim = num(args, 'limit'); return lim === 0 ? diag.console : diag.console.slice(-Math.max(1, Math.round(lim ?? 50))); })(),
+      pageErrors: (() => { const lim = num(args, 'limit'); return lim === 0 ? diag.pageErrors : diag.pageErrors.slice(-Math.max(1, Math.round(lim ?? 50))); })(),
+      httpFailures: (() => { const lim = num(args, 'limit'); return lim === 0 ? diag.http : diag.http.slice(-Math.max(1, Math.round(lim ?? 50))); })(),
       domMutations: mutations,
       ...(obscured ? { onTopAtClickPoint: obscured } : {}),
     };
@@ -1666,9 +1760,7 @@ export async function browserInstallScriptTool(
     if (!name || !matches || !script) {
       return { ok: false, isError: true, errorCode: 'schema_error', text: 'browser_install_script needs "name", "matches" (URL glob like "https://mail.google.com/*") and "script" (JS source).' };
     }
-    if (script.length > 20_000) {
-      return { ok: false, isError: true, text: `browser_install_script: script is ${script.length} chars — cap is 20,000. Keep injected automation small.` };
-    }
+    // No forced char cap — user explicitly approves the script via requestApproval below.
     const { granted, reason } = await requestApproval(
       {
         tool: 'browser_install_script',
@@ -1769,59 +1861,111 @@ export async function browserVisualDiffTool(
 ): Promise<HarnessToolResult> {
   const sid = ctx.sessionId;
   try {
-    const rel = str(args, 'path');
-    if (!rel) return { ok: false, isError: true, errorCode: 'schema_error', text: 'browser_visual_diff needs "path" — the workspace .png baseline to compare against (browser_baseline saved it).' };
-    const { root, abs } = resolveBridgePath(ctx, rel);
-    if (!fs.existsSync(abs)) {
-      return { ok: false, isError: true, text: `Baseline "${rel}" does not exist in the workspace — save one first with browser_baseline.` };
+    const rel = str(args, 'path').trim();
+    const compareTabId = str(args, 'compareTabId').trim();
+    if (!rel && !compareTabId) {
+      return {
+        ok: false,
+        isError: true,
+        errorCode: 'schema_error',
+        text: 'browser_visual_diff needs either "path" (workspace .png baseline) OR "compareTabId" (live reference tab ID).',
+      };
     }
+    const scrollY = num(args, 'scrollY');
+    const rawLayout = str(args, 'layout').trim().toLowerCase();
+    const layout: 'side-by-side' | 'overlay' | 'both' =
+      rawLayout === 'side-by-side' || rawLayout === 'overlay' || rawLayout === 'both'
+        ? rawLayout
+        : compareTabId
+          ? 'side-by-side'
+          : 'overlay';
+    const rawScale = str(args, 'scale').trim().toLowerCase();
+    const explicitFull = rawScale === 'full' || bool(args, 'full');
+    const explicitDownscale = rawScale === 'downscale' || bool(args, 'downscale');
+    const scaleMode: 'full' | 'downscale' = explicitDownscale && !explicitFull ? 'downscale' : 'full';
+
     const page = await browserManager.getActivePage(sid);
-    const current = await page.screenshot({ type: 'png' });
-    const baseline = fs.readFileSync(abs);
+    let baseline: Buffer;
+    let leftLabel: string;
+    let sourceDesc: string;
 
-    const result = (await page.evaluate(
-      `(async (aUrl, bUrl) => {
-        const load = (src) => new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = () => rej(new Error('image decode failed')); i.src = src; });
-        const A = await load(aUrl);
-        const B = await load(bUrl);
-        if (A.naturalWidth !== B.naturalWidth || A.naturalHeight !== B.naturalHeight) {
-          return { resized: { baseline: { w: A.naturalWidth, h: A.naturalHeight }, current: { w: B.naturalWidth, h: B.naturalHeight } }, diff: -1, total: 0, diffPng: null };
-        }
-        const w = A.naturalWidth, h = A.naturalHeight;
-        const c = document.createElement('canvas');
-        c.width = w; c.height = h;
-        const g = c.getContext('2d');
-        if (!g) throw new Error('canvas unavailable');
-        g.drawImage(A, 0, 0);
-        const da = g.getImageData(0, 0, w, h).data;
-        g.clearRect(0, 0, w, h);
-        g.drawImage(B, 0, 0);
-        const db = g.getImageData(0, 0, w, h).data;
-        const out = g.createImageData(w, h);
-        let diff = 0;
-        for (let i = 0; i < da.length; i += 4) {
-          const d = Math.abs(da[i] - db[i]) + Math.abs(da[i + 1] - db[i + 1]) + Math.abs(da[i + 2] - db[i + 2]);
-          if (d > 30) { diff += 1; out.data[i] = 255; out.data[i + 1] = 40; out.data[i + 2] = 40; out.data[i + 3] = 255; }
-          else { out.data[i] = da[i] >> 1; out.data[i + 1] = da[i + 1] >> 1; out.data[i + 2] = da[i + 2] >> 1; out.data[i + 3] = 255; }
-        }
-        g.putImageData(out, 0, 0);
-        return { resized: null, diff, total: w * h, diffPng: c.toDataURL('image/png') };
-      })('data:image/png;base64,${baseline.toString('base64')}', 'data:image/png;base64,${current.toString('base64')}')`,
-    )) as unknown as { resized: { baseline: { w: number; h: number }; current: { w: number; h: number } } | null; diff: number; total: number; diffPng: string | null };
-
-    browserManager.logAction('visual_diff', `${path.relative(root, abs)} — ${result.resized ? 'RESIZED' : `${result.diff}/${result.total} px differ`}`, sid);
-    if (result.resized) {
-      return { ok: true, isError: false, text: `Page size CHANGED since the baseline — baseline ${result.resized.baseline.w}×${result.resized.baseline.h}, current ${result.resized.current.w}×${result.resized.current.h}. Re-baseline if the new size is correct.` };
+    if (compareTabId) {
+      const refPage = await browserManager.getTabPage(compareTabId, sid);
+      const activeVp = page.viewportSize();
+      const refVp = refPage.viewportSize();
+      if (activeVp && (!refVp || refVp.width !== activeVp.width || refVp.height !== activeVp.height)) {
+        await refPage.setViewportSize(activeVp).catch(() => undefined);
+      }
+      await refPage.bringToFront().catch(() => undefined);
+      if (scrollY !== undefined) {
+        await settleScrollAt(refPage, scrollY, 120);
+      } else {
+        await refPage.evaluate('new Promise((r) => { let d = false; const f = () => { if (!d) { d = true; r(); } }; const t = setTimeout(f, 120); requestAnimationFrame(() => requestAnimationFrame(() => { clearTimeout(t); f(); })); })').catch(() => undefined);
+      }
+      baseline = await refPage.screenshot({ type: 'png' });
+      await page.bringToFront().catch(() => undefined);
+      if (scrollY !== undefined) {
+        await settleScrollAt(page, scrollY, 120);
+      }
+      leftLabel = `REFERENCE [${compareTabId}] ${refPage.url()}`;
+      sourceDesc = `tab ${compareTabId} (${refPage.url()})`;
+    } else {
+      const { root, abs } = resolveBridgePath(ctx, rel);
+      if (!fs.existsSync(abs)) {
+        return {
+          ok: false,
+          isError: true,
+          text: `Baseline "${rel}" does not exist in the workspace — save one first with browser_baseline.`,
+        };
+      }
+      if (scrollY !== undefined) await settleScrollAt(page, scrollY, 120);
+      baseline = fs.readFileSync(abs);
+      const displayRel = path.relative(root, abs).replace(/\\/g, '/');
+      leftLabel = `BASELINE ${displayRel}`;
+      sourceDesc = `baseline ${displayRel}`;
     }
-    const pct = result.total ? (result.diff / result.total) * 100 : 0;
-    const verdict = pct === 0 ? 'IDENTICAL — not a pixel differs.' : pct < 0.5 ? `Minor drift: ${result.diff} px (${pct.toFixed(3)}%).` : `CHANGED: ${result.diff} px (${pct.toFixed(2)}%) differ.`;
-    const images = result.diffPng
-      ? [{ mime: 'image/png', dataUrl: result.diffPng } as ToolImage]
+
+    const current = await page.screenshot({ type: 'png' });
+    const rightLabel = `CURRENT ${page.url()}`;
+    const result = await renderVisualDiffComposite({
+      hostPage: page,
+      baselinePng: baseline,
+      currentPng: current,
+      leftLabel,
+      rightLabel,
+      layout,
+      scaleMode,
+      maxRegions: num(args, 'maxRegions'),
+    });
+
+    const pct = result.totalPixels ? (result.diffPixels / result.totalPixels) * 100 : 0;
+    browserManager.logAction(
+      'visual_diff',
+      `${sourceDesc} [${layout}/${scaleMode} ${result.outputWidth}x${result.outputHeight}] — ${pct.toFixed(2)}% px diff, ${result.structuralSimilarityPct}% lum sim`,
+      sid,
+    );
+    const verdict =
+      pct === 0
+        ? 'IDENTICAL — not a pixel differs.'
+        : pct < 0.5
+          ? `Minor drift: ${result.diffPixels} px (${pct.toFixed(3)}%).`
+          : `CHANGED: ${result.diffPixels} px (${pct.toFixed(2)}%) differ.`;
+    const resizeNote = result.resized
+      ? ` Size mismatch: ref ${result.resized.baseline.w}×${result.resized.baseline.h} vs current ${result.resized.current.w}×${result.resized.current.h}.`
+      : '';
+    const regionNote = result.divergingRegions.length
+      ? ` Top diverging regions: ${result.divergingRegions.join(', ')}.`
+      : '';
+    const images = result.pngDataUrl
+      ? [{ mime: 'image/png', dataUrl: result.pngDataUrl } as ToolImage]
       : undefined;
     return {
       ok: true,
       isError: false,
-      text: `${verdict} Baseline: ${path.relative(root, abs).replace(/\\/g, '/')} vs current page ${page.url()}.${images ? ' The diff image rides inline (red = changed, dimmed = unchanged) — vision-capable models can see exactly what moved.' : ''}`,
+      text:
+        `${verdict} Structural luminance similarity: ${result.structuralSimilarityPct}%.${regionNote}${resizeNote} `
+        + `Output: ${result.layout} · scale=${result.scaleMode} (${result.outputWidth}×${result.outputHeight}). `
+        + `Compared ${sourceDesc} vs ${page.url()}${scrollY !== undefined ? ` at scrollY=${Math.round(scrollY)}px` : ''}.`,
       ...(images ? { images } : {}),
     };
   } catch (error) {
@@ -1889,44 +2033,47 @@ export async function browserFanOutTool(
   if (browserManager.isTakeover(sid)) return takeoverRefusal(sid);
   const tracker = browserManager.trackAgentAbort(sid, ctx.signal);
   try {
-    const urls = Array.isArray(args.urls) ? args.urls.filter((u): u is string => typeof u === 'string' && u.trim().length > 0).slice(0, 10) : [];
+    const urls = Array.isArray(args.urls) ? args.urls.filter((u): u is string => typeof u === 'string' && u.trim().length > 0) : [];
     const extract = str(args, 'extract');
     if (!urls.length || !extract) {
-      return { ok: false, isError: true, errorCode: 'schema_error', text: 'browser_fan_out needs "urls" (1-10) and "extract" (JS function string applied per tab).' };
+      return { ok: false, isError: true, errorCode: 'schema_error', text: 'browser_fan_out needs "urls" (non-empty array) and "extract" (JS function string applied per tab).' };
     }
+    const concurrencyArg = num(args, 'concurrency');
+    const concurrency = Math.max(1, Math.round(concurrencyArg ?? Math.min(urls.length, 5)));
     await browserManager.ensureContext(sid);
 
-    const results: Array<{ url: string; ok: boolean; data?: unknown; error?: string }> = [];
-    const tempPages: Array<Page> = [];
-    try {
-      await Promise.all(
-        urls.map(async (rawUrl) => {
-          let page: Page | null = null;
-          try {
-            const blocked = checkWebAccessUrl(rawUrl.trim(), ctx, 'agent__browser_fan_out');
-            if (blocked) {
-              results.push({ url: rawUrl, ok: false, error: blocked });
-              return;
-            }
-            const url = browserManager.assertUrl(rawUrl.trim(), true, sid);
-            page = await browserManager.openEphemeralPage(sid);
-            tempPages.push(page);
-            await raceWithAbort(page.goto(url.toString(), { waitUntil: 'domcontentloaded', timeout: 30_000 }), tracker.signal);
-            const value = await raceWithAbort(
-              page.evaluate(`(() => { const fn = ${extract}; return typeof fn === 'function' ? fn() : fn; })()`),
-              tracker.signal,
-            );
-            results.push({ url: url.toString(), ok: true, data: value });
-          } catch (err) {
-            results.push({ url: rawUrl, ok: false, error: err instanceof Error ? err.message : String(err) });
+    const indexedResults: Array<{ idx: number; url: string; ok: boolean; data?: unknown; error?: string }> = [];
+    let cursor = 0;
+    const runWorker = async () => {
+      while (cursor < urls.length && !tracker.signal.aborted) {
+        const idx = cursor++;
+        const rawUrl = urls[idx];
+        let page: Page | null = null;
+        try {
+          const blocked = checkWebAccessUrl(rawUrl.trim(), ctx, 'agent__browser_fan_out');
+          if (blocked) {
+            indexedResults.push({ idx, url: rawUrl, ok: false, error: blocked });
+            continue;
           }
-        }),
-      );
-    } finally {
-      for (const p of tempPages) await p.close().catch(() => undefined);
-    }
+          const url = browserManager.assertUrl(rawUrl.trim(), true, sid);
+          page = await browserManager.openEphemeralPage(sid);
+          await raceWithAbort(page.goto(url.toString(), { waitUntil: 'domcontentloaded', timeout: 30_000 }), tracker.signal);
+          const value = await raceWithAbort(
+            page.evaluate(`(() => { const fn = ${extract}; return typeof fn === 'function' ? fn() : fn; })()`),
+            tracker.signal,
+          );
+          indexedResults.push({ idx, url: url.toString(), ok: true, data: value });
+        } catch (err) {
+          indexedResults.push({ idx, url: rawUrl, ok: false, error: err instanceof Error ? err.message : String(err) });
+        } finally {
+          if (page) await page.close().catch(() => undefined);
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(concurrency, urls.length) }, () => runWorker()));
     if (tracker.signal.aborted && browserManager.isTakeover(sid)) return takeoverRefusal(sid);
-    results.sort((a, b) => urls.indexOf(a.url) - urls.indexOf(b.url));
+    indexedResults.sort((a, b) => a.idx - b.idx);
+    const results = indexedResults.map(({ idx: _idx, ...rest }) => rest);
 
     let savedNote = '';
     const rel = str(args, 'path');
@@ -1969,13 +2116,13 @@ export async function browserMarkTool(
       `(() => {
         const el = document.querySelector(${JSON.stringify(selector)});
         if (!el) return null;
-        el.dataset.morikoNote = ${JSON.stringify(note.slice(0, 300))};
+        el.dataset.morikoNote = ${JSON.stringify(note)};
         ${persistent ? `try {
           const key = 'moriko:notes:' + location.href;
           const list = JSON.parse(localStorage.getItem(key) || '[]');
           const filtered = list.filter((n) => n.sel !== ${JSON.stringify(selector)});
-          filtered.push({ sel: ${JSON.stringify(selector)}, note: ${JSON.stringify(note.slice(0, 300))}, ts: Date.now() });
-          localStorage.setItem(key, JSON.stringify(filtered.slice(-50)));
+          filtered.push({ sel: ${JSON.stringify(selector)}, note: ${JSON.stringify(note)}, ts: Date.now() });
+          localStorage.setItem(key, JSON.stringify(filtered));
         } catch { /* storage may be unavailable */ }` : ''}
         return { tag: el.tagName.toLowerCase(), id: el.id || undefined };
       })()`,
@@ -2070,7 +2217,8 @@ export async function browserReplayTool(
   try {
     const name = str(args, 'name');
     if (!name) return { ok: false, isError: true, errorCode: 'schema_error', text: 'browser_replay needs "name".' };
-    const speed = Math.max(0.1, Math.min(10, num(args, 'speed') ?? 1));
+    const rawSpeed = num(args, 'speed') ?? 1;
+    const speed = rawSpeed > 0 ? rawSpeed : 1;
     const steps = browserManager.loadMacro(name);
     if (!steps?.length) return { ok: false, isError: true, text: `No macro named "${name}" (~/.moriko/browser-macros/<name>.json) — record one first.` };
 
@@ -2080,7 +2228,7 @@ export async function browserReplayTool(
     for (const raw of steps) {
       if (tracker.signal.aborted) break;
       const step = raw as { type?: string; x?: number; y?: number; button?: string; text?: string; key?: string; deltaX?: number; deltaY?: number; dt?: number };
-      const wait = Math.min(1500, Math.max(0, step.dt ?? 0)) / speed;
+      const wait = Math.max(0, step.dt ?? 0) / speed;
       if (wait > 0) {
         await raceWithAbort(new Promise<void>((r) => setTimeout(r, wait)), tracker.signal);
       }
@@ -2259,16 +2407,16 @@ export async function browserSavePageTool(
             const tag = el.tagName.toLowerCase();
             if (/^(SCRIPT|STYLE|NAV|ASIDE|FOOTER|FORM)$/.test(el.tagName)) continue;
             if (/^H([1-6])$/.test(el.tagName)) {
-              parts.push({ t: 'h', level: Number(el.tagName[1]), text: el.textContent.trim().slice(0, 200) });
+              parts.push({ t: 'h', level: Number(el.tagName[1]), text: el.textContent.trim() });
             } else if (tag === 'p') {
               const txt = el.textContent.trim();
-              if (txt) parts.push({ t: 'p', text: txt.slice(0, 1000) });
+              if (txt) parts.push({ t: 'p', text: txt });
             } else if (tag === 'ul' || tag === 'ol') {
-              const items = Array.from(el.querySelectorAll(':scope > li')).map((li) => '- ' + li.textContent.trim().slice(0, 200));
+              const items = Array.from(el.querySelectorAll(':scope > li')).map((li) => '- ' + li.textContent.trim());
               if (items.length) parts.push({ t: 'list', text: items.join('\\n') });
             } else if (tag === 'blockquote' || tag === 'pre') {
               const txt = el.textContent.trim();
-              if (txt) parts.push({ t: 'code', text: txt.slice(0, 500) });
+              if (txt) parts.push({ t: 'code', text: txt });
             } else {
               walk(el);
             }
@@ -2304,62 +2452,87 @@ export async function browserSaveImagesTool(
   ctx: AgentToolContext,
 ): Promise<HarnessToolResult> {
   const sid = ctx.sessionId;
+  const tracker = browserManager.trackAgentAbort(sid, ctx.signal);
   try {
     const dir = str(args, 'dir');
     if (!dir) {
       return { ok: false, isError: true, errorCode: 'schema_error', text: 'browser_save_images needs "dir" — a workspace-relative directory (e.g. "assets/").' };
     }
     const minWidth = Math.max(0, num(args, 'minWidth') ?? 100);
-    const limit = Math.max(1, Math.min(100, num(args, 'limit') ?? 30));
+    const rawLimit = num(args, 'limit');
+    const limit = rawLimit === 0 ? 0 : Math.max(1, Math.round(rawLimit ?? 30));
+    const includeHidden = args.includeHidden !== false;
+    const samplePoints = num(args, 'samplePoints');
+    const minLuminance = num(args, 'minLuminance') ?? 40;
+    const sampleTarget = str(args, 'sampleTarget').trim();
+    const sampleOut = sanitizeFilename(str(args, 'sampleOut').trim() || 'point-cloud.json');
+    const explicitUrls = Array.isArray(args.urls)
+      ? args.urls.filter((u): u is string => typeof u === 'string' && u.trim().length > 0)
+      : [];
+
     const { root, abs: absDir } = resolveBridgePath(ctx, dir);
-    const page = await browserManager.getActivePage(sid);
-    const pageUrl = page.url();
-    const srcs = (await page.evaluate(
-      `(() => {
-        const out = [];
-        for (const img of document.querySelectorAll('img')) {
-          const src = img.currentSrc || img.src;
-          if (!src) continue;
-          // Report BOTH widths for debugging: naturalWidth (intrinsic) and
-          // the layout width. The Node side decides the filter.
-          const w = img.naturalWidth || img.width || 0;
-          out.push({ src: src.slice(0, 2000), naturalWidth: img.naturalWidth, layoutWidth: Math.round(img.getBoundingClientRect().width), w });
-          if (out.length >= ${limit}) break;
-        }
-        return { pageUrl: location.href, srcs: out };
-      })()`,
-    )) as unknown as { pageUrl: string; srcs: Array<{ src: string; naturalWidth: number; layoutWidth: number; w: number }> };
-    // Debug: report what the walker saw (naturalWidth vs layout width).
-    const seen = srcs.srcs.map((s) => `${s.src.split('/').pop()} natural=${s.naturalWidth} layout=${s.layoutWidth}`).join('; ');
-    const passing = srcs.srcs.filter((s) => s.naturalWidth >= minWidth);
-    if (!passing.length) {
-      return { ok: false, isError: true, text: `No images ≥${minWidth}px wide found on ${pageUrl}. Seen: ${seen || '(none)'}` };
+    const page = await resolveBrowserTabPage(args, sid);
+    const discovered = await raceWithAbort(discoverPageMediaAssets(page, limit, includeHidden), tracker.signal);
+    const pageUrl = discovered.pageUrl || page.url();
+
+    const candidates: Array<{ src: string; source: string; naturalWidth: number; layoutWidth: number }> = [
+      ...explicitUrls.map((src) => ({ src: src.trim(), source: 'explicit', naturalWidth: 0, layoutWidth: 0 })),
+      ...discovered.assets,
+    ];
+    const seenUrls = new Set<string>();
+    const filteredCandidates = candidates.filter((entry) => {
+      if (seenUrls.has(entry.src)) return false;
+      seenUrls.add(entry.src);
+      if (entry.source === 'img') return entry.naturalWidth >= minWidth;
+      return true;
+    });
+    const passing = limit > 0 ? filteredCandidates.slice(0, limit) : filteredCandidates;
+
+    const wantsCanvasSampleOnly = Boolean(samplePoints && samplePoints > 0 && (sampleTarget === 'canvas' || sampleTarget.startsWith('#') || sampleTarget.startsWith('.')));
+    if (!passing.length && !wantsCanvasSampleOnly) {
+      const seen = discovered.assets.map((s) => `${s.src.split('/').pop()} [${s.source} w=${s.naturalWidth}]`).join('; ');
+      return { ok: false, isError: true, text: `No matching images/assets (minWidth=${minWidth}px, includeHidden=${includeHidden}) found on ${pageUrl}. Seen: ${seen || '(none)'}` };
     }
+
     fs.mkdirSync(absDir, { recursive: true });
-    const saved: string[] = [];
+    const saved: Array<{ rel: string; filename: string; mime: string; buffer: Buffer; source: string }> = [];
     const errors: string[] = [];
     let index = 0;
     for (const entry of passing) {
       const src = entry.src;
       index += 1;
       try {
-        const abs = new URL(src, srcs.pageUrl).href;
+        const abs = new URL(src, pageUrl).href;
+        let buffer: Buffer;
+        let mime = 'image/png';
         if (/^https?:/i.test(abs)) {
           const blocked = checkWebAccessUrl(abs, ctx, 'agent__browser_save_images');
           if (blocked) {
             errors.push(`${src} (${blocked})`);
             continue;
           }
-        } else if (!/^data:/i.test(abs)) {
+          const response = await page.request.get(abs, {
+            headers: { Referer: pageUrl },
+            timeout: 15_000,
+          });
+          if (!response.ok()) {
+            errors.push(`${src} (HTTP ${response.status()})`);
+            continue;
+          }
+          buffer = await response.body();
+          mime = (response.headers()['content-type'] ?? mime).split(';')[0].trim().toLowerCase() || mime;
+        } else if (/^data:/i.test(abs)) {
+          const decoded = decodeDataUrl(abs);
+          if (!decoded) {
+            errors.push(`${src.slice(0, 60)} (invalid data URL)`);
+            continue;
+          }
+          buffer = decoded.bytes;
+          mime = decoded.mime;
+        } else {
           errors.push(`${src} (skipped: ${abs.split(':')[0]}: URL)`);
           continue;
         }
-        const response = await fetch(abs, { signal: AbortSignal.timeout(15_000) });
-        if (!response.ok) {
-          errors.push(`${src} (HTTP ${response.status})`);
-          continue;
-        }
-        const buffer = Buffer.from(await response.arrayBuffer());
         const urlPath = (() => {
           try {
             return new URL(abs).pathname;
@@ -2367,24 +2540,66 @@ export async function browserSaveImagesTool(
             return '';
           }
         })();
-        const ext = path.extname(urlPath) || '.png';
-        const base = sanitizeFilename(path.basename(urlPath, ext)) || `image-${index}`;
-        const filename = `${base}${ext}`;
+        const mimeExt = mime === 'image/webp' ? '.webp' : mime === 'image/jpeg' ? '.jpg' : mime === 'image/svg+xml' ? '.svg' : mime === 'image/gif' ? '.gif' : '.png';
+        const ext = path.extname(urlPath) || mimeExt;
+        const base = sanitizeFilename(path.basename(urlPath, ext)) || `asset-${index}`;
+        let filename = `${base}${ext}`;
+        if (saved.some((s) => s.filename === filename)) filename = `${base}-${index}${ext}`;
         const target = path.join(absDir, filename);
         fs.writeFileSync(target, buffer);
-        saved.push(`${path.relative(root, target)} (${buffer.length} bytes)`);
+        saved.push({ rel: path.relative(root, target).replace(/\\/g, '/'), filename, mime, buffer, source: entry.source });
       } catch (err) {
         errors.push(`${src} (${err instanceof Error ? err.message.slice(0, 80) : String(err)})`);
       }
     }
+
+    let pointCloudNote = '';
+    if (samplePoints && samplePoints > 0) {
+      let imageDataUrl: string | undefined;
+      let canvasSelector: string | undefined;
+      if (sampleTarget === 'canvas' || sampleTarget.startsWith('#') || sampleTarget.startsWith('.')) {
+        canvasSelector = sampleTarget === 'canvas' ? 'canvas' : sampleTarget;
+      } else if (saved.length > 0) {
+        const matched = sampleTarget
+          ? saved.find((s) => s.filename.toLowerCase().includes(sampleTarget.toLowerCase()) || s.rel.toLowerCase().includes(sampleTarget.toLowerCase()))
+          : saved[0];
+        if (matched) {
+          imageDataUrl = `data:${matched.mime};base64,${matched.buffer.toString('base64')}`;
+        } else {
+          canvasSelector = 'canvas';
+        }
+      } else {
+        canvasSelector = 'canvas';
+      }
+      const sampled = await raceWithAbort(
+        sampleLuminancePointCloud(page, {
+          imageDataUrl,
+          canvasSelector,
+          samplePoints,
+          minLuminance,
+          maxWidth: num(args, 'maxWidth'),
+        }),
+        tracker.signal,
+      );
+      const outFile = sampleOut.endsWith('.json') ? sampleOut : `${sampleOut}.json`;
+      const outAbs = path.join(absDir, outFile);
+      fs.writeFileSync(outAbs, JSON.stringify(sampled), 'utf8');
+      const outRel = path.relative(root, outAbs).replace(/\\/g, '/');
+      pointCloudNote = `\nSampled luminance point-cloud: **${outRel}** (${sampled.count} points from ${sampled.totalBrightPixels} bright pixels on ${sampled.width}×${sampled.height} grid; tuple format [nx, ny, lum, r, g, b]).`;
+    }
+
     const lines = [
-      `Saved ${saved.length} image(s) to ${dir} (workspace):`,
-      ...saved.map((s) => `  + ${s}`),
-      ...(errors.length ? ['', `Skipped/failed ${errors.length}:`, ...errors.slice(0, 8).map((e) => `  ! ${e}`)] : []),
+      `Saved ${saved.length} asset(s) to ${dir} (workspace):`,
+      ...saved.map((s) => `  + ${s.rel} [${s.source}] (${s.buffer.length} bytes)`),
+      ...(errors.length ? ['', `Skipped/failed ${errors.length}:`, ...errors.map((e) => `  ! ${e}`)] : []),
     ];
-    return { ok: saved.length > 0, isError: saved.length === 0, text: lines.join('\n') };
+    const ok = saved.length > 0 || Boolean(pointCloudNote);
+    return { ok, isError: !ok, text: `${lines.join('\n')}${pointCloudNote}` };
   } catch (error) {
+    if (tracker.signal.aborted && browserManager.isTakeover(sid)) return takeoverRefusal(sid);
     return { ok: false, isError: true, text: `browser_save_images failed: ${error instanceof Error ? error.message : String(error)}` };
+  } finally {
+    tracker.dispose();
   }
 }
 
@@ -2483,9 +2698,11 @@ export async function browserTableTool(
     const out = (await page.evaluate(
       `(() => {
         const table = document.querySelector(${JSON.stringify(selector)});
-        if (!table) return { error: 'no <table> found for ${selector.replace(/'/g, '')}' };
-        const rows = Array.from(table.querySelectorAll('tr')).slice(0, 500);
-        const grid = rows.map((tr) => Array.from(tr.querySelectorAll('th,td')).map((cell) => (cell.textContent || '').trim().slice(0, 200)));
+        if (!table) return { error: ${JSON.stringify(`no <table> found for ${selector}`)} };
+        const allRows = Array.from(table.querySelectorAll('tr'));
+        const maxRows = ${num(args, 'maxRows') !== undefined && num(args, 'maxRows')! > 0 ? Math.round(num(args, 'maxRows')!) : 0};
+        const rows = maxRows > 0 ? allRows.slice(0, maxRows + 1) : allRows;
+        const grid = rows.map((tr) => Array.from(tr.querySelectorAll('th,td')).map((cell) => (cell.textContent || '').trim()));
         const headers = grid.length ? grid[0] : [];
         const data = grid.slice(1).filter((r) => r.some(Boolean));
         return { headers, data, rowCount: data.length };
@@ -2557,7 +2774,9 @@ export async function browserCrawlTool(
           '(JS function string: (el) => ({...fields}) applied to each item element).',
       };
     }
-    const maxPages = Math.max(1, Math.min(50, num(args, 'maxPages') ?? 10));
+    const maxPages = Math.max(1, Math.round(num(args, 'maxPages') ?? 10));
+    const rawMaxItemsPerPage = num(args, 'maxItemsPerPage');
+    const maxItemsPerPage = rawMaxItemsPerPage !== undefined && rawMaxItemsPerPage > 0 ? Math.round(rawMaxItemsPerPage) : 0;
     const rel = str(args, 'path');
     const { abs } = rel ? resolveBridgePath(ctx, rel) : { abs: '' };
     const page = await browserManager.getActivePage(sid);
@@ -2573,7 +2792,8 @@ export async function browserCrawlTool(
       seenUrls.add(url);
 
       const elements = page.locator(itemSelector);
-      const count = Math.min(await elements.count(), 200);
+      const totalCount = await elements.count();
+      const count = maxItemsPerPage > 0 ? Math.min(totalCount, maxItemsPerPage) : totalCount;
       const pageItems: Array<Record<string, unknown>> = [];
       for (let i = 0; i < count; i += 1) {
         if (tracker.signal.aborted) break;

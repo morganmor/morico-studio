@@ -10,18 +10,10 @@ import { dropConnection, ensureConnection } from '../../mcp/manager.js';
 import { requestApproval } from '../permissions.js';
 import { defineTool } from './registry.js';
 import type { AgentToolContext, HarnessToolResult } from './shared.js';
-import { bool, str } from './shared.js';
+import { bool, str, toolErr as err, toolOk as ok } from './shared.js';
 
 
 const MCP_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$/;
-
-const ok = (text: string): HarnessToolResult => ({ ok: true, isError: false, text });
-const err = (text: string, errorCode = 'schema_error'): HarnessToolResult => ({
-  ok: false,
-  isError: true,
-  errorCode,
-  text,
-});
 
 
 function findServer(name: string): McpServerConfig | undefined {

@@ -90,7 +90,7 @@ export function readStoredWithMime(hash: string): { bytes: Buffer; mime: string 
   return { bytes, mime };
 }
 
-function decodeDataUrl(dataUrl: string): { mime: string; bytes: Buffer } | null {
+export function decodeDataUrl(dataUrl: string): { mime: string; bytes: Buffer } | null {
   const comma = dataUrl.indexOf(',');
   if (comma < 0 || !dataUrl.startsWith('data:')) return null;
   const header = dataUrl.slice(0, comma);

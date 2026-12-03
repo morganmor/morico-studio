@@ -47,14 +47,17 @@ import {
   ShieldAlert,
 } from './icons';
 
-import type { ConversationCompaction, Turn, TurnInjection, TurnSegment } from '../types';
+import type { Turn, TurnInjection, TurnSegment } from '../types';
 import type { AgentPermissionRequest } from '../types';
 import { attachmentRefUrl, openBrowserPanelOnce, renderableRefUrl } from '../lib/api';
 import { PermissionRejectPanel } from './PermissionRejectPanel';
 import { useChatController } from '../hooks/useChatController';
 import { useStore } from '../store/useStore';
 import { brandCatSvgUrl, brandLoadingSvgUrl, brandReasoningLoopSvg } from '../lib/brandAssets';
-import { diffStat, diffStatLabel, statFromEditArgs } from '../lib/diffStat';
+import { diffStat, diffStatLabel } from '../lib/diffStat';
+import { formatToolArgsForDisplay, formatToolDisplayName } from '../lib/toolDisplay';
+import { getToolSegmentMeta, resolveToolDisplayTarget } from '../lib/toolSegmentMeta';
+import { formatByteSize } from '../lib/uiHelpers';
 import { isGhostTurn, nextSegmentId, reasoningDisclosureOpen } from '../lib/turns';
 import { unemittedTurnSteers } from '../lib/compaction';
 import { flushUiStateBeacon, storage } from '../lib/storage';
@@ -117,8 +120,6 @@ const FINISH_NOTES: Record<string, string> = {
 interface ThreadProps {
   turns: Turn[];
   streaming: boolean;
-  
-  compaction?: ConversationCompaction;
   
   bottomPad?: number;
   onRegenerate: () => void;
@@ -387,7 +388,7 @@ export function threadStreamSignature(turns: Turn[]): string {
     .join('|');
 }
 
-export const Thread = memo(function Thread({ turns, streaming, compaction, bottomPad = 144, onRegenerate, onEditTurn, onRegenerateFrom, onBranchTurn, onDeleteTurn, onNavigationReady }: ThreadProps) {
+export const Thread = memo(function Thread({ turns, streaming, bottomPad = 144, onRegenerate, onEditTurn, onRegenerateFrom, onBranchTurn, onDeleteTurn, onNavigationReady }: ThreadProps) {
   const { continueChat, resumeCrashedRun } = useChatController();
 
   const [fullscreenVisual, setFullscreenVisual] = useState<VisualSpec | null>(null);
@@ -724,11 +725,7 @@ export const Thread = memo(function Thread({ turns, streaming, compaction, botto
   }, [deferredTurns]);
 
   
-  const compactionTwin = compaction
-    ? deferredTurns.some(
-        (turn) => turn.kind === 'compaction' && turn.content.trim() === compaction.summary.trim(),
-      )
-    : false;
+  // Compaction cards now render exclusively mid-session as `kind: 'compaction'` turns.
 
   const prevStreamingRef = useRef(streaming);
   useEffect(() => {
@@ -788,7 +785,6 @@ export const Thread = memo(function Thread({ turns, streaming, compaction, botto
             </div>
           </div>
         ) : null}
-        {compaction && !compactionTwin ? <CompactionBlock compaction={compaction} /> : null}
         {hiddenCount > 0 ? (
           <div style={{ display: 'flex', justifyContent: 'center' }}>
             <button
@@ -2419,7 +2415,7 @@ function CompactionHead({
 }: {
   title: string;
   sub: string;
-  meta?: { covered: number; replacedTokens: number; trigger: string };
+  meta?: { covered: number; replacedTokens: number; trigger: string; checkpointIndex?: number; nextCheckpoint?: number };
   live?: boolean;
   onCopy?: () => void;
   onDelete?: () => void;
@@ -2480,37 +2476,7 @@ function CompactionHead({
 }
 
 
-function CompactionPeek({
-  lead,
-  sections,
-  onOpen,
-  peekId,
-}: {
-  lead: string;
-  sections: { title: string; items: string[] }[];
-  onOpen: () => void;
-  peekId: string;
-}) {
-  return (
-    <div className="cp-peek" id={peekId} aria-hidden={undefined}>
-      <div className="cp-peek-in">
-        <div className="cp-peek-pad">
-          <button type="button" className="cp-lead" onClick={onOpen}>
-            {lead}
-          </button>
-          <div className="cp-toc">
-            {sections.map((section, index) => (
-              <span key={`${section.title}:${index}`} className="cp-toc-chip">
-                <span>{String(index + 1).padStart(SECTION_NUM_FILLER, '0')}</span>
-                {compactionPlain(section.title)}
-              </span>
-            ))}
-          </div>
-        </div>
-      </div>
-    </div>
-  );
-}
+// Top-of-thread CompactionPeek/CompactionBlock removed; CompactionCard is the single mid-session format.
 
 
 function CompactionSections({ sections, live }: { sections: { title: string; items: string[] }[]; live?: boolean }) {
@@ -2559,81 +2525,7 @@ function useCompactionSections(summary: string) {
 }
 
 
-function compactionLead(sections: { title: string; items: string[] }[], summary: string): string {
-  const first = sections[0]?.items[0];
-  if (first) return compactionPlain(first);
-  return compactionPlain(summary.split(/\r?\n/).find((line) => line.trim()) ?? '');
-}
 
-
-
-function CompactionBlock({ compaction }: { compaction: ConversationCompaction }) {
-  const [open, setOpen] = useState(false);
-  const [confirming, setConfirming] = useState(false);
-  const sections = useCompactionSections(compaction.summary);
-  const bodyId = useId();
-  const triggerLabel =
-    compaction.trigger === 'manual'
-      ? 'compacted manually'
-      : compaction.trigger === 'threshold'
-        ? 'auto: token threshold'
-        : 'auto: context limit';
-
-  const discard = () => {
-    const state = useStore.getState();
-    const conversation = state.activeConversation();
-    if (!conversation) return;
-    state.setCompaction(conversation.id, undefined);
-    setConfirming(false);
-  };
-
-  return (
-    <div className="cp-wrap" style={{ width: '100%' }} data-open={open} data-confirm={confirming}>
-      <CompactionMarker />
-      <article className="cp-card">
-        <CompactionHead
-          title="Compaction checkpoint"
-          sub={`Summary of previous context · ${compaction.coveredTurnIds.length} turn${compaction.coveredTurnIds.length === 1 ? '' : 's'} · ${triggerLabel}`}
-          meta={{ covered: compaction.coveredTurnIds.length, replacedTokens: 0, trigger: compaction.trigger }}
-          onCopy={() => {
-            void navigator.clipboard.writeText(compaction.summary).catch(() => {});
-          }}
-          onDelete={confirming ? discard : () => setConfirming(true)}
-          onDeleteLabel={confirming ? 'Discard checkpoint' : 'Discard checkpoint — covered turns return verbatim'}
-          open={open}
-          onToggle={() => setOpen((value) => !value)}
-          headerId={`${bodyId}-head`}
-          bodyId={`${bodyId}-body`}
-        />
-        {confirming ? (
-          <div className="cp-confirm" role="group" aria-label="Confirm discard">
-            <span>Discard this checkpoint? Covered turns return as verbatim context.</span>
-            <button type="button" className="btn xs danger" style={{ height: 24, fontSize: 11 }} onClick={discard}>
-              Discard
-            </button>
-            <button type="button" className="btn ghost xs" style={{ height: 24, fontSize: 11 }} onClick={() => setConfirming(false)}>
-              Keep
-            </button>
-          </div>
-        ) : null}
-        <CompactionPeek
-          lead={compactionLead(sections, compaction.summary)}
-          sections={sections}
-          onOpen={() => setOpen(true)}
-          peekId={`${bodyId}-peek`}
-        />
-        {}
-        <div className={cx('col', !open && 'shut')} aria-hidden={!open}>
-          <div className="col-in">
-            <div className="cp-body-in" id={`${bodyId}-body`}>
-              <CompactionSections sections={sections} />
-            </div>
-          </div>
-        </div>
-      </article>
-    </div>
-  );
-}
 
 
 const RUN_TOOL_VERB: Record<string, string> = {
@@ -2643,7 +2535,6 @@ const RUN_TOOL_VERB: Record<string, string> = {
   glob: 'Searching',
   grep: 'Searching',
   search: 'Searching',
-  interlinked: 'Mapping imports',
   write: 'Writing',
   run: 'Running',
   test_run: 'Running tests',
@@ -2664,18 +2555,8 @@ const RF_PEEK_TOP = 96;
 const RUN_EXEC_TOOLS = new Set(['run', 'git', 'test_run', 'typecheck', 'exec', 'bash', 'shell', 'terminal']);
 
 
-function runToolTarget(segment: Extract<TurnSegment, { type: 'tool' }>): string {
-  if (!segment.args) return '';
-  let args: Record<string, unknown>;
-  try {
-    args = JSON.parse(segment.args) as Record<string, unknown>;
-  } catch {
-    return '';
-  }
-  if (!args || typeof args !== 'object') return '';
-  const str = (key: string): string => (typeof args[key] === 'string' ? (args[key] as string).trim() : '');
-  return str('path') || str('target') || str('command') || str('pattern') || str('query') || str('url') || str('title') || str('from') || str('to') || str('prompt').slice(0, 60) || '';
-}
+const RUN_TAIL_STEP_LIMIT = 25;
+const RUN_RIBBON_CAP = 80;
 
 
 function CompactionStepRow({ segment }: { segment: Extract<TurnSegment, { type: 'compaction' }> }) {
@@ -2733,12 +2614,13 @@ function PendingToolRow({
   target?: string;
   bytes?: number;
 }) {
+  const displayName = formatToolDisplayName(name);
   return (
     <div className="call pending w-full">
       <Loader2 className="ic spin" aria-hidden="true" />
-      <span className="cn">{name}</span>
+      <span className="cn">{displayName}</span>
       {bytes !== undefined && bytes > 0 ? (
-        <span className="sz">{formatPayloadBytes(bytes)}</span>
+        <span className="sz">{formatByteSize(bytes)}</span>
       ) : null}
       <span className="tg">{target ? `'${target}'` : 'Preparing tool call…'}</span>
       <span className="tag pending-tag">calling</span>
@@ -2746,28 +2628,7 @@ function PendingToolRow({
   );
 }
 
-const PAYLOAD_ENCODER = new TextEncoder();
 
-
-function formatPayloadBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
-
-function toolPayloadBytes(segment: Extract<TurnSegment, { type: 'tool' }>): number {
-  if (segment.payloadBytes !== undefined) return segment.payloadBytes;
-  return segment.args ? PAYLOAD_ENCODER.encode(segment.args).length : 0;
-}
-
-
-function toolLineStat(segment: Extract<TurnSegment, { type: 'tool' }>): { added: number; removed: number } | null {
-  if (segment.ok === false) return null;
-  const fromDiff = segment.diffstat ?? (segment.diff ? diffStat(segment.diff) : null);
-  if (fromDiff && (fromDiff.added > 0 || fromDiff.removed > 0)) return fromDiff;
-  return statFromEditArgs(segment.toolName, segment.args) ?? fromDiff;
-}
 
 type PillRowish =
   | { kind: 'activity'; segment: Extract<TurnSegment, { type: 'tool' | 'reasoning' }> }
@@ -2806,7 +2667,7 @@ function buildPhases(activity: PillRowish[]): PillPhase[] {
 }
 
 
-function CallRow({
+const CallRow = memo(function CallRow({
   row,
   running,
   workspaceName,
@@ -2816,7 +2677,6 @@ function CallRow({
   workspaceName: string | null;
 }) {
   const [open, setOpen] = useState(false);
-  const activeId = useStore((state) => state.activeId);
   if (row.kind === 'steer') {
     return (
       <div className="call steer w-full">
@@ -2828,14 +2688,20 @@ function CallRow({
   }
   const segment = row.segment as Extract<TurnSegment, { type: 'tool' }>;
   const st = runToolStatus(segment, running);
-  const target = toolTarget(segment.toolName, segment.args, workspaceName);
-  
-  const stat = toolLineStat(segment);
+  const meta = getToolSegmentMeta(segment);
+  const target = resolveToolDisplayTarget(segment, workspaceName);
+  const stat = meta.lineStat;
+  const bytes = meta.payloadBytes;
   const hasBody = segment.args !== undefined || segment.summary !== undefined || segment.diff !== undefined;
   const progressLine = running && st === 'run' && segment.summary === undefined ? segment.progress : null;
   const StatusIcon = toolStatusIcon(segment.toolName);
+  const displayToolName = formatToolDisplayName(segment.toolName);
+  const displayArgs = segment.args ? formatToolArgsForDisplay(segment.args) : undefined;
   return (
-    <div className="w-full">
+    <div
+      className="w-full"
+      style={running ? undefined : { contentVisibility: 'auto', containIntrinsicSize: 'auto 34px' }}
+    >
       <button
         type="button"
         className={cx('call', `s-${st}`, hasBody && 'clickable', 'w-full')}
@@ -2850,11 +2716,8 @@ function CallRow({
         ) : (
           <StatusIcon className="ic" aria-hidden="true" />
         )}
-        <span className="cn">{segment.toolName}</span>
-        {(() => {
-          const bytes = toolPayloadBytes(segment);
-          return bytes > 0 ? <span className="sz">{formatPayloadBytes(bytes)}</span> : null;
-        })()}
+        <span className="cn">{displayToolName}</span>
+        {bytes > 0 ? <span className="sz">{formatByteSize(bytes)}</span> : null}
         <span className="tg">{target ? `'${target}'` : segment.serverName ?? ''}</span>
         {progressLine ? <span className="tag">{progressLine.slice(0, 60)}</span> : null}
         {stat && (stat.added > 0 || stat.removed > 0) ? (
@@ -2872,7 +2735,7 @@ function CallRow({
           style={{ marginTop: -2, marginBottom: 4, marginLeft: 24, fontSize: 10.5, fontFamily: 'var(--f-mono)', borderColor: 'rgb(var(--c-accent) / 0.4)', color: 'rgb(var(--c-accent))' }}
           onClick={(event) => {
             event.stopPropagation();
-            openBrowserPanelOnce(undefined, activeId ?? undefined);
+            openBrowserPanelOnce(undefined, useStore.getState().activeId ?? undefined);
           }}
         >
           ▶ Open Live Browser Panel
@@ -2882,9 +2745,9 @@ function CallRow({
         open={open}
         className="tc-panel"
       >
-        {segment.args ? (
+        {displayArgs ? (
           <p style={{ overflowWrap: 'break-word', fontFamily: 'var(--f-mono)', fontSize: 10.5, color: 'var(--faint)', maxHeight: 224, overflowY: 'auto', minWidth: 0, width: '100%', margin: 0 }}>
-            {segment.args.length > 300 ? `${segment.args.slice(0, 300)}...` : segment.args}
+            {displayArgs.length > 300 ? `${displayArgs.slice(0, 300)}...` : displayArgs}
           </p>
         ) : null}
         {segment.summary !== undefined ? (
@@ -2897,7 +2760,7 @@ function CallRow({
       </CollapsePanel>
     </div>
   );
-}
+});
 
 
 function RunAskBox({ request }: { request: AgentPermissionRequest }) {
@@ -2933,7 +2796,7 @@ function RunAskBox({ request }: { request: AgentPermissionRequest }) {
           <>
             <b>
               Moriko wants to{' '}
-              {request.command ? 'run a command' : request.paths.length ? 'access outside the workspace' : `use ${request.tool}`}
+              {request.command ? 'run a command' : request.paths.length ? 'access outside the workspace' : `use ${formatToolDisplayName(request.tool)}`}
             </b>
             {request.command ? (
               <code>{request.command}</code>
@@ -3077,10 +2940,14 @@ function RunPill({
   const waiting = Boolean(waitingPermission);
 
   {}
-  const toolRows = activity.filter((row) => row.kind === 'activity' && row.segment.type === 'tool') as Array<{
-    kind: 'activity';
-    segment: Extract<TurnSegment, { type: 'tool' }>;
-  }>;
+  const toolRows = useMemo(
+    () =>
+      activity.filter((row) => row.kind === 'activity' && row.segment.type === 'tool') as Array<{
+        kind: 'activity';
+        segment: Extract<TurnSegment, { type: 'tool' }>;
+      }>,
+    [activity],
+  );
   const callCount = toolRows.length;
   const added = toolRows.reduce((sum, row) => sum + (row.segment.diffstat?.added ?? 0), 0);
   const removed = toolRows.reduce((sum, row) => sum + (row.segment.diffstat?.removed ?? 0), 0);
@@ -3095,17 +2962,19 @@ function RunPill({
   const errCount = toolRows.filter((row) => row.segment.ok === false).length;
   const pendingHead = !currentTool && pendingTools.length > 0 ? pendingTools[pendingTools.length - 1] : null;
   const headWord = currentTool
-    ? (RUN_TOOL_VERB[currentTool.toolName] ?? currentTool.toolName)
+    ? (RUN_TOOL_VERB[currentTool.toolName] ?? formatToolDisplayName(currentTool.toolName))
     : pendingHead
       ? 'Calling'
       : (inFlightTool && running ? 'Calling' : word);
   const headTarget = currentTool
-    ? runToolTarget(currentTool)
+    ? getToolSegmentMeta(currentTool).runTarget
     : pendingHead
       ? (pendingTools.length > 1
-          ? pendingTools.map((tool) => tool.name).join(', ')
-          : (pendingHead.target ? `${pendingHead.name} · ${pendingHead.target}` : pendingHead.name))
-      : (inFlightTool && running ? inFlightTool.name : '');
+          ? pendingTools.map((tool) => formatToolDisplayName(tool.name)).join(', ')
+          : (pendingHead.target
+              ? `${formatToolDisplayName(pendingHead.name)} · ${pendingHead.target}`
+              : formatToolDisplayName(pendingHead.name)))
+      : (inFlightTool && running ? formatToolDisplayName(inFlightTool.name) : '');
   const durLabel = typeof processingMs === 'number' && processingMs >= 0
     ? `${(processingMs / 1000).toFixed(1)}s`
     : null;
@@ -3128,20 +2997,25 @@ function RunPill({
   const [filesOpen, setFilesOpen] = useState(false);
   const [filesHidden, setFilesHidden] = useState(0);
   
-  const runFiles = toolRows
-    .map((row) => {
-      const stat = toolLineStat(row.segment);
-      if (!stat || (!stat.added && !stat.removed)) return null;
-      const target = runToolTarget(row.segment);
-      if (!target) return null;
-      return {
-        key: row.segment.toolCallId ?? `f-${target}`,
-        path: target,
-        add: stat.added,
-        del: stat.removed,
-      };
-    })
-    .filter((file): file is NonNullable<typeof file> => file !== null);
+  const runFiles = useMemo(
+    () =>
+      toolRows
+        .map((row) => {
+          const meta = getToolSegmentMeta(row.segment);
+          const stat = meta.lineStat;
+          if (!stat || (!stat.added && !stat.removed)) return null;
+          const target = meta.runTarget;
+          if (!target) return null;
+          return {
+            key: row.segment.toolCallId ?? `f-${target}`,
+            path: target,
+            add: stat.added,
+            del: stat.removed,
+          };
+        })
+        .filter((file): file is NonNullable<typeof file> => file !== null),
+    [toolRows],
+  );
 
   useLayoutEffect(() => {
     if (filesOpen) {
@@ -3165,6 +3039,26 @@ function RunPill({
 
   
   const phases = useMemo(() => buildPhases(activity), [activity]);
+  const [showAllSteps, setShowAllSteps] = useState(false);
+  const { visiblePhases, hiddenStepCount } = useMemo(() => {
+    let totalItems = 0;
+    for (const phase of phases) totalItems += Math.max(1, phase.items.length);
+    if (showAllSteps || totalItems <= RUN_TAIL_STEP_LIMIT) {
+      return { visiblePhases: phases, hiddenStepCount: 0 };
+    }
+    let keptItems = 0;
+    let startIdx = phases.length - 1;
+    for (let i = phases.length - 1; i >= 0; i -= 1) {
+      keptItems += Math.max(1, phases[i].items.length);
+      startIdx = i;
+      if (keptItems >= RUN_TAIL_STEP_LIMIT) break;
+    }
+    let hidden = 0;
+    for (let i = 0; i < startIdx; i += 1) {
+      hidden += Math.max(1, phases[i].items.length);
+    }
+    return { visiblePhases: phases.slice(startIdx), hiddenStepCount: hidden };
+  }, [phases, showAllSteps]);
 
   
   const executingSegment = (() => {
@@ -3189,52 +3083,60 @@ function RunPill({
   {}
   
   type RibbonCell = { separator: true; key: string; label?: string } | { cell: React.ReactNode; key: string };
-  const ribbonCells: RibbonCell[] = activity.flatMap((row, index): RibbonCell[] => {
-    const key = `rc-${index}`;
-    if (row.kind === 'activity' && row.segment.type === 'tool') {
-      const st = waiting && row.segment.ok === undefined ? 'wait' : runToolStatus(row.segment, running);
-      const kindCls = RUN_WRITE_TOOLS.has(row.segment.toolName)
-        ? 'k-w'
-        : RUN_EXEC_TOOLS.has(row.segment.toolName)
-          ? 'k-x'
-          : 'k-r';
-      const fresh = running && st !== 'run' && st !== 'wait' ? ' fresh' : '';
-      return [{
-        cell: (
-          <Tip label={`${row.segment.toolName}${runToolTarget(row.segment) ? ` · ${runToolTarget(row.segment)}` : ''}`}>
-            <button
-              type="button"
-              tabIndex={-1}
-              className={cx('cell', kindCls, `s-${st}`, fresh)}
-              aria-label={`${row.segment.toolName} ${runToolTarget(row.segment)}`}
-            />
-          </Tip>
-        ),
-        key,
-      }];
-    }
-    if (row.kind === 'steer') {
-      return [{
-        cell: (
-          <Tip label={`Steer · ${row.segment.text.slice(0, 60)}`}>
-            <button type="button" tabIndex={-1} className="cell k-steer" aria-label="Steer" />
-          </Tip>
-        ),
-        key,
-      }];
-    }
-    if (row.kind === 'interm' || (row.kind === 'activity' && row.segment.type === 'reasoning')) {
-      const phaseText = row.segment.type === 'text' || row.segment.type === 'reasoning' ? row.segment.text : '';
-      let stepsAfter = 0;
-      for (let j = index + 1; j < activity.length; j++) {
-        const next = activity[j];
-        if (next.kind === 'interm' || (next.kind === 'activity' && next.segment.type === 'reasoning')) break;
-        stepsAfter++;
+  const { ribbonCells, hiddenRibbonCount } = useMemo(() => {
+    const startOffset = activity.length > RUN_RIBBON_CAP ? activity.length - RUN_RIBBON_CAP : 0;
+    const slice = startOffset > 0 ? activity.slice(startOffset) : activity;
+    const cells: RibbonCell[] = slice.flatMap((row, relIndex): RibbonCell[] => {
+      const index = startOffset + relIndex;
+      const key = `rc-${index}`;
+      if (row.kind === 'activity' && row.segment.type === 'tool') {
+        const st = waiting && row.segment.ok === undefined ? 'wait' : runToolStatus(row.segment, running);
+        const kindCls = RUN_WRITE_TOOLS.has(row.segment.toolName)
+          ? 'k-w'
+          : RUN_EXEC_TOOLS.has(row.segment.toolName)
+            ? 'k-x'
+            : 'k-r';
+        const fresh = running && st !== 'run' && st !== 'wait' ? ' fresh' : '';
+        const target = getToolSegmentMeta(row.segment).runTarget;
+        const displayName = formatToolDisplayName(row.segment.toolName);
+        return [{
+          cell: (
+            <Tip label={`${displayName}${target ? ` · ${target}` : ''}`}>
+              <button
+                type="button"
+                tabIndex={-1}
+                className={cx('cell', kindCls, `s-${st}`, fresh)}
+                aria-label={`${displayName} ${target}`}
+              />
+            </Tip>
+          ),
+          key,
+        }];
       }
-      return [{ separator: true, key, label: `${(phaseText || 'New phase').slice(0, 60)} · ${stepsAfter} step${stepsAfter === 1 ? '' : 's'}` }];
-    }
-    return [{ separator: true, key }];
-  });
+      if (row.kind === 'steer') {
+        return [{
+          cell: (
+            <Tip label={`Steer · ${row.segment.text.slice(0, 60)}`}>
+              <button type="button" tabIndex={-1} className="cell k-steer" aria-label="Steer" />
+            </Tip>
+          ),
+          key,
+        }];
+      }
+      if (row.kind === 'interm' || (row.kind === 'activity' && row.segment.type === 'reasoning')) {
+        const phaseText = row.segment.type === 'text' || row.segment.type === 'reasoning' ? row.segment.text : '';
+        let stepsAfter = 0;
+        for (let j = index + 1; j < activity.length; j++) {
+          const next = activity[j];
+          if (next.kind === 'interm' || (next.kind === 'activity' && next.segment.type === 'reasoning')) break;
+          stepsAfter++;
+        }
+        return [{ separator: true, key, label: `${(phaseText || 'New phase').slice(0, 60)} · ${stepsAfter} step${stepsAfter === 1 ? '' : 's'}` }];
+      }
+      return [{ separator: true, key }];
+    });
+    return { ribbonCells: cells, hiddenRibbonCount: startOffset };
+  }, [activity, waiting, running]);
 
 
 
@@ -3326,6 +3228,11 @@ function RunPill({
         {}
         {ribbonCells.length > 0 || running ? (
           <div className="ribbon">
+            {hiddenRibbonCount > 0 ? (
+              <span className="tag" style={{ fontSize: 10, padding: '0 5px', marginRight: 2 }} title={`${hiddenRibbonCount} earlier completed activity items folded`}>
+                +{hiddenRibbonCount}
+              </span>
+            ) : null}
             {ribbonCells.map((item, index) =>
               'separator' in item ? (
                 index > 0 ? (
@@ -3341,7 +3248,7 @@ function RunPill({
               <span
                 key={`rb-pend-${tool.index ?? index}-${tool.name}`}
                 className="cell pending"
-                aria-label={`Preparing ${tool.name}`}
+                aria-label={`Preparing ${formatToolDisplayName(tool.name)}`}
               />
             ))}
             {running ? <span className="cell head" aria-hidden="true" /> : null}
@@ -3373,7 +3280,31 @@ function RunPill({
                     
                     return (
                       <ol className="phases">
-                        {phases.map((phase) => (
+                        {hiddenStepCount > 0 ? (
+                          <li className="phs" style={{ padding: '4px 0' }}>
+                            <button
+                              type="button"
+                              className="btn ghost xs"
+                              onClick={() => setShowAllSteps(true)}
+                              style={{ fontSize: 11, width: '100%', justifyContent: 'center' }}
+                            >
+                              <ChevronUp className="ic" aria-hidden="true" />
+                              Show {hiddenStepCount} earlier completed step{hiddenStepCount === 1 ? '' : 's'}
+                            </button>
+                          </li>
+                        ) : showAllSteps && phases.length > RUN_TAIL_STEP_LIMIT ? (
+                          <li className="phs" style={{ padding: '4px 0' }}>
+                            <button
+                              type="button"
+                              className="btn ghost xs"
+                              onClick={() => setShowAllSteps(false)}
+                              style={{ fontSize: 11, width: '100%', justifyContent: 'center' }}
+                            >
+                              Fold earlier completed steps
+                            </button>
+                          </li>
+                        ) : null}
+                        {visiblePhases.map((phase) => (
                           <li key={phase.key} className="phs">
                             {phase.say ? (
                               phase.say.kind === 'text' ? (
@@ -3512,68 +3443,7 @@ function RunPill({
 }
 
 
-function toolTarget(toolName: string, argsJson: string | undefined, workspaceName: string | null): string | null {
-  if (!argsJson) return null;
-  let args: Record<string, unknown>;
-  try {
-    args = JSON.parse(argsJson) as Record<string, unknown>;
-  } catch {
-    return null;
-  }
-  if (!args || typeof args !== 'object') return null;
-  const str = (key: string): string => (typeof args[key] === 'string' ? (args[key] as string).trim() : '');
-  const path = str('path');
-  switch (toolName) {
-    case 'read_all':
-    case 'read_file':
-    case 'edit_file':
-    case 'write':
-    case 'overwrite':
-    case 'multi_edit':
-    case 'edit_lines':
-    case 'edit_between':
-    case 'insert_at_line':
-    case 'delete':
-    case 'download':
-    case 'vault_restore':
-      return path || null;
-    case 'rename':
-    case 'move':
-    case 'copy':
-      return str('to') || path || null;
-    case 'list':
-    case 'glob':
-      if (!path || path === '.' || path === './') return workspaceName ?? 'workspace root';
-      return path;
-    case 'grep':
-      return str('pattern') || null;
-    case 'run':
-    case 'git':
-      return str('command').split('\n')[0] || null;
-    case 'fetch':
-      return str('url') || null;
-    case 'websearch':
-      return str('query') || null;
-    case 'interlinked': {
-      const many = Array.isArray(args.targets)
-        ? args.targets.filter((entry): entry is string => typeof entry === 'string' && entry.trim().length > 0)
-        : [];
-      const all = [str('target'), ...many].filter((entry, index, list) => entry && list.indexOf(entry) === index);
-      if (all.length === 0) return workspaceName ?? 'workspace root';
-      return all.length === 1 ? all[0] : `${all[0]} +${all.length - 1}`;
-    }
-    case 'goal_create':
-      return str('title') || null;
-    case 'goal_update':
-      return str('goalId') ? `goal ${str('goalId')}` : null;
-    default: {
-      for (const value of Object.values(args)) {
-        if (typeof value === 'string' && value.trim()) return value.slice(0, 60);
-      }
-      return null;
-    }
-  }
-}
+
 
 
 function toolStatusIcon(toolName: string): typeof Check {
@@ -3605,8 +3475,6 @@ function toolStatusIcon(toolName: string): typeof Check {
     case 'find':
     case 'rg':
       return Search;
-    case 'interlinked':
-      return Waypoints;
     case 'run':
     case 'git':
     case 'exec':
@@ -3652,7 +3520,7 @@ function ToolCallCard({
   const workspaceName = workspace?.label ?? null;
   const hasBody = call.args !== undefined || call.summary !== undefined || call.diff !== undefined;
   const progressLine = runningNow && call.summary === undefined ? call.progress : null;
-  const target = toolTarget(call.toolName, call.args, workspaceName);
+  const target = resolveToolDisplayTarget(call, workspaceName);
 
   return (
     <div className="w-full">
@@ -3673,17 +3541,14 @@ function ToolCallCard({
           const StatusIcon = toolStatusIcon(call.toolName);
           return <StatusIcon className="ic" style={{ width: 14, height: 14, flexShrink: 0, color: 'rgb(var(--c-ok))' }} aria-hidden="true" />;
         })()}        <span style={{ minWidth: 0, flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-          {call.toolName}
+          {formatToolDisplayName(call.toolName)}
           <span style={{ color: 'var(--faint)' }}> · {target ? `'${target}'` : call.serverName}</span>
           {progressLine ? <span style={{ marginLeft: 8, fontSize: 10.5, color: 'var(--muted)' }}>{progressLine.slice(0, 80)}</span> : null}
         </span>
         {}
         {(() => {
           if (call.ok === false) return null;
-          const stat = call.diffstat ?? (call.diff ? diffStat(call.diff) : null);
-          const resolved = stat && (stat.added > 0 || stat.removed > 0)
-            ? stat
-            : statFromEditArgs(call.toolName, call.args) ?? stat;
+          const resolved = getToolSegmentMeta(call).lineStat;
           if (!resolved || (!resolved.added && !resolved.removed)) return null;
           return (
             <span style={{ marginLeft: 8, flexShrink: 0, fontFamily: 'var(--f-mono)', fontSize: 10.5, lineHeight: 1 }}>
@@ -3731,11 +3596,14 @@ function ToolCallCard({
         open={open}
         className="tc-panel"
       >
-        {call.args ? (
-          <p style={{ overflowWrap: 'break-word', fontFamily: 'var(--f-mono)', fontSize: 10.5, color: 'var(--faint)', maxHeight: 224, overflowY: 'auto', minWidth: 0, width: '100%', margin: 0 }}>
-            {call.args.length > 300 ? `${call.args.slice(0, 300)}…` : call.args}
-          </p>
-        ) : null}
+        {call.args ? (() => {
+          const displayCallArgs = formatToolArgsForDisplay(call.args);
+          return (
+            <p style={{ overflowWrap: 'break-word', fontFamily: 'var(--f-mono)', fontSize: 10.5, color: 'var(--faint)', maxHeight: 224, overflowY: 'auto', minWidth: 0, width: '100%', margin: 0 }}>
+              {displayCallArgs.length > 300 ? `${displayCallArgs.slice(0, 300)}…` : displayCallArgs}
+            </p>
+          );
+        })() : null}
         {call.summary !== undefined ? (
           <p className="inner-scroll" style={{ marginTop: 6, maxHeight: 224, minWidth: 0, overflowY: 'auto', whiteSpace: 'pre-wrap', fontSize: 12.5, color: 'var(--muted)', margin: 0 }}>
             {call.summary || '(empty result)'}
@@ -3901,16 +3769,27 @@ function CompactionCard({ turn, live, onDelete }: { turn: Turn; live: boolean; o
   const meta = turn.compactionMeta;
   const sections = useCompactionSections(turn.content);
   const bodyId = useId();
+  const cpIdx = meta?.checkpointIndex;
+  const nextCp = meta?.nextCheckpoint ?? (cpIdx !== undefined ? cpIdx + 1 : undefined);
+  const title = live
+    ? 'Compacting conversation…'
+    : cpIdx !== undefined && nextCp !== undefined
+      ? `Checkpoint ${cpIdx}.0 → ${nextCp}.0`
+      : 'Compaction checkpoint';
+  const sub = cpIdx !== undefined && nextCp !== undefined
+    ? `Summary ${cpIdx} · injected into Checkpoint ${nextCp}.0`
+    : 'Summary of previous context';
 
   return (
     <div className="cp-wrap" style={{ width: '100%' }} data-open={open}>
+      <CompactionMarker />
       <article className="cp-card" data-live={live || undefined}>
         <CompactionHead
-          title={live ? 'Compacting conversation…' : 'Compaction checkpoint'}
-          sub="Summary of previous context"
+          title={title}
+          sub={sub}
           meta={live || !meta ? undefined : meta}
           live={live}
-          onCopy={live ? undefined : () => {}}
+          onCopy={live ? undefined : () => { void navigator.clipboard.writeText(turn.content).catch(() => {}); }}
           onDelete={live ? undefined : onDelete}
           onDeleteLabel="Remove this checkpoint card"
           open={open}

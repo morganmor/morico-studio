@@ -51,7 +51,7 @@ function getLazyView(addonId: string, view: string): ComponentType<{ viewName?: 
   if (cached) return cached;
   const file = FALLBACK_VIEW[view] ?? view;
   const Lazy = lazy(() =>
-    import( `/api/addons/${addonId}/client/${file}.js?v=${v}`)
+    import(/* @vite-ignore */ `/api/addons/${addonId}/client/${file}.js?v=${v}`)
       .then((mod) => {
         const component = (mod.default ?? mod[view] ?? mod.RsatApp ?? mod.App) as ComponentType<{ viewName?: string }> | undefined;
         if (!component) throw new Error(`Module "${file}.js" has no default export.`);
@@ -59,7 +59,7 @@ function getLazyView(addonId: string, view: string): ComponentType<{ viewName?: 
       })
       .catch(async (error) => {
         if (file !== 'board') {
-          const mod = await import( `/api/addons/${addonId}/client/board.js?v=${v}`);
+          const mod = await import(/* @vite-ignore */ `/api/addons/${addonId}/client/board.js?v=${v}`);
           const component = (mod.default ?? mod.RsatApp) as ComponentType<{ viewName?: string }> | undefined;
           if (component) return { default: component };
         }

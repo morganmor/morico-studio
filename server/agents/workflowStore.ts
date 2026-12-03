@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 
 import { atomicWriteJson } from '../atomicWrite.js';
 import { workflowsFile } from '../paths.js';
+import { cleanText } from '../textUtil.js';
 import { AGENT_WORKFLOWS, type AgentWorkflow } from './workflows.js';
 
 
@@ -47,9 +48,6 @@ function persistUserRecords(records: UserWorkflowRecord[]): void {
   atomicWriteJson(workflowsFile, records);
 }
 
-function clean(value: unknown, max: number): string {
-  return typeof value === 'string' ? value.trim().slice(0, max) : '';
-}
 
 
 export function listStoredWorkflows(): StoredWorkflow[] {
@@ -75,8 +73,8 @@ export function listStoredWorkflows(): StoredWorkflow[] {
 
 
 export function upsertWorkflow(input: { id?: unknown; label?: unknown; hint?: unknown; content?: unknown }): StoredWorkflow {
-  const label = clean(input.label, MAX_LABEL);
-  const hint = clean(input.hint, MAX_HINT);
+  const label = cleanText(input.label, MAX_LABEL);
+  const hint = cleanText(input.hint, MAX_HINT);
   const content = typeof input.content === 'string' ? input.content.slice(0, MAX_CONTENT) : '';
   if (!label) throw new Error('A workflow needs a name.');
   if (!content.trim()) throw new Error('A workflow needs non-empty content.');

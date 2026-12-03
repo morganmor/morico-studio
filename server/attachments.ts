@@ -7,6 +7,7 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 
+import { decodeDataUrl } from './attachmentStore.js';
 import { ensureChatDirFor } from './conversationStore.js';
 import type { ChatMessage } from './contracts.js';
 
@@ -26,18 +27,6 @@ export interface StoredAttachment {
 }
 
 
-function decodeDataUrl(dataUrl: string): { buffer: Buffer; mime: string } {
-  const comma = dataUrl.indexOf(',');
-  if (comma < 0) throw new Error('Malformed data URL.');
-  const header = dataUrl.slice(0, comma);
-  const mime = /data:([^;,]+)/.exec(header)?.[1] || 'application/octet-stream';
-  const isBase64 = /;base64/i.test(header);
-  const body = dataUrl.slice(comma + 1);
-  return {
-    mime,
-    buffer: isBase64 ? Buffer.from(body, 'base64') : Buffer.from(decodeURIComponent(body), 'utf8'),
-  };
-}
 
 
 function contentFilename(name: string, sequence: number): string {
@@ -102,16 +91,14 @@ export function collectAttachmentInputs(messages: ChatMessage[]): Array<{
       if (part.type !== 'image_url' || typeof part.image_url?.url !== 'string') continue;
       const url = part.image_url.url;
       if (!url.startsWith('data:')) continue;
-      try {
-        const { mime } = decodeDataUrl(url);
-        inputs.push({
-          name: `attachment_${inputs.length + 1}`,
-          mime,
-          size: Buffer.byteLength(url),
-          dataUrl: url,
-        });
-      } catch {
-      }
+      const decoded = decodeDataUrl(url);
+      if (!decoded) continue;
+      inputs.push({
+        name: `attachment_${inputs.length + 1}`,
+        mime: decoded.mime,
+        size: Buffer.byteLength(url),
+        dataUrl: url,
+      });
     }
   }
   return inputs;
@@ -143,8 +130,10 @@ export async function persistAttachments(
         buffer = attachment.buffer;
       } else if (attachment.dataUrl) {
         const decoded = decodeDataUrl(attachment.dataUrl);
-        buffer = decoded.buffer;
-        mime = decoded.mime;
+        if (decoded) {
+          buffer = decoded.bytes;
+          mime = decoded.mime;
+        }
       }
       if (!buffer) continue;
       if (buffer.byteLength === 0) continue;

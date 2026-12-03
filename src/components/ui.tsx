@@ -57,7 +57,7 @@ export function LazyViewFallback({ label }: { label: string }) {
 }
 
 
-type RightDockMode = 'config' | 'tree' | 'addons' | 'diff';
+type RightDockMode = 'config' | 'tree' | 'addons' | 'diff' | 'review';
 
 export function RightDockSlot({
   mode,
@@ -66,11 +66,13 @@ export function RightDockSlot({
   mode: RightDockMode;
   onChange: (mode: RightDockMode) => void;
 }) {
-  const items: Array<{ key: RightDockMode; label: string }> = [
+  const pendingReviewCount = useStore((state) => state.pendingReviews.length);
+  const items: Array<{ key: RightDockMode; label: string; badge?: number }> = [
     { key: 'config', label: 'Configuration' },
     { key: 'tree', label: 'Project tree' },
     { key: 'addons', label: 'Addons' },
     { key: 'diff', label: 'Diff' },
+    { key: 'review', label: 'Review', badge: pendingReviewCount > 0 ? pendingReviewCount : undefined },
   ];
   const activeLabel = items.find((item) => item.key === mode)?.label ?? 'Sidebar';
   const [open, setOpen] = useState(false);
@@ -155,7 +157,12 @@ export function RightDockSlot({
                   style={{ minHeight: 32, fontSize: 12.5 }}
                 >
                   <Check className="ic mck" aria-hidden="true" />
-                  {item.label}
+                  <span style={{ flex: 1, textAlign: 'left' }}>{item.label}</span>
+                  {item.badge ? (
+                    <span className="badge" style={{ marginLeft: 6 }}>
+                      {item.badge}
+                    </span>
+                  ) : null}
                 </button>
               ))}
             </div>,

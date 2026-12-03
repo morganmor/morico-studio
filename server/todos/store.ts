@@ -5,6 +5,7 @@ import path from 'node:path';
 import { atomicWriteJson } from '../atomicWrite.js';
 import { chatDirFor } from '../conversationStore.js';
 import { detachedTodosDir } from '../paths.js';
+import { cleanText, safeSession } from '../textUtil.js';
 
 
 
@@ -37,9 +38,6 @@ const MAX_TODOS = 200;
 
 const store = new Map<string, Todo[]>();
 
-function safeSession(sessionId: string): string {
-  return sessionId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80) || 'default';
-}
 
 function todosFileFor(sessionId: string): string {
   const chatDir = chatDirFor(sessionId);
@@ -47,9 +45,6 @@ function todosFileFor(sessionId: string): string {
   return path.join(detachedTodosDir, `${safeSession(sessionId)}.json`);
 }
 
-function cleanText(value: unknown, max: number): string {
-  return typeof value === 'string' ? value.trim().slice(0, max) : '';
-}
 
 function normalizePriority(value: unknown): TodoPriority {
   if (value === 'low' || value === 'medium' || value === 'high') return value;

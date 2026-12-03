@@ -8,6 +8,7 @@ import { resolveSteerPartRefs } from '../attachmentStore.js';
 import { drainSteers, steerTextOf, steersToUserParts } from '../steer.js';
 import { drainInjections, injectionText } from '../addons/inject.js';
 import {
+  concludeStreamIntercept,
   createReasoningBlockEmitter,
   createThinkingScrubState,
   flushThinkingScrub,
@@ -20,14 +21,20 @@ import {
 } from '../reasoning.js';
 import {
   createLoopGuard,
+  createTurnCompletionGate,
   executeCalls,
   prepareTools,
-  repairPartialJson,
   toolCallSignature,
   wrapUpInstruction,
+  type CatalogueTool,
   type LoopStopReason,
   type PreparedTools,
 } from '../mcp/loop.js';
+import {
+  extractPrimaryToolError,
+  orderToolJsonString,
+  sanitizeToolArgsForModelHistory,
+} from '../../shared/toolWire.js';
 import { createContextMeter, createTurnUsageAccumulator, type ContextMeter, type RoundUsageInput } from '../mcp/contextMeter.js';
 import { buildSystemInstruction, splitContentBlocks } from './openai.js';
 import { gateToolImages, imageCapableFor, separateImageParts, separateVideoParts, IMAGE_OMITTED_NOTE, VIDEO_OMITTED_NOTE } from './visionGate.js';
@@ -74,16 +81,28 @@ function mistralWireMessage(
     (Array.isArray(content) && content.length === 0)
       ? ''
       : content;
+  const normalizedRest = rest.tool_calls?.length
+    ? {
+        ...rest,
+        tool_calls: rest.tool_calls.map((call) => ({
+          ...call,
+          function: {
+            ...call.function,
+            arguments: orderToolJsonString(call.function.arguments || '{}'),
+          },
+        })),
+      }
+    : rest;
 
   if (message.role === 'assistant' && typeof safeContent === 'string') {
     const reasoning = typeof reasoningContent === 'string' ? reasoningContent : '';
     if (thinking || (canReason && reasoning.trim() !== '')) {
-      return { ...rest, content: toMistralChunks(safeContent || null, reasoning) ?? safeContent };
+      return { ...normalizedRest, content: toMistralChunks(safeContent || null, reasoning) ?? safeContent };
     }
-    return { ...rest, content: safeContent };
+    return { ...normalizedRest, content: safeContent };
   }
 
-  return { ...rest, content: safeContent };
+  return { ...normalizedRest, content: safeContent };
 }
 
 
@@ -109,16 +128,20 @@ export async function streamMistral(
     replayReasoning: thinking || canReason,
     contextLimit: params.contextLimit,
   });
-  const prepared: PreparedTools = await prepareTools(settings, (tools) =>
+  const buildMistralTools = (tools: CatalogueTool[]) =>
     tools.map((tool) => ({
       type: 'function',
       function: {
         name: tool.wireName,
         description: tool.description ?? '',
         parameters: tool.inputSchema ?? { type: 'object', properties: {} },
+        ...(tool.strict ? { strict: true } : {}),
       },
-    })),
-  );
+    }));
+  let strictActive = params.strictTools === true;
+  let prepared: PreparedTools = await prepareTools(settings, buildMistralTools, {
+    strictTools: strictActive,
+  });
 
   const imageCapable = await imageCapableFor(params.model, params.providerId, params.capability);
   const videoCapable = params.capability?.videoIn === true;
@@ -159,7 +182,12 @@ export async function streamMistral(
     ...messages.map(toWireMessage),
   ];
   
-  const reasoningBlocks = createReasoningBlockEmitter(onEvent);
+  let activeStreamIdle: { abort: (reason?: unknown) => void } | null = null;
+  const reasoningBlocks = createReasoningBlockEmitter(onEvent, {
+    onViolation: () => {
+      activeStreamIdle?.abort();
+    },
+  }, params.sessionId);
 
   const guard = createLoopGuard(params.contextLimit, params.compactGuard);
   let forcedStop: LoopStopReason | null = null;
@@ -187,6 +215,12 @@ export async function streamMistral(
     continueSeized: params.settings.trust?.continueSeized === true,
     lastReasoning: '',
   };
+  const completionGate = createTurnCompletionGate({
+    enabled:
+      params.reviewGateEnabled ??
+      Boolean(params.sessionId && settings.agentMode === true && !frozen && (settings.enforcement?.level ?? 0) < 2),
+    sessionId: params.sessionId,
+  });
 
   for (let iteration = 0; ; iteration += 1) {
     if (signal?.aborted) {
@@ -196,6 +230,7 @@ export async function streamMistral(
       return;
     }
     const streamIdle = idle(signal, STREAM_IDLE_MS, 'STREAM_IDLE');
+    activeStreamIdle = streamIdle;
     try {
     const useTools = prepared.count > 0 && !forcedStop;
     const body: Record<string, unknown> = {
@@ -224,17 +259,37 @@ export async function streamMistral(
     }
 
 
-    const response = await fetch(`${baseUrl.replace(/\/+$/, '')}/chat/completions`, {
+    const endpointUrl = `${baseUrl.replace(/\/+$/, '')}/chat/completions`;
+    const reqHeaders = {
+      'Content-Type': 'application/json',
+      'HTTP-Referer': 'http://localhost',
+      'X-Title': 'Moriko Studio',
+      ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+    };
+
+    let response = await fetch(endpointUrl, {
       method: 'POST',
       signal: streamIdle.signal,
-      headers: {
-        'Content-Type': 'application/json',
-        'HTTP-Referer': 'http://localhost',
-        'X-Title': 'Moriko Studio',
-        ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
-      },
+      headers: reqHeaders,
       body: JSON.stringify(body),
     });
+
+    if (!response.ok && strictActive && useTools && (response.status === 400 || response.status === 422)) {
+      const detail = await response.text().catch(() => '');
+      if (/strict|additionalproperties|additional_properties|structured_outputs|json_schema/i.test(detail)) {
+        strictActive = false;
+        prepared = await prepareTools(settings, buildMistralTools, { strictTools: false });
+        body.tools = prepared.defs;
+        response = await fetch(endpointUrl, {
+          method: 'POST',
+          signal: streamIdle.signal,
+          headers: reqHeaders,
+          body: JSON.stringify(body),
+        });
+      } else {
+        await assertOk(new Response(detail, { status: response.status }), 'Mistral');
+      }
+    }
 
     await assertOk(response, 'Mistral');
     if (!response.body) throw new Error('Mistral returned an empty stream.');
@@ -341,6 +396,7 @@ export async function streamMistral(
         buildTracker.maybeEmit(onEvent, isFirst);
       }
       if (choice?.finish_reason) finishReason = choice.finish_reason;
+      if (reasoningBlocks.violation) break;
 
       if (chunk.usage) {
         sawUsage = {
@@ -360,6 +416,21 @@ export async function streamMistral(
       onEvent({ type: 'text', delta: contentTail });
     }
     reasoningBlocks.end();
+    const intercepted = reasoningBlocks.violation;
+    if (intercepted) {
+      meter.flush(onEvent);
+      flushUsage();
+      concludeStreamIntercept({
+        onEvent,
+        sessionId: params.sessionId,
+        violation: intercepted,
+        snapshot: reasoningBlocks.lastBlockText || intercepted.snippet,
+        onViolation: (snapshot) => {
+          freeze.lastReasoning = snapshot;
+        },
+      });
+      return;
+    }
     for (const [callIndex, scrub] of argsScrub) {
       const tail = flushThinkingScrub(scrub);
       if (!tail) continue;
@@ -384,6 +455,48 @@ export async function streamMistral(
     const wantsTools = finishReason === 'tool_calls' || pendingCalls.length > 0;
 
     if (!wantsTools || !useTools) {
+      const gateBlock = !wantsTools && useTools && !signal?.aborted ? completionGate.evaluateStop(finishReason) : null;
+      if (gateBlock) {
+        if (sawUsage) {
+          guard.record([`__turn_gate__:${gateBlock.reason}`], sawUsage, 0);
+          meter.recordUsage(sawUsage);
+          usageAcc.record(sawUsage);
+          onEvent({ type: 'context_telemetry', ...guard.telemetry() });
+        } else {
+          guard.record([`__turn_gate__:${gateBlock.reason}`], undefined, 0);
+        }
+        const assistantReasoning = turnReasoning.trim();
+        meter.advanceRound({ keepReasoning: Boolean((thinking || assistantReasoning !== '') && turnReasoning) });
+        convo.push({
+          role: 'assistant',
+          content:
+            thinking || assistantReasoning !== ''
+              ? toMistralChunks(text || null, turnReasoning || null) ?? (text || '')
+              : text || '',
+        });
+        meter.addInputChars(gateBlock.prompt.length);
+        convo.push({ role: 'user', content: gateBlock.prompt });
+        forcedStop = guard.stopReason();
+        if (forcedStop === 'compact') {
+          const telemetry = guard.telemetry();
+          onEvent({
+            type: 'context_compaction_request',
+            liveContextTokens: telemetry.liveContextTokens,
+            contextLimit: telemetry.contextLimit,
+            trigger: 'context-limit',
+          });
+          forcedStop = null;
+          flushUsage();
+          meter.flush(onEvent);
+          onEvent({ type: 'done', finishReason: 'context_compaction' });
+          return;
+        }
+        if (forcedStop) {
+          convo.push({ role: 'user', content: wrapUpInstruction(forcedStop) });
+        }
+        meter.flush(onEvent);
+        continue;
+      }
       if (sawUsage) {
         guard.record([], sawUsage, 0);
         meter.recordUsage(sawUsage);
@@ -397,44 +510,29 @@ export async function streamMistral(
     }
 
     
-    const wireSafeArguments = (raw: string): string => {
-      const trimmed = raw.trim();
-      if (!trimmed || trimmed === '{}') return '{}';
-      try {
-        JSON.parse(trimmed);
-        return trimmed;
-      } catch {
-        const repaired = repairPartialJson(trimmed);
-        return repaired ? JSON.stringify(repaired) : '{}';
-      }
-    };
-
     const toolRequests = pendingCalls.map((call, index) => {
       if (!call.id) call.id = mistralToolCallId(iteration, index);
       return {
         id: call.id,
-        type: 'function',
-        function: { name: call.name, arguments: wireSafeArguments(call.arguments) },
-      } as const;
+        name: call.name,
+        rawArgs: call.arguments.trim() || '{}',
+      };
     });
-    meter.addCompletionToolChars(
-      toolRequests.reduce((sum, call) => sum + call.function.name.length + call.function.arguments.length, 0),
-    );
     if (sawUsage) {
       meter.recordUsage(sawUsage);
       usageAcc.record(sawUsage);
     }
     const assistantReasoning = turnReasoning.trim();
     meter.advanceRound({ keepReasoning: Boolean((thinking || assistantReasoning !== '') && turnReasoning) });
-    
-    convo.push({
+
+    const assistantEntry: Record<string, unknown> = {
       role: 'assistant',
       content:
         thinking || assistantReasoning !== ''
           ? toMistralChunks(text || null, turnReasoning || null) ?? (text || '')
           : text || '',
-      ...(toolRequests.length > 0 ? { tool_calls: toolRequests } : {}),
-    });
+    };
+    convo.push(assistantEntry);
 
     if (signal?.aborted) {
       meter.flush(onEvent);
@@ -466,8 +564,8 @@ export async function streamMistral(
     const executed = await executeCalls(
       toolRequests.map((call) => ({
         id: call.id,
-        wireName: call.function.name,
-        rawArgs: call.function.arguments,
+        wireName: call.name,
+        rawArgs: call.rawArgs,
       })),
       prepared.byName,
       signal,
@@ -485,6 +583,35 @@ export async function streamMistral(
       params.settings.trust?.level,
       freeze,
     );
+
+    const outcomeById = new Map<string, { ok: boolean; errorCode?: string }>();
+    for (const output of executed.followUp) {
+      outcomeById.set(String(output.id), {
+        ok: output.ok !== false,
+        errorCode: output.errorCode as string | undefined,
+      });
+    }
+    const sanitizedToolCalls = toolRequests.map((call) => {
+      const outcome = outcomeById.get(call.id);
+      return {
+        id: call.id,
+        type: 'function' as const,
+        function: {
+          name: call.name,
+          arguments: sanitizeToolArgsForModelHistory(call.rawArgs, outcome?.ok, outcome?.errorCode),
+        },
+      };
+    });
+    if (sanitizedToolCalls.length > 0) {
+      assistantEntry.tool_calls = sanitizedToolCalls;
+    }
+    meter.addCompletionToolChars(
+      sanitizedToolCalls.reduce(
+        (sum, call) => sum + call.function.name.length + call.function.arguments.length,
+        0,
+      ),
+    );
+
     for (const event of executed.events) {
       if (event.__streamed) continue;
       onEvent(event as Parameters<StreamHandler>[0]);
@@ -515,10 +642,9 @@ export async function streamMistral(
       }
     }
 
+    completionGate.observeFollowUp(executed.followUp);
     guard.record(
-      toolRequests.map((call) =>
-        toolCallSignature(call.function.name as string, call.function.arguments as string),
-      ),
+      toolRequests.map((call) => toolCallSignature(call.name, call.rawArgs)),
       sawUsage,
       0,
       executed.followUp.map((output) => ({
@@ -526,9 +652,13 @@ export async function streamMistral(
         errorCode: output.errorCode as string | undefined,
       })),
     );
-    meter.addToolChars(
-      executed.followUp.reduce((sum, output) => sum + String(output.text ?? '').length, 0),
+
+    const modelToolTexts = executed.followUp.map((output) =>
+      output.ok === false
+        ? extractPrimaryToolError(output.text as string, output.errorCode as string | undefined)
+        : (output.text as string),
     );
+    meter.addToolChars(modelToolTexts.reduce((sum, item) => sum + item.length, 0));
     forcedStop = guard.stopReason();
 
     {
@@ -547,13 +677,14 @@ export async function streamMistral(
       }
     }
 
-    for (const output of executed.followUp) {
+    for (let idx = 0; idx < executed.followUp.length; idx += 1) {
+      const output = executed.followUp[idx]!;
       const gated = gateToolImages(
         output.images as Array<{ mime: string; dataUrl: string }> | undefined,
         imageCapable,
       );
       const images = gated.images;
-      const text0 = output.text as string;
+      const text0 = modelToolTexts[idx] ?? '';
       const text = gated.omitted > 0 ? `${text0}\n\n${IMAGE_OMITTED_NOTE.repeat(gated.omitted)}` : text0;
       convo.push(
         images?.length
@@ -579,10 +710,27 @@ export async function streamMistral(
       return;
     }
     } catch (error) {
+      const intercepted = reasoningBlocks.violation;
+      if (intercepted) {
+        reasoningBlocks.end();
+        meter.flush(onEvent);
+        flushUsage();
+        concludeStreamIntercept({
+          onEvent,
+          sessionId: params.sessionId,
+          violation: intercepted,
+          snapshot: reasoningBlocks.lastBlockText || intercepted.snippet,
+          onViolation: (snapshot) => {
+            freeze.lastReasoning = snapshot;
+          },
+        });
+        return;
+      }
       meter.flush(onEvent);
       flushUsage();
       throw error;
     } finally {
+      activeStreamIdle = null;
       streamIdle.clear();
     }
   }

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { FlipHorizontal, FlipVertical, RotateCcw, RotateCw } from './icons';
 
 import { MAX_REFERENCE_BYTES, encodeWithinLimit } from '../lib/imageEdit';
+import { clamp } from '../lib/uiHelpers';
 import { useStore } from '../store/useStore';
 import { Modal, cx } from './ui';
 
@@ -31,9 +32,6 @@ const MIN_SIZE = 0.04;
 const OUT_MIN = 64;
 const OUT_MAX = 4096;
 
-function clamp(value: number, min: number, max: number): number {
-  return Math.min(max, Math.max(min, value));
-}
 
 function ratioNumber(ratio: Ratio): number | null {
   if (ratio === 'free') return null;

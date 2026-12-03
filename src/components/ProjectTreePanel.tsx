@@ -14,6 +14,7 @@ import {
 
 import { useStore } from '../store/useStore';
 import { streamTreeEvents } from '../lib/api';
+import { formatByteSize as formatSize } from '../lib/uiHelpers';
 import type { TreeNodeInfo } from '../types';
 import { CollapseSection, RightDockCloseButton, RightDockSlot, cx } from './ui';
 
@@ -50,13 +51,6 @@ function flatten(root: TreeNodeInfo, expanded: Set<string>, filter: string): Fla
   visit(root, 0);
   return rows;
 }
-
-function formatSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
 
 
 function useTreeLive(workspaceId: string | null, active: boolean): void {

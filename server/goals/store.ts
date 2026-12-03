@@ -5,6 +5,7 @@ import path from 'node:path';
 import { atomicWriteJson } from '../atomicWrite.js';
 import { chatDirFor } from '../conversationStore.js';
 import { appDataDir, detachedGoalsDir } from '../paths.js';
+import { cleanText, safeSession } from '../textUtil.js';
 
 
 
@@ -58,9 +59,6 @@ const LEGACY_GOALS_FILE = path.join(appDataDir, 'goals.json');
 const store = new Map<string, Goal[]>();
 let legacySplit = false;
 
-function safeSession(sessionId: string): string {
-  return sessionId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80) || 'default';
-}
 
 
 function goalsFileFor(sessionId: string): string {
@@ -125,9 +123,6 @@ function persistSession(sessionId: string): void {
   }
 }
 
-function cleanText(value: unknown, max: number): string {
-  return typeof value === 'string' ? value.trim().slice(0, max) : '';
-}
 
 export function listGoals(sessionId: string): Goal[] {
   return [...loadSession(sessionId)];

@@ -44,8 +44,8 @@ export async function writeTool(args: Record<string, unknown>, ctx: AgentToolCon
       ok: true,
       isError: false,
       text:
-        `dryRun -- NO changes written. Creating ${relative} ` +
-        `(${Buffer.byteLength(finalContent, 'utf8')} bytes) would succeed — call write again with dryRun: false to apply.` +
+        `dry_run -- NO changes written. Creating ${relative} ` +
+        `(${Buffer.byteLength(finalContent, 'utf8')} bytes) would succeed — call write again with dry_run: false to apply.` +
         healNote,
       diff: buildUnifiedDiff('', finalContent, relative),
       diffstat: diffStatFromOps('', finalContent),

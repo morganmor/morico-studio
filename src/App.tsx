@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, lazy, Suspen
 import { AgentPermissionDialog } from './components/AgentPermissionDialog';
 import { AgentAskUserDialog } from './components/AgentAskUserDialog';
 import { AgentOperatorGateDialog } from './components/AgentOperatorGateDialog';
+import { AgentReviewWindow } from './components/ReviewPanel';
 import { CheckpointRail } from './components/CheckpointRail';
 import { Composer } from './components/Composer';
 import { AddonWidgetHost } from './components/AddonWidgetHost';
@@ -53,6 +54,9 @@ const LazyProjectTreePanel = lazy(() =>
 );
 const LazyDiffPanel = lazy(() =>
   import('./components/DiffPanel').then((m) => ({ default: m.DiffPanel })),
+);
+const LazyReviewDockPanel = lazy(() =>
+  import('./components/ReviewPanel').then((m) => ({ default: m.ReviewDockPanel })),
 );
 const LazyAddonViewHost = lazy(() =>
   import('./components/AddonViewHost').then((m) => ({ default: m.AddonViewHost })),
@@ -1014,6 +1018,8 @@ export default function App() {
                   <LazyAddonDockShortcut />
                 ) : rightPanelMode === 'diff' ? (
                   <LazyDiffPanel />
+                ) : rightPanelMode === 'review' ? (
+                  <LazyReviewDockPanel />
                 ) : (
                   <LazySettingsPanel
                     onOpenProviders={() => setProvidersOpen(true)}
@@ -1081,7 +1087,6 @@ export default function App() {
                 <Thread
                   turns={turns}
                   streaming={streaming}
-                  compaction={activeConversation?.compaction}
                   bottomPad={THREAD_BOTTOM_PAD}
                   onRegenerate={regenerate}
                   onEditTurn={handleEditTurn}
@@ -1207,6 +1212,8 @@ export default function App() {
                   <LazyAddonDockShortcut />
                 ) : rightPanelMode === 'diff' ? (
                   <LazyDiffPanel width={dockWidth} />
+                ) : rightPanelMode === 'review' ? (
+                  <LazyReviewDockPanel width={dockWidth} />
                 ) : (
                   <LazySettingsPanel
                     width={dockWidth}
@@ -1268,6 +1275,7 @@ export default function App() {
       <AgentPermissionDialog />
       <AgentAskUserDialog />
       <AgentOperatorGateDialog />
+      <AgentReviewWindow />
       <AddonNotificationHost />
       {}
       <AddonWidgetHost site="floating" streaming={streaming} />

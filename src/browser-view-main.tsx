@@ -1,6 +1,14 @@
 import { StrictMode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 
+import {
+  getBrowserEngine,
+  readStoredBrowserEngine,
+  setBrowserEngine,
+  writeStoredBrowserEngine,
+  type BrowserEngineMode,
+  type BrowserEngineStatus,
+} from './lib/api';
 import './styles/browser-view.css';
 
 type PanelMode = 'agent' | 'takeover';
@@ -84,35 +92,23 @@ function mapMouseButton(btn: number): 'left' | 'middle' | 'right' {
   return 'left';
 }
 
-const MIN_DESKTOP_VIEWPORT_WIDTH = 1280;
-const MIN_VIEWPORT_WIDTH = 320;
-const MAX_VIEWPORT_WIDTH = 3840;
-const MIN_VIEWPORT_HEIGHT = 240;
-const MAX_VIEWPORT_HEIGHT = 2160;
-
 /**
- * Computes a desktop-proportioned Playwright viewport (`>= 1280px` wide unless
- * constrained by the vertical 2160px cap) matching `.bp-stage`'s exact aspect
- * ratio so smaller popup windows downscale a full desktop layout cleanly
- * without UI collisions, black bars, or stretched elements.
+ * Fits the authoritative server-reported host viewport inside `.bp-stage`
+ * strictly for CSS presentation (never sends resize mutations back to Playwright).
  */
-function computeAspectMatchedViewport(stageWidth: number, stageHeight: number): { width: number; height: number } {
-  const safeW = Math.max(1, stageWidth);
-  const safeH = Math.max(1, stageHeight);
-  const aspect = safeW / safeH;
-
-  let width = Math.max(MIN_DESKTOP_VIEWPORT_WIDTH, safeW);
-  let height = width / aspect;
-
-  if (width > MAX_VIEWPORT_WIDTH || height > MAX_VIEWPORT_HEIGHT) {
-    const scale = Math.min(MAX_VIEWPORT_WIDTH / width, MAX_VIEWPORT_HEIGHT / height);
-    width *= scale;
-    height *= scale;
+function computeFittedFrameBox(
+  stageWidth: number,
+  stageHeight: number,
+  viewport: { width: number; height: number },
+): { width: number; height: number } | null {
+  if (!(stageWidth > 0) || !(stageHeight > 0) || !(viewport.width > 0) || !(viewport.height > 0)) {
+    return null;
   }
-
-  const alignedW = Math.min(MAX_VIEWPORT_WIDTH, Math.max(MIN_VIEWPORT_WIDTH, Math.round(width / 2) * 2));
-  const alignedH = Math.min(MAX_VIEWPORT_HEIGHT, Math.max(MIN_VIEWPORT_HEIGHT, Math.round(alignedW / aspect / 2) * 2));
-  return { width: alignedW, height: alignedH };
+  const scale = Math.min(stageWidth / viewport.width, stageHeight / viewport.height);
+  return {
+    width: Math.max(1, Math.floor(viewport.width * scale)),
+    height: Math.max(1, Math.floor(viewport.height * scale)),
+  };
 }
 
 function BrowserView() {
@@ -125,8 +121,9 @@ function BrowserView() {
   const omniboxRef = useRef<HTMLInputElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const viewportRef = useRef({ width: 1280, height: 720 });
-  const lastSentResizeRef = useRef<{ width: number; height: number } | null>(null);
+  const viewportRef = useRef<{ width: number; height: number } | null>(null);
+  const [viewport, setViewport] = useState<{ width: number; height: number } | null>(null);
+  const [frameBox, setFrameBox] = useState<{ width: number; height: number } | null>(null);
   const modeRef = useRef<PanelMode>('agent');
   const ripplesRef = useRef(0);
   const omniboxFocusedRef = useRef(false);
@@ -160,6 +157,7 @@ function BrowserView() {
   const [omniboxText, setOmniboxText] = useState('');
   const [drawMode, setDrawMode] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [handoverDismissed, setHandoverDismissed] = useState(false);
   const [video, setVideo] = useState<{ status: 'connecting' | 'live' | 'error'; msg: string; stats: string }>({
     status: 'connecting',
     msg: 'Connecting…',
@@ -170,6 +168,9 @@ function BrowserView() {
   const [pendingFileChooser, setPendingFileChooser] = useState<PendingFileChooserState | null>(null);
   const [downloads, setDownloads] = useState<DownloadItem[]>([]);
   const [toast, setToast] = useState<ToastMessage | null>(null);
+  const [engine, setEngine] = useState<BrowserEngineMode>(() => readStoredBrowserEngine());
+  const [engineStatus, setEngineStatus] = useState<BrowserEngineStatus | null>(null);
+  const [engineSwitching, setEngineSwitching] = useState(false);
 
   const showToast = useCallback((text: string, kind: 'info' | 'error' = 'info') => {
     const id = Date.now() + Math.random();
@@ -179,6 +180,54 @@ function BrowserView() {
     }, 4200);
   }, []);
 
+  // Sync active browser engine state with backend on mount.
+  useEffect(() => {
+    let active = true;
+    const session = getSessionParam() || undefined;
+    void getBrowserEngine(session)
+      .then((status) => {
+        if (!active) return;
+        setEngine(status.engine);
+        setEngineStatus(status);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleEngineSwitch = useCallback(
+    async (nextEngine: BrowserEngineMode) => {
+      if (engineSwitching || nextEngine === engine) return;
+      const session = getSessionParam() || undefined;
+      setEngineSwitching(true);
+      setVideo((v) => ({
+        ...v,
+        status: 'connecting',
+        msg: `Switching to ${nextEngine === 'nodriver' ? 'Nodriver (Native Chrome)' : 'Playwright'}…`,
+      }));
+      try {
+        const status = await setBrowserEngine(nextEngine, {
+          sessionId: session,
+          persistDefault: true,
+          relaunch: true,
+        });
+        setEngine(status.engine);
+        setEngineStatus(status);
+        showToast(
+          `Browser engine switched to ${status.engine === 'nodriver' ? 'Nodriver' : 'Playwright'}.`,
+        );
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        showToast(`Failed to switch engine: ${detail}`, 'error');
+        setVideo((v) => ({ ...v, status: 'error', msg: `Engine switch failed: ${detail}` }));
+      } finally {
+        setEngineSwitching(false);
+      }
+    },
+    [engine, engineSwitching, showToast],
+  );
+
   const syncOmniboxFromUrl = useCallback((url: string) => {
     if (!omniboxFocusedRef.current) {
       setOmniboxText(url);
@@ -187,25 +236,27 @@ function BrowserView() {
 
   const spawnAnnotationRect = useCallback((x: number, y: number, w: number, h: number) => {
     const layer = rippleLayerRef.current;
-    if (!layer || (w < 4 && h < 4)) return;
+    const vp = viewportRef.current;
+    if (!layer || !vp || (w < 4 && h < 4)) return;
     const rect = document.createElement('div');
     rect.className = 'bp-annotation';
-    rect.style.left = `${(x / viewportRef.current.width) * 100}%`;
-    rect.style.top = `${(y / viewportRef.current.height) * 100}%`;
-    rect.style.width = `${(w / viewportRef.current.width) * 100}%`;
-    rect.style.height = `${(h / viewportRef.current.height) * 100}%`;
+    rect.style.left = `${(x / vp.width) * 100}%`;
+    rect.style.top = `${(y / vp.height) * 100}%`;
+    rect.style.width = `${(w / vp.width) * 100}%`;
+    rect.style.height = `${(h / vp.height) * 100}%`;
     layer.appendChild(rect);
     window.setTimeout(() => rect.remove(), 4500);
   }, []);
 
   const spawnRipple = useCallback((x: number, y: number) => {
     const layer = rippleLayerRef.current;
-    if (!layer || ripplesRef.current > 4) return;
+    const vp = viewportRef.current;
+    if (!layer || !vp || ripplesRef.current > 4) return;
     ripplesRef.current += 1;
     const ripple = document.createElement('div');
     ripple.className = 'bp-ripple';
-    ripple.style.left = `${(x / viewportRef.current.width) * 100}%`;
-    ripple.style.top = `${(y / viewportRef.current.height) * 100}%`;
+    ripple.style.left = `${(x / vp.width) * 100}%`;
+    ripple.style.top = `${(y / vp.height) * 100}%`;
     layer.appendChild(ripple);
     window.setTimeout(() => {
       ripple.remove();
@@ -215,10 +266,11 @@ function BrowserView() {
 
   const spawnDragTrail = useCallback((points?: Array<{ x: number; y: number }>) => {
     const layer = rippleLayerRef.current;
-    if (!layer || !points || points.length < 2) return;
+    const vp = viewportRef.current;
+    if (!layer || !vp || !points || points.length < 2) return;
     const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
     svg.classList.add('bp-drag-trail');
-    svg.setAttribute('viewBox', `0 0 ${viewportRef.current.width} ${viewportRef.current.height}`);
+    svg.setAttribute('viewBox', `0 0 ${vp.width} ${vp.height}`);
     svg.setAttribute('preserveAspectRatio', 'none');
     const poly = document.createElementNS('http://www.w3.org/2000/svg', 'polyline');
     poly.setAttribute('points', points.map((p) => `${p.x},${p.y}`).join(' '));
@@ -227,22 +279,23 @@ function BrowserView() {
     window.setTimeout(() => svg.remove(), 650);
   }, []);
 
-  const toViewport = useCallback((clientX: number, clientY: number): { x: number; y: number } => {
-    const targetEl = videoRef.current ?? stageRef.current;
-    if (!targetEl) return { x: 0, y: 0 };
+  const toViewport = useCallback((clientX: number, clientY: number): { x: number; y: number } | null => {
+    const vp = viewportRef.current;
+    const targetEl = videoRef.current;
+    if (!vp || !targetEl) return null;
     const rect = targetEl.getBoundingClientRect();
-    if (!(rect.width > 0) || !(rect.height > 0)) return { x: 0, y: 0 };
-    const x = ((clientX - rect.left) / rect.width) * viewportRef.current.width;
-    const y = ((clientY - rect.top) / rect.height) * viewportRef.current.height;
+    if (!(rect.width > 0) || !(rect.height > 0)) return null;
+    const x = ((clientX - rect.left) / rect.width) * vp.width;
+    const y = ((clientY - rect.top) / rect.height) * vp.height;
     return {
-      x: Math.min(Math.max(x, 0), viewportRef.current.width),
-      y: Math.min(Math.max(y, 0), viewportRef.current.height),
+      x: Math.min(Math.max(x, 0), vp.width),
+      y: Math.min(Math.max(y, 0), vp.height),
     };
   }, []);
 
   const syncCursorPositions = useCallback(() => {
     const vp = viewportRef.current;
-    if (!(vp.width > 0) || !(vp.height > 0)) return;
+    if (!vp || !(vp.width > 0) || !(vp.height > 0)) return;
     const cEl = cursorRef.current;
     if (cEl) {
       const c = cursorPosRef.current;
@@ -259,27 +312,20 @@ function BrowserView() {
     }
   }, []);
 
-  // Measure only the outer .bp-stage wrapper so <video> intrinsic size cannot feedback-lock layout.
-  const pushStageViewport = useCallback((force = false) => {
+  const updateFittedFrame = useCallback(() => {
     const stage = stageRef.current;
-    if (!stage) return;
-    const stageWidth = stage.clientWidth;
-    const stageHeight = stage.clientHeight;
-    if (!(stageWidth > 0) || !(stageHeight > 0)) return;
-    const { width, height } = computeAspectMatchedViewport(stageWidth, stageHeight);
-    const prev = lastSentResizeRef.current;
-    if (!force && prev && prev.width === width && prev.height === height) return;
-    lastSentResizeRef.current = { width, height };
-    viewportRef.current = { width, height };
-    syncCursorPositions();
-    sendRef.current?.({ type: 'resize', width, height });
-  }, [syncCursorPositions]);
+    const vp = viewportRef.current;
+    if (!stage || !vp) return;
+    const next = computeFittedFrameBox(stage.clientWidth, stage.clientHeight, vp);
+    setFrameBox((prev) => (prev && next && prev.width === next.width && prev.height === next.height ? prev : next));
+  }, []);
 
   // Main WebSocket + WebRTC lifecycle
   useEffect(() => {
     let ws: WebSocket | null = null;
     let closed = false;
     let attempt = 0;
+    let connectTimer: ReturnType<typeof setTimeout> | undefined;
     let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
 
     const connect = () => {
@@ -288,10 +334,8 @@ function BrowserView() {
 
       ws.onopen = () => {
         attempt = 0;
-        lastSentResizeRef.current = null;
         setState((s) => ({ ...s, connected: true }));
         ws?.send(JSON.stringify({ type: 'ping' }));
-        pushStageViewport(true);
       };
 
       ws.onmessage = (event) => {
@@ -324,13 +368,16 @@ function BrowserView() {
             if (helloCursor) cursorPosRef.current = helloCursor;
 
             const vp = msg.viewport as { width: number; height: number } | undefined;
-            const st = stageRef.current;
-            if ((!st || !(st.clientWidth > 0) || !(st.clientHeight > 0)) && vp && vp.width > 0 && vp.height > 0) {
+            if (!vp || !Number.isFinite(vp.width) || !Number.isFinite(vp.height) || !(vp.width > 0) || !(vp.height > 0)) {
+              const errMsg = 'Server did not provide a valid host display resolution for the browser session.';
+              setVideo({ status: 'error', msg: errMsg, stats: '' });
+              showToast(errMsg, 'error');
+            } else {
               viewportRef.current = { width: vp.width, height: vp.height };
+              setViewport({ width: vp.width, height: vp.height });
               syncCursorPositions();
+              updateFittedFrame();
             }
-            // Reconcile server viewport immediately with current .bp-stage geometry
-            pushStageViewport(true);
 
             const tabs = (msg.tabs as PanelTab[]) ?? [];
             const activeTab = tabs.find((t) => t.active) ?? tabs[0];
@@ -348,6 +395,15 @@ function BrowserView() {
             const pChooser = msg.pendingFileChooser as PendingFileChooserState | null | undefined;
             setPendingFileChooser(pChooser ?? null);
 
+            const helloEngine = msg.engine === 'nodriver' || msg.engine === 'playwright' ? msg.engine : null;
+            if (helloEngine) {
+              setEngine(helloEngine);
+              writeStoredBrowserEngine(helloEngine);
+            }
+            if (msg.engineStatus && typeof msg.engineStatus === 'object') {
+              setEngineStatus(msg.engineStatus as BrowserEngineStatus);
+            }
+
             setState((s) => ({
               ...s,
               mode,
@@ -357,6 +413,26 @@ function BrowserView() {
               tabs,
               loading: Boolean(activeTab?.loading),
             }));
+            break;
+          }
+          case 'engineChange': {
+            const nextEngine = msg.engine === 'nodriver' || msg.engine === 'playwright' ? msg.engine : null;
+            const switching = msg.switching === true;
+            setEngineSwitching(switching);
+            if (nextEngine) {
+              setEngine(nextEngine);
+              writeStoredBrowserEngine(nextEngine);
+              if (switching) {
+                setVideo((v) => ({
+                  ...v,
+                  status: 'connecting',
+                  msg: `Switching to ${nextEngine === 'nodriver' ? 'Nodriver (Native Chrome)' : 'Playwright'}…`,
+                }));
+              }
+            }
+            if (msg.status && typeof msg.status === 'object') {
+              setEngineStatus(msg.status as BrowserEngineStatus);
+            }
             break;
           }
           case 'statusChange': {
@@ -401,7 +477,9 @@ function BrowserView() {
             const height = Number(msg.height);
             if (Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0) {
               viewportRef.current = { width, height };
+              setViewport({ width, height });
               syncCursorPositions();
+              updateFittedFrame();
             }
             break;
           }
@@ -540,10 +618,10 @@ function BrowserView() {
                 if (ws?.readyState === WebSocket.OPEN) {
                   ws.send(JSON.stringify({ type: 'rtc-answer', sdp: pc.localDescription?.sdp ?? '' }));
                 }
-              } catch {
-                if (ws?.readyState === WebSocket.OPEN) {
-                  ws.send(JSON.stringify({ type: 'rtc-restart' }));
-                }
+              } catch (err) {
+                const detail = err instanceof Error ? err.message : String(err);
+                setVideo({ status: 'error', msg: `WebRTC negotiation failed: ${detail}`, stats: '' });
+                showToast(`WebRTC negotiation failed: ${detail}`, 'error');
               }
             })();
             break;
@@ -601,45 +679,52 @@ function BrowserView() {
       };
 
       ws.onerror = () => {
-        ws?.close();
+        if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+          ws.close();
+        }
       };
     };
 
-    connect();
+    // Defer initial socket creation by one macrotask so React StrictMode's
+    // synchronous mount/unmount/remount check in dev never opens and aborts a
+    // half-connected WebSocket (which causes ECONNABORTED + overlapping capture starts).
+    connectTimer = window.setTimeout(connect, 0);
     sendRef.current = (msg: Record<string, unknown>) => {
       if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
     };
 
     return () => {
       closed = true;
+      if (connectTimer) clearTimeout(connectTimer);
       if (reconnectTimer) clearTimeout(reconnectTimer);
       sendRef.current = null;
       if (pcRef.current) {
         pcRef.current.close();
         pcRef.current = null;
       }
-      ws?.close();
+      if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+        ws.close();
+      }
     };
-  }, [pushStageViewport, showToast, spawnAnnotationRect, spawnDragTrail, spawnRipple, syncCursorPositions, syncOmniboxFromUrl]);
+  }, [showToast, spawnAnnotationRect, spawnDragTrail, spawnRipple, syncCursorPositions, syncOmniboxFromUrl, updateFittedFrame]);
 
-  // Observe .bp-stage directly with debounce (~50ms) so Playwright viewport matches aspect ratio
+  useEffect(() => {
+    setHandoverDismissed(false);
+  }, [state.mode, state.handoverMessage]);
+
+  // Fit the display-only .bp-frame box inside .bp-stage without ever resizing the browser viewport.
   useEffect(() => {
     const stage = stageRef.current;
     if (!stage) return;
-    let timer: ReturnType<typeof setTimeout> | undefined;
     const ro = new ResizeObserver(() => {
-      if (timer) clearTimeout(timer);
-      timer = window.setTimeout(() => {
-        pushStageViewport(false);
-      }, 50);
+      updateFittedFrame();
     });
     ro.observe(stage);
-    pushStageViewport(false);
+    updateFittedFrame();
     return () => {
-      if (timer) clearTimeout(timer);
       ro.disconnect();
     };
-  }, [pushStageViewport]);
+  }, [updateFittedFrame, viewport]);
 
   // Poll client-side RTCPeerConnection stats every 1.5s instead of running getStats() inside target page DOM
   useEffect(() => {
@@ -728,8 +813,9 @@ function BrowserView() {
       const btn = activeMouseBtnRef.current;
       activeMouseBtnRef.current = null;
       if (modeRef.current !== 'takeover') return;
-      const { x, y } = toViewport(event.clientX, event.clientY);
-      sendRef.current?.({ type: 'mouseUp', x, y, button: btn });
+      const pos = toViewport(event.clientX, event.clientY);
+      if (!pos) return;
+      sendRef.current?.({ type: 'mouseUp', x: pos.x, y: pos.y, button: btn });
     };
     window.addEventListener('mouseup', onWindowMouseUp);
     return () => window.removeEventListener('mouseup', onWindowMouseUp);
@@ -749,14 +835,16 @@ function BrowserView() {
 
   const handleDrawDown = (event: React.MouseEvent) => {
     if (!drawMode) return;
+    const vp = viewportRef.current;
+    const pos = toViewport(event.clientX, event.clientY);
+    if (!vp || !pos) return;
     event.preventDefault();
     event.stopPropagation();
-    const { x, y } = toViewport(event.clientX, event.clientY);
-    drawStartRef.current = { x, y };
+    drawStartRef.current = pos;
     const ghost = document.createElement('div');
     ghost.className = 'bp-annotation-ghost';
-    ghost.style.left = `${(x / viewportRef.current.width) * 100}%`;
-    ghost.style.top = `${(y / viewportRef.current.height) * 100}%`;
+    ghost.style.left = `${(pos.x / vp.width) * 100}%`;
+    ghost.style.top = `${(pos.y / vp.height) * 100}%`;
     ghost.style.width = '0px';
     ghost.style.height = '0px';
     drawGhostRef.current = ghost;
@@ -765,32 +853,34 @@ function BrowserView() {
 
   const handleDrawMove = (event: React.MouseEvent) => {
     if (!drawMode || !drawStartRef.current) return;
-    const { x, y } = toViewport(event.clientX, event.clientY);
+    const vp = viewportRef.current;
+    const pos = toViewport(event.clientX, event.clientY);
     const start = drawStartRef.current;
     const ghost = drawGhostRef.current;
-    if (!ghost) return;
-    const x0 = Math.min(start.x, x);
-    const y0 = Math.min(start.y, y);
-    const w = Math.abs(x - start.x);
-    const h = Math.abs(y - start.y);
-    ghost.style.left = `${(x0 / viewportRef.current.width) * 100}%`;
-    ghost.style.top = `${(y0 / viewportRef.current.height) * 100}%`;
-    ghost.style.width = `${(w / viewportRef.current.width) * 100}%`;
-    ghost.style.height = `${(h / viewportRef.current.height) * 100}%`;
+    if (!vp || !pos || !ghost) return;
+    const x0 = Math.min(start.x, pos.x);
+    const y0 = Math.min(start.y, pos.y);
+    const w = Math.abs(pos.x - start.x);
+    const h = Math.abs(pos.y - start.y);
+    ghost.style.left = `${(x0 / vp.width) * 100}%`;
+    ghost.style.top = `${(y0 / vp.height) * 100}%`;
+    ghost.style.width = `${(w / vp.width) * 100}%`;
+    ghost.style.height = `${(h / vp.height) * 100}%`;
   };
 
   const handleDrawUp = (event: React.MouseEvent) => {
     if (!drawMode || !drawStartRef.current) return;
-    const { x, y } = toViewport(event.clientX, event.clientY);
+    const pos = toViewport(event.clientX, event.clientY);
     const start = drawStartRef.current;
     const ghost = drawGhostRef.current;
     drawStartRef.current = null;
     ghost?.remove();
     drawGhostRef.current = null;
-    const w = Math.abs(x - start.x);
-    const h = Math.abs(y - start.y);
+    if (!pos) return;
+    const w = Math.abs(pos.x - start.x);
+    const h = Math.abs(pos.y - start.y);
     if (w < 8 && h < 8) return;
-    const rect = { x: Math.min(start.x, x), y: Math.min(start.y, y), w, h };
+    const rect = { x: Math.min(start.x, pos.x), y: Math.min(start.y, pos.y), w, h };
     sendRef.current?.({ type: 'annotation', ...rect });
     spawnAnnotationRect(rect.x, rect.y, rect.w, rect.h);
   };
@@ -800,8 +890,9 @@ function BrowserView() {
       handleDrawMove(event);
       return;
     }
-    const { x, y } = toViewport(event.clientX, event.clientY);
-    queuePointerMove(modeRef.current === 'takeover' ? 'mouseMove' : 'userCursorMove', x, y);
+    const pos = toViewport(event.clientX, event.clientY);
+    if (!pos) return;
+    queuePointerMove(modeRef.current === 'takeover' ? 'mouseMove' : 'userCursorMove', pos.x, pos.y);
   };
 
   const handleVideoMouseDown = (event: React.MouseEvent) => {
@@ -811,11 +902,12 @@ function BrowserView() {
       return;
     }
     if (modeRef.current !== 'takeover') return;
+    const pos = toViewport(event.clientX, event.clientY);
+    if (!pos) return;
     event.preventDefault();
     const button = mapMouseButton(event.button);
     activeMouseBtnRef.current = button;
-    const { x, y } = toViewport(event.clientX, event.clientY);
-    sendRef.current?.({ type: 'mouseDown', x, y, button });
+    sendRef.current?.({ type: 'mouseDown', x: pos.x, y: pos.y, button });
   };
 
   const handleVideoMouseUp = (event: React.MouseEvent) => {
@@ -826,8 +918,9 @@ function BrowserView() {
     if (modeRef.current !== 'takeover') return;
     const button = activeMouseBtnRef.current ?? mapMouseButton(event.button);
     activeMouseBtnRef.current = null;
-    const { x, y } = toViewport(event.clientX, event.clientY);
-    sendRef.current?.({ type: 'mouseUp', x, y, button });
+    const pos = toViewport(event.clientX, event.clientY);
+    if (!pos) return;
+    sendRef.current?.({ type: 'mouseUp', x: pos.x, y: pos.y, button });
   };
 
   const handleKeyDown = (event: React.KeyboardEvent) => {
@@ -934,35 +1027,37 @@ function BrowserView() {
   };
 
   const userCursorEl = useMemo(
-    () => (
-      <div
-        ref={userCursorRef}
-        className="bp-user-cursor"
-        style={{
-          left: `${(userCursorPosRef.current.x / viewportRef.current.width) * 100}%`,
-          top: `${(userCursorPosRef.current.y / viewportRef.current.height) * 100}%`,
-          opacity: userCursorPosRef.current.visible && state.mode === 'agent' ? 1 : 0,
-        }}
-        aria-hidden="true"
-      />
-    ),
-    [state.mode],
+    () =>
+      viewport ? (
+        <div
+          ref={userCursorRef}
+          className="bp-user-cursor"
+          style={{
+            left: `${(userCursorPosRef.current.x / viewport.width) * 100}%`,
+            top: `${(userCursorPosRef.current.y / viewport.height) * 100}%`,
+            opacity: userCursorPosRef.current.visible && state.mode === 'agent' ? 1 : 0,
+          }}
+          aria-hidden="true"
+        />
+      ) : null,
+    [state.mode, viewport],
   );
 
   const cursorEl = useMemo(
-    () => (
-      <div
-        ref={cursorRef}
-        className={`bp-cursor${state.mode === 'agent' ? ' bp-cursor-agent' : ' bp-cursor-hidden'}`}
-        style={{
-          left: `${(cursorPosRef.current.x / viewportRef.current.width) * 100}%`,
-          top: `${(cursorPosRef.current.y / viewportRef.current.height) * 100}%`,
-          opacity: cursorPosRef.current.visible && state.mode === 'agent' ? 1 : 0,
-        }}
-        aria-hidden="true"
-      />
-    ),
-    [state.mode],
+    () =>
+      viewport ? (
+        <div
+          ref={cursorRef}
+          className={`bp-cursor${state.mode === 'agent' ? ' bp-cursor-agent' : ' bp-cursor-hidden'}`}
+          style={{
+            left: `${(cursorPosRef.current.x / viewport.width) * 100}%`,
+            top: `${(cursorPosRef.current.y / viewport.height) * 100}%`,
+            opacity: cursorPosRef.current.visible && state.mode === 'agent' ? 1 : 0,
+          }}
+          aria-hidden="true"
+        />
+      ) : null,
+    [state.mode, viewport],
   );
 
   const isHttps = /^https:\/\//i.test(state.activeUrl);
@@ -1085,6 +1180,42 @@ function BrowserView() {
           />
         </form>
 
+        <div
+          className={`bp-engine-switch${engineSwitching ? ' switching' : ''}`}
+          role="radiogroup"
+          aria-label="Browser engine"
+          title={
+            engineStatus?.identity
+              ? `Active engine: ${engineStatus.identity.engine} (${engineStatus.identity.channel} ${engineStatus.identity.fullVersion})`
+              : `Browser engine: ${engine}`
+          }
+        >
+          <button
+            type="button"
+            role="radio"
+            aria-checked={engine === 'playwright'}
+            disabled={engineSwitching}
+            className={`bp-engine-opt${engine === 'playwright' ? ' active playwright' : ''}`}
+            title="Playwright — Managed Chromium engine"
+            onClick={() => void handleEngineSwitch('playwright')}
+          >
+            <span className="bp-engine-dot" aria-hidden="true" />
+            Playwright
+          </button>
+          <button
+            type="button"
+            role="radio"
+            aria-checked={engine === 'nodriver'}
+            disabled={engineSwitching}
+            className={`bp-engine-opt${engine === 'nodriver' ? ' active nodriver' : ''}`}
+            title="Nodriver — Native Chrome with clean profile & isolated CDP"
+            onClick={() => void handleEngineSwitch('nodriver')}
+          >
+            <span className="bp-engine-dot" aria-hidden="true" />
+            Nodriver
+          </button>
+        </div>
+
         <span className={`bp-mode bp-mode-${state.mode}`}>
           <span className="bp-mode-dot" />
           {state.mode === 'agent' ? 'Agent' : 'Takeover'}
@@ -1118,6 +1249,12 @@ function BrowserView() {
             <>
               <div className="bp-backdrop" onClick={() => setMenuOpen(false)} />
               <div className="bp-menu" role="menu">
+                <div className="bp-menu-info">
+                  Engine: <strong>{engine === 'nodriver' ? 'Nodriver' : 'Playwright'}</strong>
+                  {engineStatus?.identity?.channel
+                    ? ` · ${engineStatus.identity.channel} ${engineStatus.identity.fullVersion}`
+                    : ''}
+                </div>
                 {video.stats ? <div className="bp-menu-info">{video.stats}</div> : null}
                 <button
                   type="button"
@@ -1177,46 +1314,6 @@ function BrowserView() {
         <div className={`bp-progress${state.loading ? ' active' : ''}`} aria-hidden="true" />
       </header>
 
-      {/* Agent handover prompt banner */}
-      {state.mode === 'takeover' && state.handoverMessage ? (
-        <div className="bp-handover-banner">
-          <div className="bp-handover-msg">{state.handoverMessage}</div>
-          <button
-            type="button"
-            className="bp-handover-done"
-            onClick={() => sendRef.current?.({ type: 'release' })}
-          >
-            Done — Hand Back
-          </button>
-        </div>
-      ) : null}
-
-      {/* File chooser upload fallback bar */}
-      {pendingFileChooser ? (
-        <div className="bp-file-bar">
-          <span>The page opened a file upload chooser ({pendingFileChooser.multiple ? 'multiple files' : 'single file'}).</span>
-          <div className="bp-file-bar-actions">
-            <button
-              type="button"
-              className="bp-btn bp-btn-primary"
-              onClick={() => fileInputRef.current?.click()}
-            >
-              Choose File
-            </button>
-            <button
-              type="button"
-              className="bp-btn"
-              onClick={() => {
-                sendRef.current?.({ type: 'file-chooser-cancel', id: pendingFileChooser.id });
-                setPendingFileChooser(null);
-              }}
-            >
-              Cancel
-            </button>
-          </div>
-        </div>
-      ) : null}
-
       <input
         ref={fileInputRef}
         type="file"
@@ -1227,9 +1324,66 @@ function BrowserView() {
         }}
       />
 
-      {/* 1:1 viewport-synchronized video stage */}
+      {/* Authoritative host-resolution video stage (aspect-fitted without resizing browser) */}
       <main ref={stageRef} className="bp-stage">
-        <div className={`bp-frame${state.mode === 'takeover' ? ' takeover' : ''}`}>
+        {/* Floating notification overlays — never push or resize stage content */}
+        {(state.mode === 'takeover' && state.handoverMessage && !handoverDismissed) || pendingFileChooser ? (
+          <div className="bp-floating-stack">
+            {state.mode === 'takeover' && state.handoverMessage && !handoverDismissed ? (
+              <div className="bp-handover-banner" role="status" aria-live="polite">
+                <div className="bp-handover-msg">{state.handoverMessage}</div>
+                <div className="bp-handover-actions">
+                  <button
+                    type="button"
+                    className="bp-handover-done"
+                    onClick={() => sendRef.current?.({ type: 'release' })}
+                  >
+                    Done — Hand Back
+                  </button>
+                  <button
+                    type="button"
+                    className="bp-handover-dismiss"
+                    aria-label="Hide notification"
+                    title="Hide notification (Hand Back remains in toolbar)"
+                    onClick={() => setHandoverDismissed(true)}
+                  >
+                    ×
+                  </button>
+                </div>
+              </div>
+            ) : null}
+
+            {pendingFileChooser ? (
+              <div className="bp-file-bar" role="status" aria-live="polite">
+                <span>The page opened a file upload chooser ({pendingFileChooser.multiple ? 'multiple files' : 'single file'}).</span>
+                <div className="bp-file-bar-actions">
+                  <button
+                    type="button"
+                    className="bp-btn bp-btn-primary"
+                    onClick={() => fileInputRef.current?.click()}
+                  >
+                    Choose File
+                  </button>
+                  <button
+                    type="button"
+                    className="bp-btn"
+                    onClick={() => {
+                      sendRef.current?.({ type: 'file-chooser-cancel', id: pendingFileChooser.id });
+                      setPendingFileChooser(null);
+                    }}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+
+        <div
+          className={`bp-frame${state.mode === 'takeover' ? ' takeover' : ''}`}
+          style={frameBox ? { width: frameBox.width, height: frameBox.height } : { width: '100%', height: '100%' }}
+        >
           <video
             ref={videoRef}
             autoPlay

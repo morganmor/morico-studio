@@ -3,6 +3,36 @@
 export type ProviderKind = 'openai' | 'gemini' | 'anthropic' | 'mistral';
 
 
+export type BrowserEngineMode = 'playwright' | 'nodriver';
+
+
+export interface BrowserEngineIdentityInfo {
+  engine: BrowserEngineMode;
+  channel: 'chrome' | 'msedge' | 'chromium';
+  fullVersion: string;
+  executablePath?: string;
+  profileDir?: string;
+  debugPort?: number;
+}
+
+
+export interface BrowserEngineStatus {
+  engine: BrowserEngineMode;
+  defaultEngine: BrowserEngineMode;
+  activeEngine: BrowserEngineMode | null;
+  sessionId: string | null;
+  live: boolean;
+  identity: BrowserEngineIdentityInfo | null;
+  availableEngines: BrowserEngineMode[];
+  nativeChrome: {
+    found: boolean;
+    channel: 'chrome' | 'msedge' | 'chromium' | null;
+    executablePath: string | null;
+    isFallback: boolean;
+  };
+}
+
+
 export type ImageModelMode = 'text-to-image' | 'edit';
 
 
@@ -116,6 +146,7 @@ export interface ProviderPublic {
   modelConfigs?: Record<string, ProviderModelConfig>;
   
   modelHints?: Record<string, ProviderModelHint>;
+  strictTools?: boolean;
   hasServerKey: boolean;
   userSuppliedKey: boolean;
   builtIn: boolean;
@@ -400,12 +431,34 @@ export interface OperatorGateRequest {
   lastReasoningSnippet?: string;
 }
 
+export interface ReviewUserRequest {
+  id: string;
+  sessionId?: string;
+  createdAt: number;
+  summary: string;
+  checklist?: string[];
+}
+
+export interface ReviewUserHistoryEntry {
+  id: string;
+  sessionId?: string;
+  createdAt: number;
+  decidedAt: number;
+  summary: string;
+  checklist?: string[];
+  status: 'accepted' | 'declined';
+  reason?: string;
+}
+
+export type RightPanelMode = 'config' | 'tree' | 'addons' | 'diff' | 'review';
+
 export interface StreamEvent {
   type: 'meta' | 'stream_id' | 'text' | 'reasoning' | 'reasoning_start' | 'reasoning_end' | 'usage' | 'error' | 'done'
     | 'tool_call' | 'tool_result' | 'tool_progress' | 'tool_building'
     | 'permission_request' | 'permission_result'
     | 'operator_gate_request' | 'operator_gate_result'
     | 'ask_user_request' | 'ask_user_result'
+    | 'review_user_request' | 'review_user_result'
     | 'harness_injection' | 'goals_state' | 'todos_state' | 'steer' | 'context_tools'
     | 'context_telemetry' | 'context_live' | 'context_compaction_request'
     | 'harness_event'
@@ -514,7 +567,7 @@ export interface StreamEvent {
   text?: string;
   
   turnId?: string;
-  request?: AskUserRequest | OperatorGateRequest;
+  request?: AskUserRequest | OperatorGateRequest | ReviewUserRequest;
   
   answers?: AskAnswer[];
   
@@ -524,6 +577,10 @@ export interface StreamEvent {
   verdict?: 'accept' | 'reject';
   
   operatorReason?: string;
+
+  sessionId?: string;
+  status?: 'accepted' | 'declined';
+  aborted?: boolean;
 }
 
 
@@ -641,7 +698,7 @@ export interface Turn {
   eventAddon?: string;
   eventLevel?: 'info' | 'warn' | 'block';
   
-  compactionMeta?: { covered: number; replacedTokens: number; trigger: string };
+  compactionMeta?: { covered: number; replacedTokens: number; trigger: string; checkpointIndex?: number; nextCheckpoint?: number };
   
   goalMeta?: { round: number; maxRounds: number; full?: boolean };
   

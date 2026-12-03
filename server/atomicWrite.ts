@@ -72,13 +72,12 @@ export function atomicWriteJson(
   }
 }
 
-export async function atomicWriteJsonAsync(
+export async function atomicWriteTextAsync(
   file: string,
-  payload: unknown,
+  data: string,
   opts: { backoffMs?: number[] } = {},
 ): Promise<void> {
   const backoff = opts.backoffMs ?? DEFAULT_BACKOFF_MS;
-  const data = `${JSON.stringify(payload, null, 2)}\n`;
   await mkdir(path.dirname(file), { recursive: true });
 
   const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
@@ -112,4 +111,12 @@ export async function atomicWriteJsonAsync(
     await unlink(tmp);
   } catch {
   }
+}
+
+export async function atomicWriteJsonAsync(
+  file: string,
+  payload: unknown,
+  opts: { backoffMs?: number[] } = {},
+): Promise<void> {
+  await atomicWriteTextAsync(file, `${JSON.stringify(payload, null, 2)}\n`, opts);
 }

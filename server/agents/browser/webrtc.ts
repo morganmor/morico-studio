@@ -9,40 +9,35 @@ interface ActiveSession {
   clearWatchdog: (() => void) | null;
   navDebounce: ReturnType<typeof setTimeout> | null;
   retryTimer: ReturnType<typeof setTimeout> | null;
-  resizeCheckTimer: ReturnType<typeof setTimeout> | null;
-  desiredViewport: { width: number; height: number };
-  lastResizedRetargetKey: string;
   retryCount: number;
   generation: number;
 }
 
 const MAX_AUTO_RETRIES = 2;
-const NAV_DEBOUNCE_MS = 40;
-const OFFER_WATCHDOG_MS = 4_500;
-const RESIZE_SETTLE_MS = 220;
-const RESIZE_TOLERANCE_PX = 8;
+const NAV_SETTLE_DEBOUNCE_MS = 250;
+const OFFER_WATCHDOG_MS = 10_000;
 
 const activeSessions = new Map<string, ActiveSession>();
+const latestGeneration = new Map<string, number>();
 let nextGeneration = 1;
 
 function sendToPanel(session: ActiveSession | undefined, message: Record<string, unknown>): void {
   if (!session || session.panel.readyState !== WS_OPEN) return;
   try {
     session.panel.send(JSON.stringify(message));
-  } catch {
+  } catch (error) {
+    console.warn(`[browser:rtc] failed to send panel message: ${error instanceof Error ? error.message : String(error)}`);
   }
 }
 
-async function evalOnPageResult<T>(page: Page, expression: string): Promise<T | null> {
-  try {
-    if (!page.isClosed()) return (await page.evaluate(expression)) as T;
-  } catch {
-  }
-  return null;
-}
-
-async function evalOnPage(page: Page, expression: string): Promise<void> {
-  await evalOnPageResult(page, expression);
+async function evalInRtcWorld<T>(
+  sessionId: string,
+  page: Page,
+  expression: string,
+  opts?: { createIfMissing?: boolean },
+): Promise<T | null> {
+  if (page.isClosed()) return null;
+  return browserManager.evalInRtcWorld<T>(sessionId, page, expression, opts);
 }
 
 function clearTimers(session: ActiveSession): void {
@@ -55,10 +50,6 @@ function clearTimers(session: ActiveSession): void {
     clearTimeout(session.retryTimer);
     session.retryTimer = null;
   }
-  if (session.resizeCheckTimer) {
-    clearTimeout(session.resizeCheckTimer);
-    session.resizeCheckTimer = null;
-  }
 }
 
 async function stopActive(rawSessionId: string): Promise<void> {
@@ -67,7 +58,15 @@ async function stopActive(rawSessionId: string): Promise<void> {
   if (!current) return;
   activeSessions.delete(sid);
   clearTimers(current);
-  await evalOnPage(current.page, 'window.__morikoRtc && window.__morikoRtc.stop()');
+  try {
+    if (!current.page.isClosed()) {
+      await evalInRtcWorld(sid, current.page, 'window.__morikoRtc && window.__morikoRtc.stop()', {
+        createIfMissing: false,
+      });
+    }
+  } catch {
+    // Old document may already be destroyed during navigation or shutdown.
+  }
 }
 
 function scheduleRetry(session: ActiveSession, delayMs: number): void {
@@ -87,9 +86,18 @@ function scheduleRetry(session: ActiveSession, delayMs: number): void {
 export async function startForPanel(
   rawSessionId: string,
   panel: PanelSubscriber,
-  opts: { retryCount?: number; retargetKey?: string } = {},
+  opts: { retryCount?: number } = {},
 ): Promise<void> {
   const sid = normalizeSessionId(rawSessionId);
+  if (panel.readyState !== WS_OPEN) return;
+
+  // Claim a monotonic generation up-front so overlapping startForPanel calls
+  // (e.g. rapid WS reconnects, nav debounce + Retry click) cannot collide on
+  // getDisplayMedia() or RTCPeerConnection negotiation.
+  const generation = nextGeneration++;
+  latestGeneration.set(sid, generation);
+  const isSuperseded = () => latestGeneration.get(sid) !== generation || panel.readyState !== WS_OPEN;
+
   const previous = activeSessions.get(sid);
   if (previous && previous.panel !== panel && previous.panel.readyState === WS_OPEN) {
     try {
@@ -98,18 +106,28 @@ export async function startForPanel(
     }
   }
   await stopActive(sid);
+  if (isSuperseded()) return;
 
   let page: Page;
+  let startVp: { width: number; height: number };
   try {
     page = await browserManager.getActivePage(sid);
-  } catch {
+    if (isSuperseded()) return;
+    startVp = browserManager.getViewport(sid);
+    await browserManager.syncPageViewportAndBounds(page, sid);
+    if (isSuperseded()) return;
+  } catch (error) {
+    if (isSuperseded()) return;
+    const message = error instanceof Error ? error.message : String(error);
+    if (panel.readyState === WS_OPEN) {
+      try {
+        panel.send(JSON.stringify({ type: 'rtc-error', error: `Failed to initialize capture target: ${message}` }));
+      } catch {
+      }
+    }
     return;
   }
 
-  const startVp = browserManager.getViewport(sid);
-  await browserManager.syncPageViewportAndBounds(page, sid);
-
-  const generation = nextGeneration++;
   const session: ActiveSession = {
     sessionId: sid,
     panel,
@@ -117,9 +135,6 @@ export async function startForPanel(
     clearWatchdog: null,
     navDebounce: null,
     retryTimer: null,
-    resizeCheckTimer: null,
-    desiredViewport: { ...startVp },
-    lastResizedRetargetKey: opts.retargetKey ?? '',
     retryCount: opts.retryCount ?? 0,
     generation,
   };
@@ -128,7 +143,7 @@ export async function startForPanel(
     const cur = activeSessions.get(sid);
     if (!cur || cur.generation !== generation) return;
     if (cur.retryCount < MAX_AUTO_RETRIES) {
-      scheduleRetry(cur, 250);
+      scheduleRetry(cur, 300);
       return;
     }
     sendToPanel(cur, {
@@ -145,20 +160,24 @@ export async function startForPanel(
 
   activeSessions.set(sid, session);
   try {
-    await browserManager.ensurePageSignalingReady(sid, page);
-    await page.evaluate(`window.__morikoRtc && window.__morikoRtc.start(${startVp.width}, ${startVp.height})`);
-    if (activeSessions.get(sid)?.generation !== generation) return;
-    const latestVp = browserManager.getViewport(sid);
-    if (latestVp.width !== startVp.width || latestVp.height !== startVp.height) {
-      void resize(sid, latestVp.width, latestVp.height);
-    } else {
-      scheduleGeometrySync(session);
+    await page.bringToFront().catch(() => undefined);
+    if (isSuperseded()) {
+      session.clearWatchdog?.();
+      if (activeSessions.get(sid) === session) activeSessions.delete(sid);
+      return;
     }
+    await browserManager.ensurePageSignalingReady(sid, page);
+    if (isSuperseded()) {
+      session.clearWatchdog?.();
+      if (activeSessions.get(sid) === session) activeSessions.delete(sid);
+      return;
+    }
+    await evalInRtcWorld(sid, page, `window.__morikoRtc && window.__morikoRtc.start(${startVp.width}, ${startVp.height})`);
   } catch (error) {
     session.clearWatchdog?.();
-    if (activeSessions.get(sid)?.generation !== generation) return;
+    if (latestGeneration.get(sid) !== generation || activeSessions.get(sid)?.generation !== generation) return;
     if (session.retryCount < MAX_AUTO_RETRIES) {
-      scheduleRetry(session, 300);
+      scheduleRetry(session, 350);
       return;
     }
     sendToPanel(session, {
@@ -172,26 +191,50 @@ export async function stopForPanel(rawSessionId: string, panel: PanelSubscriber)
   const sid = normalizeSessionId(rawSessionId);
   const current = activeSessions.get(sid);
   if (current && current.panel === panel) {
+    latestGeneration.set(sid, nextGeneration++);
     await stopActive(sid);
   }
 }
 
 export async function stopSession(rawSessionId: string): Promise<void> {
-  await stopActive(rawSessionId);
+  const sid = normalizeSessionId(rawSessionId);
+  latestGeneration.set(sid, nextGeneration++);
+  await stopActive(sid);
 }
 
 export async function answer(rawSessionId: string, sdp: string): Promise<void> {
   const sid = normalizeSessionId(rawSessionId);
   const current = activeSessions.get(sid);
   if (!current) return;
-  await evalOnPage(current.page, `window.__morikoRtc && window.__morikoRtc.accept(${JSON.stringify(sdp)})`);
+  try {
+    await evalInRtcWorld(sid, current.page, `window.__morikoRtc && window.__morikoRtc.accept(${JSON.stringify(sdp)})`, {
+      createIfMissing: false,
+    });
+  } catch (error) {
+    sendToPanel(current, {
+      type: 'rtc-error',
+      error: `WebRTC answer failed: ${error instanceof Error ? error.message : String(error)}`,
+    });
+  }
 }
 
 export async function ice(rawSessionId: string, candidate: unknown): Promise<void> {
   const sid = normalizeSessionId(rawSessionId);
   const current = activeSessions.get(sid);
   if (!current || !candidate) return;
-  await evalOnPage(current.page, `window.__morikoRtc && window.__morikoRtc.addIce(${JSON.stringify(candidate)})`);
+  try {
+    await evalInRtcWorld(
+      sid,
+      current.page,
+      `window.__morikoRtc && window.__morikoRtc.addIce(${JSON.stringify(candidate)})`,
+      { createIfMissing: false },
+    );
+  } catch (error) {
+    sendToPanel(current, {
+      type: 'rtc-log',
+      text: `ICE candidate failed: ${error instanceof Error ? error.message : String(error)}`,
+    });
+  }
 }
 
 export function onSignaling(msg: Record<string, unknown>): void {
@@ -209,18 +252,20 @@ export function onSignaling(msg: Record<string, unknown>): void {
     const state = typeof msg.state === 'string' ? msg.state : '';
     sendToPanel(current, { type: 'rtc-state', state });
     if (state === 'failed' || state === 'disconnected') {
-      scheduleRetry(current, 250);
+      scheduleRetry(current, 300);
     }
   } else if (type === 'log') {
     sendToPanel(current, { type: 'rtc-log', text: msg.text });
   } else if (type === 'rtc-ended') {
     sendToPanel(current, { type: 'rtc-state', state: 'capture-ended' });
-    scheduleRetry(current, 180);
+    scheduleRetry(current, 250);
   } else if (type === 'acquiring') {
     sendToPanel(current, { type: 'rtc-state', state: 'acquiring' });
   } else if (type === 'acquire-attempt-failed') {
     sendToPanel(current, { type: 'rtc-state', state: 'acquire-failed', error: msg.error });
   } else if (type === '__pageNavigated') {
+    // Wait until the newly committed document has settled (domcontentloaded)
+    // before restarting WebRTC capture so redirect/POST chains are never interrupted.
     if (current.navDebounce) clearTimeout(current.navDebounce);
     current.navDebounce = setTimeout(() => {
       current.navDebounce = null;
@@ -228,72 +273,24 @@ export function onSignaling(msg: Record<string, unknown>): void {
       if (latest && latest.generation === current.generation) {
         void startForPanel(sid, latest.panel, { retryCount: 0 });
       }
-    }, NAV_DEBOUNCE_MS);
+    }, NAV_SETTLE_DEBOUNCE_MS);
   }
-}
-
-function scheduleGeometrySync(session: ActiveSession): void {
-  if (session.resizeCheckTimer) {
-    clearTimeout(session.resizeCheckTimer);
-    session.resizeCheckTimer = null;
-  }
-  const sid = session.sessionId;
-  const scheduledGen = session.generation;
-  session.resizeCheckTimer = setTimeout(() => {
-    session.resizeCheckTimer = null;
-    const latest = activeSessions.get(sid);
-    if (!latest || latest.generation !== scheduledGen || latest.page.isClosed()) return;
-    void (async () => {
-      const target = latest.desiredViewport;
-      const readSettings = () =>
-        evalOnPageResult<{ active?: boolean; width?: number; height?: number }>(
-          latest.page,
-          'window.__morikoRtc && window.__morikoRtc.getSettings()',
-        );
-      let settings = await readSettings();
-      if (!settings?.active || !(settings.width && settings.height)) return;
-
-      for (let pass = 0; pass < 2; pass++) {
-        const boundsUpdated = await browserManager.calibrateWindowInsetFromCapture(
-          sid,
-          settings.width,
-          settings.height,
-        );
-        if (!boundsUpdated) break;
-        await new Promise((r) => setTimeout(r, 140));
-        if (activeSessions.get(sid)?.generation !== scheduledGen || latest.page.isClosed()) return;
-        await evalOnPageResult(
-          latest.page,
-          `window.__morikoRtc && window.__morikoRtc.resize(${target.width}, ${target.height})`,
-        );
-        await new Promise((r) => setTimeout(r, 200));
-        if (activeSessions.get(sid)?.generation !== scheduledGen || latest.page.isClosed()) return;
-        settings = await readSettings();
-        if (!settings?.active || !(settings.width && settings.height)) return;
-      }
-
-      const sizeKey = `${target.width}x${target.height}`;
-      const dw = Math.abs(settings.width - target.width);
-      const dh = Math.abs(settings.height - target.height);
-      if ((dw > RESIZE_TOLERANCE_PX || dh > RESIZE_TOLERANCE_PX) && latest.lastResizedRetargetKey !== sizeKey) {
-        void startForPanel(sid, latest.panel, { retryCount: 0, retargetKey: sizeKey }).catch(
-          () => undefined,
-        );
-      }
-    })().catch(() => undefined);
-  }, RESIZE_SETTLE_MS);
 }
 
 export async function resize(rawSessionId: string, width: number, height: number): Promise<void> {
   const sid = normalizeSessionId(rawSessionId);
   const current = activeSessions.get(sid);
   if (!current || current.page.isClosed()) return;
-  const w = Math.min(3840, Math.max(320, Math.round(width) & ~1));
-  const h = Math.min(2160, Math.max(240, Math.round(height) & ~1));
-  current.desiredViewport = { width: w, height: h };
-
-  await evalOnPageResult(current.page, `window.__morikoRtc && window.__morikoRtc.resize(${w}, ${h})`);
-  scheduleGeometrySync(current);
+  try {
+    await evalInRtcWorld(sid, current.page, `window.__morikoRtc && window.__morikoRtc.resize(${width}, ${height})`, {
+      createIfMissing: false,
+    });
+  } catch (error) {
+    sendToPanel(current, {
+      type: 'rtc-error',
+      error: `Capture resize failed: ${error instanceof Error ? error.message : String(error)}`,
+    });
+  }
 }
 
 async function retarget(rawSessionId: string): Promise<void> {

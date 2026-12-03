@@ -17,6 +17,7 @@ import {
 } from './icons';
 
 import { cleanupImages } from '../lib/api';
+import { downloadImage } from '../lib/uiHelpers';
 import { MAX_REFERENCE_BYTES, readFileAsDataUrl, referenceFromUrl } from '../lib/imageEdit';
 import { ASPECT_RATIOS, SIZE_MODE_OPTIONS, allowedSizeModes, pixelsValid } from '../lib/imageOutput';
 import { useStore } from '../store/useStore';
@@ -56,18 +57,6 @@ const ratioValue = (ratio: string): number => {
 };
 
 
-const downloadImage = (url: string, prompt: string) => {
-  const slug =
-    prompt
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, '-')
-      .replace(/^-|-$/g, '')
-      .slice(0, 40) || 'image';
-  const anchor = document.createElement('a');
-  anchor.href = url;
-  anchor.download = `moriko-${slug}.jpg`;
-  anchor.click();
-};
 
 
 export function ImageStudio() {

@@ -3,25 +3,96 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { morikoHome } from '../../paths.js';
 import { assertAllowedTarget } from '../spatial-runtime.js';
-import { getBrowserIdentity, getSharedBrowser } from './engine.js';
+import { getHostDisplayResolution, resolveViewportOrHost } from './display.js';
 import {
-  STEALTH_INIT_SCRIPT,
-  applyStealthToPage,
+  getBrowserIdentity,
+  getDefaultBrowserEngine,
+  getEngineCapabilities,
+  getSharedBrowser,
+  setDefaultBrowserEngine,
+  type BrowserEngineMode,
+  type BrowserIdentity,
+} from './engine.js';
+import {
+  isTargetClosedError,
   readStorageStateFile,
   storageStateFileFor,
   writeStorageStateFile,
-  type UserAgentOverride,
+  type BrowserChannel,
 } from './stealth.js';
 import { TAB_CAPTURE_SCRIPT } from './tab-capture.js';
 
 type BrowserContext = import('playwright-core').BrowserContext;
+type CDPSession = import('playwright-core').CDPSession;
 type Page = import('playwright-core').Page;
 type FileChooser = import('playwright-core').FileChooser;
 
+const RTC_ISOLATED_WORLD_NAME = 'moriko_rtc_isolated';
+
+/**
+ * Signal transport prelude, evaluated strictly inside the RTC isolated world.
+ *
+ * `__morikoRtcSignal` pushes JSON payloads onto an in-isolated-world queue and
+ * wakes `__morikoRtcDrain()`, a long-poll promise resolved with the batched
+ * payloads. The Node side drains that queue with `Runtime.evaluate` scoped to
+ * the isolated world's `contextId`, so the whole signaling path needs neither
+ * `Runtime.enable`, nor `Runtime.addBinding`, and never touches the page's
+ * main world or network.
+ */
+const RTC_QUEUE_PRELUDE = String.raw`
+(() => {
+  if (window.__morikoRtcSignalQueueInstalled) return;
+  window.__morikoRtcSignalQueueInstalled = true;
+  const queue = [];
+  const waiters = [];
+  let flushScheduled = false;
+  const flush = () => {
+    // Batch every signal emitted synchronously in the same tick (for example
+    // log() immediately followed by signal({type:'offer'})) before resolving
+    // a waiter. A synchronous flush would resolve on log() and leave the
+    // offer stranded in the queue after startForPanel() already returned.
+    if (flushScheduled) return;
+    flushScheduled = true;
+    queueMicrotask(() => {
+      flushScheduled = false;
+      while (waiters.length > 0 && queue.length > 0) {
+        const resolve = waiters.shift();
+        resolve(queue.splice(0));
+      }
+    });
+  };
+  window.__morikoRtcSignal = (payload) => {
+    try { queue.push(String(payload)); } catch {}
+    flush();
+  };
+  window.__morikoRtcDrain = () => {
+    if (queue.length > 0) return Promise.resolve(queue.splice(0));
+    return new Promise((resolve) => {
+      // Heartbeat: resolve an (empty) batch periodically so the host drain
+      // pump can never wedge on a lost wake-up or a stale context.
+      const timer = setTimeout(() => resolve(queue.splice(0)), 15000);
+      waiters.push((batch) => { clearTimeout(timer); resolve(batch); });
+    });
+  };
+  // Host-side synchronous drain: evalInRtcWorld calls this immediately after
+  // any expression so signals emitted during that evaluation are emitted
+  // before the tool call returns, even when a microtask has not run yet.
+  window.__morikoRtcFlushSync = () => queue.splice(0);
+})();
+`;
+
+interface PageRtcBridge {
+  cdp: CDPSession;
+  contextId: number | null;
+  closed: boolean;
+  /** In-flight isolated-world (re)injection, shared by the pump and callers. */
+  injecting: Promise<void> | null;
+  /** True while the async signal drain pump loop is running for this bridge. */
+  pumping: boolean;
+}
+
 export const WS_OPEN = 1;
 export const DEFAULT_BROWSER_SESSION = 'default';
-export const DEFAULT_VIEWPORT = { width: 1280, height: 720 } as const;
-export const BROWSER_VIEWPORT = DEFAULT_VIEWPORT;
 
 /** Human-paced pointer forwarding while the user drives the takeover panel. */
 const TAKEOVER_MOVE_INTERVAL_MS = 48;
@@ -52,12 +123,6 @@ function sanitizeSessionPathSegment(sessionId: string): string {
   return sessionId.replace(/[^a-zA-Z0-9._-]+/g, '_').slice(0, 64) || DEFAULT_BROWSER_SESSION;
 }
 
-function clampDimension(val: number, min: number, max: number): number {
-  const n = Number.isFinite(val) ? Math.round(val) : min;
-  const clamped = Math.min(max, Math.max(min, n));
-  return Math.max(min, clamped & ~1);
-}
-
 export interface BrowserCursor {
   x: number;
   y: number;
@@ -65,9 +130,30 @@ export interface BrowserCursor {
 }
 
 export interface DiagnosticEntry {
+  seq: number;
   ts: number;
+  tabId?: string;
   kind: 'console' | 'pageerror' | 'http';
   text: string;
+}
+
+export interface NetworkResourceEntry {
+  seq: number;
+  ts: number;
+  tabId: string;
+  url: string;
+  method: string;
+  resourceType: string;
+  status: number;
+  mimeType: string;
+  bytes: number;
+  fromCache: boolean;
+}
+
+export interface CdpClient {
+  send: (method: string, params?: Record<string, unknown>) => Promise<unknown>;
+  on: (event: string, listener: (payload: unknown) => void) => void;
+  off?: (event: string, listener: (payload: unknown) => void) => void;
 }
 
 export interface PanelSubscriber {
@@ -112,23 +198,41 @@ export interface BrowserSession {
   nextTabNumber: number;
 }
 
+export interface BrowserEngineStatus {
+  engine: BrowserEngineMode;
+  defaultEngine: BrowserEngineMode;
+  activeEngine: BrowserEngineMode | null;
+  sessionId: string | null;
+  live: boolean;
+  identity: BrowserIdentity | null;
+  availableEngines: readonly BrowserEngineMode[];
+  nativeChrome: {
+    found: boolean;
+    channel: BrowserChannel | null;
+    executablePath: string | null;
+    isFallback: boolean;
+  };
+}
+
 interface SessionState {
   sessionId: string;
   context: BrowserContext | null;
+  activeEngine: BrowserEngineMode | null;
   ensuring: Promise<BrowserSession> | null;
   tabs: Map<string, BrowserTab>;
   activeTabId: string;
   nextTabNumber: number;
   internalPageCreates: number;
   knownPages: WeakSet<Page>;
-  signalingReadyPages: WeakSet<Page>;
-  viewport: { width: number; height: number };
-  windowInset: { w: number; h: number } | null;
-  screenInfo: { width: number; height: number; dpr: number } | null;
+  rtcBridgePromises: WeakMap<Page, Promise<PageRtcBridge>>;
+  viewport: { width: number; height: number } | null;
   cursor: BrowserCursor;
   userCursor: { x: number; y: number; visible: boolean };
   annotations: Array<{ type: 'rect'; x: number; y: number; w: number; h: number; ts: number }>;
   diagBuffer: DiagnosticEntry[];
+  networkBuffer: NetworkResourceEntry[];
+  nextDiagSeq: number;
+  nextNetSeq: number;
   lastActionTs: number;
   dialogPolicy: { action: 'accept' | 'dismiss' | 'default'; text?: string } | null;
   pendingDialog: {
@@ -165,7 +269,6 @@ interface SessionState {
   moveLoopActive: boolean;
   pendingScroll: { deltaX: number; deltaY: number } | null;
   scrollLoopActive: boolean;
-  uaOverride: UserAgentOverride | null;
   mouseDownAt: Map<'left' | 'right' | 'middle', number>;
 }
 
@@ -179,12 +282,14 @@ function matchHostGlob(host: string, pattern: string): boolean {
 }
 
 class BrowserManager {
-  private static readonly DIAG_CAP = 80;
+  private static readonly DIAG_CAP = 10_000;
+  private static readonly NETWORK_CAP = 20_000;
   private static readonly DOM_CACHE_TTL_MS = 10_000;
-  private static readonly AUDIT_CAP = 200;
+  private static readonly AUDIT_CAP = 10_000;
 
   private sessions = new Map<string, SessionState>();
   private webAccessBySession = new Map<string, boolean>();
+  private engineBySession = new Map<string, BrowserEngineMode>();
   private domainPolicy: { allow?: string[]; block?: string[] } | null = null;
   private storedScripts: Array<{ name: string; matches: string; script: string }> | null = null;
 
@@ -204,20 +309,22 @@ class BrowserManager {
       state = {
         sessionId: sid,
         context: null,
+        activeEngine: null,
         ensuring: null,
         tabs: new Map(),
         activeTabId: '',
         nextTabNumber: 1,
         internalPageCreates: 0,
         knownPages: new WeakSet(),
-        signalingReadyPages: new WeakSet(),
-        viewport: { width: DEFAULT_VIEWPORT.width, height: DEFAULT_VIEWPORT.height },
-        windowInset: null,
-        screenInfo: null,
+        rtcBridgePromises: new WeakMap(),
+        viewport: null,
         cursor: { x: 0, y: 0, visible: false },
         userCursor: { x: 0, y: 0, visible: false },
         annotations: [],
         diagBuffer: [],
+        networkBuffer: [],
+        nextDiagSeq: 1,
+        nextNetSeq: 1,
         lastActionTs: Date.now(),
         dialogPolicy: null,
         pendingDialog: null,
@@ -239,7 +346,6 @@ class BrowserManager {
         moveLoopActive: false,
         pendingScroll: null,
         scrollLoopActive: false,
-        uaOverride: null,
         mouseDownAt: new Map(),
       };
       this.sessions.set(sid, state);
@@ -247,129 +353,49 @@ class BrowserManager {
     return state;
   }
 
+  private resolveSessionViewport(s: SessionState): { width: number; height: number } {
+    if (!s.viewport) {
+      const host = getHostDisplayResolution();
+      s.viewport = { width: host.width, height: host.height };
+    }
+    return { ...s.viewport };
+  }
+
   getViewport(sessionId?: string): { width: number; height: number } {
-    return { ...this.getOrCreateState(sessionId).viewport };
+    return this.resolveSessionViewport(this.getOrCreateState(sessionId));
   }
 
-  /**
-   * Stores reported host window screen metrics without mutating DPR or closing
-   * the context; interactive viewports strictly follow DPR 1 and .bp-stage.
-   */
-  setScreenInfo(info: { width: number; height: number; dpr: number }, sessionId?: string): void {
-    const s = this.getOrCreateState(sessionId);
-    s.screenInfo = { width: info.width, height: info.height, dpr: 1 };
-  }
-
-  getScreenInfo(sessionId?: string): { width: number; height: number; dpr: number } | null {
-    return this.getOrCreateState(sessionId).screenInfo;
-  }
-
-  private async withPageWindowCdp<T>(
-    s: SessionState,
+  async withPageCdp<T>(
     page: Page,
-    fn: (
-      cdp: { send: (method: string, params?: Record<string, unknown>) => Promise<unknown> },
-      windowId: number,
-    ) => Promise<T>,
-  ): Promise<T | null> {
-    if (page.isClosed() || !s.context) return null;
+    fn: (cdp: CdpClient) => Promise<T>,
+    sessionId?: string,
+  ): Promise<T> {
+    const s = this.getOrCreateState(sessionId);
+    if (page.isClosed() || !s.context) {
+      throw new Error('Browser page or context is not active.');
+    }
+    const cdp = (await s.context.newCDPSession(page)) as unknown as CdpClient & {
+      detach: () => Promise<void>;
+    };
     try {
-      const cdp = (await s.context.newCDPSession(page)) as unknown as {
-        send: (method: string, params?: Record<string, unknown>) => Promise<unknown>;
-        detach: () => Promise<void>;
-      };
-      try {
-        const info = (await cdp.send('Browser.getWindowForTarget')) as { windowId?: number } | undefined;
-        if (typeof info?.windowId !== 'number') return null;
-        return await fn(cdp, info.windowId);
-      } finally {
-        await cdp.detach().catch(() => undefined);
-      }
-    } catch {
-      return null;
+      return await fn(cdp);
+    } finally {
+      await cdp.detach().catch(() => undefined);
     }
   }
 
   /**
-   * Matches the page's emulated viewport AND expands the host browser window's
-   * outer bounds by the measured chrome/infobar inset so headless capture never
-   * clips or aspect-locks the active tab content.
+   * Aligns the page viewport strictly to the session's authoritative resolution
+   * (derived from the host device display) without mutating outer window bounds.
    */
   async syncPageViewportAndBounds(page: Page, sessionId?: string): Promise<void> {
     if (page.isClosed()) return;
     const s = this.getOrCreateState(sessionId);
+    const vp = this.resolveSessionViewport(s);
     const cur = page.viewportSize();
-    if (!cur || cur.width !== s.viewport.width || cur.height !== s.viewport.height) {
-      await page.setViewportSize(s.viewport).catch(() => undefined);
+    if (!cur || cur.width !== vp.width || cur.height !== vp.height) {
+      await page.setViewportSize(vp);
     }
-    if (!s.windowInset || (s.windowInset.w <= 0 && s.windowInset.h <= 0)) return;
-    const inset = s.windowInset;
-    await this.withPageWindowCdp(s, page, async (cdp, windowId) => {
-      await cdp.send('Browser.setWindowBounds', {
-        windowId,
-        bounds: {
-          width: s.viewport.width + inset.w,
-          height: s.viewport.height + inset.h,
-        },
-      });
-    });
-  }
-
-  /**
-   * Compares live getDisplayMedia track dimensions against outer BrowserWindow
-   * bounds to learn the host chrome + capture-infobar frame inset and expand
-   * the window bounds if any axis was clipped.
-   */
-  async calibrateWindowInsetFromCapture(
-    sessionId: string,
-    trackW: number,
-    trackH: number,
-  ): Promise<boolean> {
-    if (!(trackW > 0) || !(trackH > 0)) return false;
-    const s = this.getOrCreateState(sessionId);
-    const active = s.tabs.get(s.activeTabId)?.page;
-    if (!active || active.isClosed()) return false;
-
-    const updated = await this.withPageWindowCdp(s, active, async (cdp, windowId) => {
-      const res = (await cdp.send('Browser.getWindowBounds', { windowId })) as
-        | { bounds?: { width?: number; height?: number } }
-        | undefined;
-      const bw = Number(res?.bounds?.width) || 0;
-      const bh = Number(res?.bounds?.height) || 0;
-      if (!(bw > 0) || !(bh > 0)) return false;
-
-      const obsW = bw - trackW;
-      const obsH = bh - trackH;
-      const prevW = s.windowInset?.w ?? 0;
-      const prevH = s.windowInset?.h ?? 0;
-
-      // Ignore implausibly huge deltas (e.g. aspect-locked old stream) so only real window chrome is learned.
-      const nextW =
-        trackW < s.viewport.width && obsW > prevW && obsW <= 96
-          ? obsW
-          : prevW;
-      const nextH =
-        trackH < s.viewport.height && obsH > prevH && obsH <= 240
-          ? obsH
-          : prevH;
-
-      if (s.windowInset !== null && nextW === prevW && nextH === prevH) {
-        return false;
-      }
-      s.windowInset = { w: nextW, h: nextH };
-      if (nextW === 0 && nextH === 0) return false;
-
-      await cdp.send('Browser.setWindowBounds', {
-        windowId,
-        bounds: {
-          width: s.viewport.width + nextW,
-          height: s.viewport.height + nextH,
-        },
-      });
-      return nextW !== prevW || nextH !== prevH;
-    });
-
-    return updated === true;
   }
 
   async setViewport(
@@ -378,10 +404,10 @@ class BrowserManager {
     sessionId?: string,
   ): Promise<{ width: number; height: number }> {
     const s = this.getOrCreateState(sessionId);
-    const w = clampDimension(width, 320, 3840);
-    const h = clampDimension(height, 240, 2160);
-    const changed = s.viewport.width !== w || s.viewport.height !== h;
-    s.viewport = { width: w, height: h };
+    const next = resolveViewportOrHost({ width, height });
+    const prev = s.viewport;
+    const changed = !prev || prev.width !== next.width || prev.height !== next.height;
+    s.viewport = { ...next };
 
     const active = s.tabs.get(s.activeTabId)?.page;
     if (active && !active.isClosed()) {
@@ -389,16 +415,16 @@ class BrowserManager {
     }
     for (const tab of s.tabs.values()) {
       if (tab.page !== active && !tab.page.isClosed()) {
-        void tab.page.setViewportSize(s.viewport).catch(() => undefined);
+        await tab.page.setViewportSize(next);
       }
     }
     if (changed) {
-      this.broadcast({ type: 'viewport', width: w, height: h }, s.sessionId);
+      this.broadcast({ type: 'viewport', width: next.width, height: next.height }, s.sessionId);
       if (this.resizeCapture) {
-        void this.resizeCapture(s.sessionId, w, h).catch(() => undefined);
+        await this.resizeCapture(s.sessionId, next.width, next.height);
       }
     }
-    return { width: w, height: h };
+    return { ...next };
   }
 
   async ensureContext(sessionId?: string): Promise<BrowserSession> {
@@ -415,12 +441,13 @@ class BrowserManager {
     if (s.ensuring) return s.ensuring;
 
     s.ensuring = (async () => {
-      const browser = await getSharedBrowser();
-      // Restore the persisted profile so a Cloudflare clearance earned once is
-      // reused on later sessions instead of starting from an empty cookie jar.
+      const vp = this.resolveSessionViewport(s);
+      const engineMode = this.getEngineMode(s.sessionId);
+      const browser = await getSharedBrowser(engineMode);
+      // Restore the persisted profile so cookies & session state survive restarts.
       const restored = readStorageStateFile(this.storageStateFile(s.sessionId));
       const context = await browser.newContext({
-        viewport: { ...s.viewport },
+        viewport: { ...vp },
         deviceScaleFactor: 1,
         acceptDownloads: true,
         locale: 'en-US',
@@ -428,8 +455,7 @@ class BrowserManager {
       });
 
       s.context = context;
-      s.uaOverride = getBrowserIdentity()?.ua ?? null;
-      await context.addInitScript(STEALTH_INIT_SCRIPT).catch(() => undefined);
+      s.activeEngine = engineMode;
       s.tabs.clear();
       s.activeTabId = '';
       s.nextTabNumber = 1;
@@ -458,7 +484,7 @@ class BrowserManager {
         s.internalPageCreates = Math.max(0, s.internalPageCreates - 1);
       }
 
-      await firstPage.setViewportSize(s.viewport).catch(() => undefined);
+      await firstPage.setViewportSize(vp);
       await this.registerTabPage(s, firstPage, true);
 
       return {
@@ -477,7 +503,8 @@ class BrowserManager {
 
   private async registerPopupPage(s: SessionState, popupPage: Page): Promise<void> {
     if (s.knownPages.has(popupPage) || popupPage.isClosed()) return;
-    await popupPage.setViewportSize(s.viewport).catch(() => undefined);
+    const vp = this.resolveSessionViewport(s);
+    await popupPage.setViewportSize(vp);
     await this.registerTabPage(s, popupPage, true);
     this.notifyTabsChanged(s.sessionId);
     if (this.retargetCapture) {
@@ -487,7 +514,6 @@ class BrowserManager {
 
   private async registerTabPage(s: SessionState, page: Page, activate: boolean): Promise<BrowserTab> {
     s.knownPages.add(page);
-    if (s.context) await applyStealthToPage(s.context, page, s.uaOverride);
     const id = `tab-${s.nextTabNumber}`;
     s.nextTabNumber += 1;
     const tab: BrowserTab = { id, page, loading: false };
@@ -497,7 +523,6 @@ class BrowserManager {
     }
 
     this.attachDiagnostics(s, page, tab);
-    await this.ensurePageSignalingReady(s.sessionId, page);
 
     page.on('close', () => {
       const existed = s.tabs.delete(id);
@@ -518,21 +543,276 @@ class BrowserManager {
       this.notifyTabsChanged(s.sessionId);
     });
 
+    // Attach WebRTC signaling only when a live browser panel subscriber is active.
+    if (s.subscribers.size > 0) {
+      await this.ensurePageSignalingReady(s.sessionId, page).catch((error) => {
+        console.warn(`[browser] initial signaling setup deferred for ${id}: ${error instanceof Error ? error.message : String(error)}`);
+      });
+    }
+
     return tab;
+  }
+
+  private async getOrCreateRtcBridge(s: SessionState, page: Page): Promise<PageRtcBridge> {
+    let bridgePromise = s.rtcBridgePromises.get(page);
+    if (!bridgePromise) {
+      bridgePromise = (async () => {
+        const cdp = await page.context().newCDPSession(page);
+        const bridge: PageRtcBridge = { cdp, contextId: null, closed: false, injecting: null, pumping: false };
+
+        page.once('close', () => {
+          bridge.closed = true;
+          bridge.contextId = null;
+          s.rtcBridgePromises.delete(page);
+          void cdp.detach().catch(() => undefined);
+        });
+
+        // Page-level navigation tracking only. `Page.enable` is a browser-side
+        // subscription: it does NOT attach a debugger to any JavaScript
+        // execution context (unlike Runtime.enable) and is undetectable by the
+        // target page. Only the top frame's navigation invalidates the
+        // isolated world; iframe navigations keep their own frame ids.
+        await cdp.send('Page.enable');
+        cdp.on('Page.frameNavigated', (evt: { frame?: { id?: string; parentId?: string } }) => {
+          if (evt.frame?.id && !evt.frame.parentId) {
+            bridge.contextId = null;
+          }
+        });
+
+        // Long-poll drain pump: reads batched signals out of the isolated
+        // world via Runtime.evaluate({ contextId }) — no Runtime domain
+        // subscription is ever enabled on this session.
+        this.startRtcSignalDrainPump(s, page, bridge);
+
+        return bridge;
+      })().catch((error) => {
+        s.rtcBridgePromises.delete(page);
+        throw error;
+      });
+      s.rtcBridgePromises.set(page, bridgePromise);
+    }
+    return bridgePromise;
+  }
+
+  private startRtcSignalDrainPump(s: SessionState, page: Page, bridge: PageRtcBridge): void {
+    if (bridge.pumping) return;
+    bridge.pumping = true;
+    void this.runRtcSignalDrainPump(s, page, bridge);
+  }
+
+  private async runRtcSignalDrainPump(s: SessionState, page: Page, bridge: PageRtcBridge): Promise<void> {
+    try {
+      while (!bridge.closed && !page.isClosed()) {
+        if (bridge.contextId === null) {
+          // (Re)build the isolated world after a top-frame navigation.
+          try {
+            await this.injectRtcWorld(s, page, bridge);
+          } catch {
+            await sleep(120);
+          }
+          continue;
+        }
+        const contextId = bridge.contextId;
+        try {
+          const res = await bridge.cdp.send('Runtime.evaluate', {
+            contextId,
+            expression: 'window.__morikoRtcDrain()',
+            awaitPromise: true,
+            returnByValue: true,
+          });
+          if (bridge.closed || page.isClosed()) break;
+          if (res.exceptionDetails) {
+            bridge.contextId = null;
+            continue;
+          }
+          const batch = (res.result as { value?: unknown } | undefined)?.value;
+          if (Array.isArray(batch)) {
+            for (const raw of batch) {
+              try {
+                const parsed = JSON.parse(String(raw)) as Record<string, unknown>;
+                if (parsed && typeof parsed === 'object') {
+                  this.emitSignaling(s.sessionId, page, parsed);
+                }
+              } catch {
+                // A malformed payload is dropped; the rest of the batch stays valid.
+              }
+            }
+          }
+        } catch (error) {
+          if (bridge.closed || page.isClosed()) break;
+          const message = error instanceof Error ? error.message : String(error);
+          if (
+            /Cannot find context with specified id|Execution context was destroyed|Target closed|Session (is )?closed|detached/i.test(
+              message,
+            )
+          ) {
+            bridge.contextId = null;
+            continue;
+          }
+          await sleep(250);
+        }
+      }
+    } finally {
+      bridge.pumping = false;
+    }
+  }
+
+  private injectRtcWorld(_s: SessionState, _page: Page, bridge: PageRtcBridge): Promise<void> {
+    if (!bridge.injecting) {
+      bridge.injecting = (async () => {
+        const contextId = await this.ensureIsolatedTopContext(bridge);
+        // 1) Signal queue prelude: installs __morikoRtcSignal / __morikoRtcDrain
+        //    inside this isolated world only. Main world untouched.
+        const prelude = await bridge.cdp.send('Runtime.evaluate', {
+          contextId,
+          expression: RTC_QUEUE_PRELUDE,
+          awaitPromise: false,
+          returnByValue: true,
+        });
+        if (prelude.exceptionDetails) {
+          bridge.contextId = null;
+          const detail =
+            (prelude.exceptionDetails as { exception?: { description?: string }; text?: string }).exception
+              ?.description ||
+            (prelude.exceptionDetails as { text?: string }).text ||
+            'Failed to initialize the isolated WebRTC signal queue';
+          throw new Error(detail);
+        }
+        // 2) TAB_CAPTURE_SCRIPT is idempotent (`if (window.__morikoRtc) return;`) and runs
+        //    exclusively inside the top-frame isolated world without polluting the main
+        //    world or any same-origin / cross-origin iframe.
+        const res = await bridge.cdp.send('Runtime.evaluate', {
+          contextId,
+          expression: TAB_CAPTURE_SCRIPT,
+          awaitPromise: false,
+          returnByValue: true,
+        });
+        if (res.exceptionDetails) {
+          bridge.contextId = null;
+          const detail =
+            res.exceptionDetails.exception?.description ||
+            res.exceptionDetails.text ||
+            'Failed to initialize isolated WebRTC capture script';
+          throw new Error(detail);
+        }
+      })().finally(() => {
+        bridge.injecting = null;
+      });
+    }
+    return bridge.injecting;
+  }
+
+  private async ensureIsolatedTopContext(bridge: PageRtcBridge): Promise<number> {
+    if (bridge.contextId !== null) return bridge.contextId;
+    const { frameTree } = await bridge.cdp.send('Page.getFrameTree');
+    const topFrameId = frameTree.frame.id;
+    const { executionContextId } = await bridge.cdp.send('Page.createIsolatedWorld', {
+      frameId: topFrameId,
+      worldName: RTC_ISOLATED_WORLD_NAME,
+    });
+    bridge.contextId = executionContextId;
+    return executionContextId;
   }
 
   async ensurePageSignalingReady(sessionId: string, page: Page): Promise<void> {
     const s = this.getOrCreateState(sessionId);
-    if (s.signalingReadyPages.has(page) || page.isClosed()) return;
-    s.signalingReadyPages.add(page);
+    if (page.isClosed()) return;
+    const bridge = await this.getOrCreateRtcBridge(s, page);
+    if (bridge.closed || page.isClosed()) return;
+
     try {
-      await page.addInitScript(TAB_CAPTURE_SCRIPT);
-      await page.exposeFunction('__morikoRtcSignal', (msg: Record<string, unknown>) => {
-        this.emitSignaling(s.sessionId, page, msg);
-      }).catch(() => undefined);
-      await page.evaluate(TAB_CAPTURE_SCRIPT).catch(() => undefined);
+      await this.injectRtcWorld(s, page, bridge);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (/Cannot find context with specified id|Execution context was destroyed/i.test(message) && !page.isClosed()) {
+        bridge.contextId = null;
+        await this.injectRtcWorld(s, page, bridge);
+        return;
+      }
+      throw error;
+    }
+  }
+
+  private async drainRtcSignalsSync(
+    sessionId: string,
+    page: Page,
+    bridge: PageRtcBridge,
+    contextId: number,
+  ): Promise<void> {
+    try {
+      const res = await bridge.cdp.send('Runtime.evaluate', {
+        contextId,
+        expression: 'window.__morikoRtcFlushSync ? window.__morikoRtcFlushSync() : []',
+        awaitPromise: false,
+        returnByValue: true,
+      });
+      if (res.exceptionDetails) return;
+      const batch = (res.result as { value?: unknown } | undefined)?.value;
+      if (!Array.isArray(batch)) return;
+      for (const raw of batch) {
+        try {
+          const parsed = JSON.parse(String(raw)) as Record<string, unknown>;
+          if (parsed && typeof parsed === 'object') {
+            this.emitSignaling(sessionId, page, parsed);
+          }
+        } catch {
+          // A malformed payload is dropped; the rest of the batch stays valid.
+        }
+      }
     } catch {
-      s.signalingReadyPages.delete(page);
+      // Best-effort flush: the async pump remains the fallback transport.
+    }
+  }
+
+  async evalInRtcWorld<T = unknown>(
+    sessionId: string,
+    page: Page,
+    expression: string,
+    opts: { createIfMissing?: boolean } = {},
+  ): Promise<T | null> {
+    const s = this.getOrCreateState(sessionId);
+    if (page.isClosed()) return null;
+
+    let bridge: PageRtcBridge;
+    if (opts.createIfMissing === false) {
+      const existing = s.rtcBridgePromises.get(page);
+      if (!existing) return null;
+      bridge = await existing;
+      if (bridge.closed || bridge.contextId === null || page.isClosed()) return null;
+    } else {
+      await this.ensurePageSignalingReady(s.sessionId, page);
+      const existing = s.rtcBridgePromises.get(page);
+      if (!existing) return null;
+      bridge = await existing;
+      if (bridge.closed || bridge.contextId === null || page.isClosed()) return null;
+    }
+
+    const contextId = bridge.contextId;
+    try {
+      const res = await bridge.cdp.send('Runtime.evaluate', {
+        contextId,
+        expression,
+        awaitPromise: true,
+        returnByValue: true,
+      });
+      // Flush anything signalled during the evaluation before returning. This
+      // closes the log()+offer() same-tick race even if the drain pump has not
+      // woken up yet.
+      await this.drainRtcSignalsSync(sessionId, page, bridge, contextId);
+      if (res.exceptionDetails) {
+        const detail =
+          res.exceptionDetails.exception?.description ||
+          res.exceptionDetails.text ||
+          'Isolated WebRTC evaluation failed';
+        throw new Error(detail);
+      }
+      return (res.result?.value ?? null) as T | null;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (/Cannot find context with specified id|Execution context was destroyed/i.test(message)) {
+        if (bridge.contextId === contextId) bridge.contextId = null;
+      }
+      throw error;
     }
   }
 
@@ -557,7 +837,24 @@ class BrowserManager {
     if (!tab || tab.page.isClosed()) {
       throw new Error(`No tab "${tabId}" exists in session "${s.sessionId}".`);
     }
+    if (s.activeTabId !== tab.id) {
+      await tab.page.bringToFront?.().catch(() => undefined);
+    }
     return tab.page;
+  }
+
+  getActiveTabId(sessionId?: string): string | undefined {
+    const s = this.sessions.get(normalizeSessionId(sessionId));
+    return s?.activeTabId || undefined;
+  }
+
+  getTabIdForPage(page: Page, sessionId?: string): string | undefined {
+    const s = this.sessions.get(normalizeSessionId(sessionId));
+    if (!s) return undefined;
+    for (const tab of s.tabs.values()) {
+      if (tab.page === page) return tab.id;
+    }
+    return undefined;
   }
 
   async openInNewTab(sessionId?: string): Promise<BrowserTab> {
@@ -588,9 +885,9 @@ class BrowserManager {
     const session = await this.ensureContext(s.sessionId);
     s.internalPageCreates += 1;
     try {
+      const vp = this.resolveSessionViewport(s);
       const page = await session.context.newPage();
-      await applyStealthToPage(session.context, page, s.uaOverride);
-      await page.setViewportSize(s.viewport).catch(() => undefined);
+      await page.setViewportSize(vp);
       return page;
     } finally {
       s.internalPageCreates = Math.max(0, s.internalPageCreates - 1);
@@ -622,9 +919,10 @@ class BrowserManager {
     if (!tab || tab.page.isClosed()) {
       throw new Error(`No tab "${tabId}" exists.`);
     }
+    const vp = this.resolveSessionViewport(s);
     s.activeTabId = tabId;
-    await tab.page.bringToFront().catch(() => undefined);
-    await tab.page.setViewportSize(s.viewport).catch(() => undefined);
+    await tab.page.bringToFront();
+    await tab.page.setViewportSize(vp);
     this.notifyTabsChanged(s.sessionId);
     if (this.retargetCapture) {
       void this.retargetCapture(s.sessionId).catch(() => undefined);
@@ -709,11 +1007,11 @@ class BrowserManager {
     page.on('console', (msg: { type(): string; text(): string }) => {
       const type = msg.type();
       if (type === 'error' || type === 'warning') {
-        this.pushDiag(s, { kind: 'console', text: `${type}: ${msg.text().slice(0, 300)}` });
+        this.pushDiag(s, { tabId: tab.id, kind: 'console', text: `${type}: ${msg.text()}` });
       }
     });
     page.on('pageerror', (err: unknown) => {
-      this.pushDiag(s, { kind: 'pageerror', text: String(err).slice(0, 300) });
+      this.pushDiag(s, { tabId: tab.id, kind: 'pageerror', text: String(err) });
     });
     page.on('dialog', (dialog) => {
       if (s.takeoverActive && s.subscribers.size > 0) {
@@ -748,8 +1046,8 @@ class BrowserManager {
       }
 
       const p = s.dialogPolicy;
-      const summary = `dialog ${dialog.type()}: "${dialog.message().slice(0, 120)}" → ${p?.action === 'accept' ? 'accepted' : p?.action === 'dismiss' ? 'dismissed' : 'dismissed (default)'}`;
-      this.pushDiag(s, { kind: 'console', text: summary });
+      const summary = `dialog ${dialog.type()}: "${dialog.message().slice(0, 240)}" → ${p?.action === 'accept' ? 'accepted' : p?.action === 'dismiss' ? 'dismissed' : 'dismissed (default)'}`;
+      this.pushDiag(s, { tabId: tab.id, kind: 'console', text: summary });
       void (p?.action === 'accept' ? dialog.accept(p.text) : dialog.dismiss()).catch(() => undefined);
     });
 
@@ -765,9 +1063,34 @@ class BrowserManager {
       void this.captureUserDownload(s, download);
     });
 
-    page.on('response', (res: { status(): number; url(): string }) => {
-      if (res.status() >= 400) {
-        this.pushDiag(s, { kind: 'http', text: `HTTP ${res.status()} ${res.url().slice(0, 200)}` });
+    page.on('response', (res) => {
+      const status = res.status();
+      const url = res.url();
+      if (status >= 400) {
+        this.pushDiag(s, { tabId: tab.id, kind: 'http', text: `HTTP ${status} ${url}` });
+      }
+      try {
+        const req = res.request();
+        const headers = res.headers();
+        const rawLen = headers['content-length'];
+        const bytes = rawLen ? Number.parseInt(rawLen, 10) || 0 : 0;
+        const mimeType = (headers['content-type'] ?? '').split(';')[0].trim().toLowerCase();
+        s.networkBuffer.push({
+          seq: s.nextNetSeq++,
+          ts: Date.now(),
+          tabId: tab.id,
+          url,
+          method: req.method(),
+          resourceType: req.resourceType(),
+          status,
+          mimeType,
+          bytes,
+          fromCache: status === 304,
+        });
+        if (s.networkBuffer.length > BrowserManager.NETWORK_CAP) {
+          s.networkBuffer.splice(0, s.networkBuffer.length - BrowserManager.NETWORK_CAP);
+        }
+      } catch {
       }
     });
 
@@ -792,6 +1115,9 @@ class BrowserManager {
     page.on('load', markIdle);
     page.on('domcontentloaded', () => {
       this.notifyTabsChanged(s.sessionId);
+      if (this.signalingSink && s.subscribers.size > 0) {
+        this.signalingSink({ type: '__pageNavigated', __page: page, __sessionId: s.sessionId });
+      }
     });
 
     page.on('framenavigated', (frame) => {
@@ -800,9 +1126,6 @@ class BrowserManager {
       this.notifyTabsChanged(s.sessionId);
       if (s.activeTabId === tab.id) {
         this.broadcast({ type: 'nav-state', loading: tab.loading, url: page.url() }, s.sessionId);
-      }
-      if (this.signalingSink) {
-        this.signalingSink({ type: '__pageNavigated', __page: page, __sessionId: s.sessionId });
       }
     });
   }
@@ -938,17 +1261,27 @@ class BrowserManager {
           }
           const target = (sel ? document.querySelector(sel) : null) || document.documentElement;
           if (!target) return;
-          const state = { count: 0, lastText: '' };
+          const state = { count: 0, lastText: '', attrChanges: [] };
           globalThis.__morikoMutations = state;
           const obs = new MutationObserver((muts) => {
             state.count += muts.length;
             for (const m of muts) {
               if (m.addedNodes && m.addedNodes.length) {
-                state.lastText = (m.addedNodes[0].textContent || '').trim().slice(0, 120);
+                state.lastText = (m.addedNodes[0].textContent || '').trim().slice(0, 240);
+              }
+              if (m.type === 'attributes' && m.attributeName && m.target && m.target.nodeType === 1) {
+                const el = m.target;
+                state.attrChanges.push({
+                  tag: el.tagName.toLowerCase(),
+                  id: el.id || undefined,
+                  attr: m.attributeName,
+                  from: m.oldValue,
+                  to: el.getAttribute(m.attributeName),
+                });
               }
             }
           });
-          obs.observe(target, { childList: true, subtree: true, characterData: true });
+          obs.observe(target, { childList: true, subtree: true, characterData: true, attributes: true, attributeOldValue: true });
           globalThis.__morikoMutationsStop = () => {
             try { obs.disconnect(); } catch {}
             delete globalThis.__morikoMutationsStop;
@@ -972,32 +1305,98 @@ class BrowserManager {
     ).catch(() => undefined);
   }
 
-  private pushDiag(s: SessionState, entry: { kind: 'console' | 'pageerror' | 'http'; text: string }): void {
-    s.diagBuffer.push({ ts: Date.now(), ...entry });
+  private pushDiag(s: SessionState, entry: { tabId?: string; kind: 'console' | 'pageerror' | 'http'; text: string }): void {
+    s.diagBuffer.push({ seq: s.nextDiagSeq++, ts: Date.now(), ...entry });
     if (s.diagBuffer.length > BrowserManager.DIAG_CAP) {
       s.diagBuffer.splice(0, s.diagBuffer.length - BrowserManager.DIAG_CAP);
     }
   }
 
+  getDiagnosticsCursor(sessionId?: string): number {
+    const s = this.getOrCreateState(sessionId);
+    return s.nextDiagSeq - 1;
+  }
+
+  getNetworkCursor(sessionId?: string): number {
+    const s = this.getOrCreateState(sessionId);
+    return s.nextNetSeq - 1;
+  }
+
+  getDiagnosticsSinceSeq(
+    afterSeq: number,
+    options?: { tabId?: string; allTabs?: boolean },
+    sessionId?: string,
+  ): DiagnosticEntry[] {
+    const s = this.getOrCreateState(sessionId);
+    const filterTab = options?.allTabs ? undefined : (options?.tabId || s.activeTabId || undefined);
+    return s.diagBuffer.filter((e) => e.seq > afterSeq && (!filterTab || !e.tabId || e.tabId === filterTab));
+  }
+
+  getNetworkSinceSeq(
+    afterSeq: number,
+    options?: { tabId?: string; allTabs?: boolean },
+    sessionId?: string,
+  ): NetworkResourceEntry[] {
+    const s = this.getOrCreateState(sessionId);
+    const filterTab = options?.allTabs ? undefined : (options?.tabId || s.activeTabId || undefined);
+    return s.networkBuffer.filter((e) => e.seq > afterSeq && (!filterTab || e.tabId === filterTab));
+  }
+
   getDiagnostics(
     sinceTs?: number,
     sessionId?: string,
+    options?: { tabId?: string; allTabs?: boolean },
   ): {
     sinceTs: number;
-    console: Array<{ ts: number; text: string }>;
-    pageErrors: Array<{ ts: number; text: string }>;
-    http: Array<{ ts: number; text: string }>;
+    tabId?: string;
+    console: Array<{ ts: number; text: string; tabId?: string }>;
+    pageErrors: Array<{ ts: number; text: string; tabId?: string }>;
+    http: Array<{ ts: number; text: string; tabId?: string }>;
   } {
     const s = this.getOrCreateState(sessionId);
     const since = sinceTs ?? s.lastActionTs;
+    const filterTab = options?.allTabs ? undefined : (options?.tabId || s.activeTabId || undefined);
     const pick = (kind: DiagnosticEntry['kind']) =>
-      s.diagBuffer.filter((e) => e.ts >= since && e.kind === kind).map((e) => ({ ts: e.ts, text: e.text }));
+      s.diagBuffer
+        .filter((e) => e.ts >= since && e.kind === kind && (!filterTab || !e.tabId || e.tabId === filterTab))
+        .map((e) => ({ ts: e.ts, text: e.text, ...(e.tabId ? { tabId: e.tabId } : {}) }));
     return {
       sinceTs: since,
+      ...(filterTab ? { tabId: filterTab } : {}),
       console: pick('console'),
       pageErrors: pick('pageerror'),
       http: pick('http'),
     };
+  }
+
+  getNetworkLog(
+    options?: { tabId?: string; types?: string[]; query?: string; limit?: number; clear?: boolean },
+    sessionId?: string,
+  ): { totalCaptured: number; entries: NetworkResourceEntry[] } {
+    const s = this.getOrCreateState(sessionId);
+    const totalCaptured = s.networkBuffer.length;
+    let entries = [...s.networkBuffer];
+    if (options?.tabId) {
+      entries = entries.filter((entry) => entry.tabId === options.tabId);
+    }
+    if (options?.types && options.types.length > 0) {
+      const allowed = new Set(options.types.map((t) => t.toLowerCase()));
+      entries = entries.filter((entry) => allowed.has(entry.resourceType.toLowerCase()));
+    }
+    if (options?.query) {
+      const needle = options.query.toLowerCase();
+      entries = entries.filter(
+        (entry) =>
+          entry.url.toLowerCase().includes(needle) ||
+          entry.mimeType.toLowerCase().includes(needle),
+      );
+    }
+    const rawLimit = options?.limit;
+    const sliced = rawLimit === 0
+      ? entries
+      : entries.slice(-Math.max(1, Math.round(rawLimit ?? 60)));
+    if (options?.clear) s.networkBuffer.length = 0;
+    return { totalCaptured, entries: sliced };
   }
 
   setDialogPolicy(
@@ -1203,15 +1602,168 @@ class BrowserManager {
     }
     s.pendingFileChooser = null;
     s.context = null;
+    s.activeEngine = null;
     s.tabs.clear();
     s.activeTabId = '';
     s.cursor.visible = false;
     s.mouseButtonsDown.clear();
     s.mouseDownAt.clear();
-    s.uaOverride = null;
     s.pendingMove = null;
     s.pendingScroll = null;
     s.domCache.clear();
+  }
+
+  getEngineMode(sessionId?: string): BrowserEngineMode {
+    if (sessionId !== undefined) {
+      const sid = normalizeSessionId(sessionId);
+      const override = this.engineBySession.get(sid);
+      if (override) return override;
+    }
+    return getDefaultBrowserEngine();
+  }
+
+  getActiveSessionEngine(sessionId?: string): BrowserEngineMode | null {
+    const s = this.sessions.get(normalizeSessionId(sessionId));
+    return s && s.context ? s.activeEngine : null;
+  }
+
+  getEngineStatus(sessionId?: string): BrowserEngineStatus {
+    const hasSession = typeof sessionId === 'string' && sessionId.trim().length > 0;
+    const sid = hasSession ? normalizeSessionId(sessionId) : null;
+    const engine = this.getEngineMode(sid ?? undefined);
+    const activeEngine = sid ? this.getActiveSessionEngine(sid) : this.getActiveSessionEngine();
+    const caps = getEngineCapabilities();
+    const identity = getBrowserIdentity(activeEngine ?? engine);
+    return {
+      engine,
+      defaultEngine: caps.defaultEngine,
+      activeEngine,
+      sessionId: sid,
+      live: sid ? this.isLive(sid) : [...this.sessions.values()].some((st) => Boolean(st.context && st.tabs.size > 0)),
+      identity,
+      availableEngines: caps.availableEngines,
+      nativeChrome: caps.nativeChrome,
+    };
+  }
+
+  async setEngineMode(
+    mode: BrowserEngineMode,
+    options: { sessionId?: string; persistDefault?: boolean; relaunch?: boolean } = {},
+  ): Promise<BrowserEngineStatus> {
+    const hasSession = typeof options.sessionId === 'string' && options.sessionId.trim().length > 0;
+    const sid = hasSession ? normalizeSessionId(options.sessionId) : undefined;
+    const persistDefault = options.persistDefault !== false;
+    const relaunch = options.relaunch !== false;
+
+    if (persistDefault) {
+      setDefaultBrowserEngine(mode);
+    }
+    if (sid) {
+      this.engineBySession.set(sid, mode);
+    } else {
+      // Global switch updates default preference and aligns existing session overrides.
+      this.engineBySession.clear();
+    }
+
+    const targetSessions: SessionState[] = [];
+    if (sid) {
+      const existing = this.sessions.get(sid);
+      if (existing) targetSessions.push(existing);
+    } else {
+      for (const st of this.sessions.values()) {
+        if (st.context || st.subscribers.size > 0) {
+          targetSessions.push(st);
+        }
+      }
+    }
+
+    for (const s of targetSessions) {
+      if (s.ensuring) {
+        await s.ensuring.catch(() => undefined);
+      }
+      const wasLive = Boolean(s.context && s.tabs.size > 0);
+      const hadSubscribers = s.subscribers.size > 0;
+      const needsRelaunch = Boolean(s.context && s.activeEngine !== mode);
+
+      if (!needsRelaunch) {
+        if (hadSubscribers) {
+          this.broadcast(
+            {
+              type: 'engineChange',
+              engine: mode,
+              switching: false,
+              status: this.getEngineStatus(s.sessionId),
+            },
+            s.sessionId,
+          );
+        }
+        continue;
+      }
+
+      const activeTab = s.tabs.get(s.activeTabId);
+      const prevUrl =
+        activeTab && !activeTab.page.isClosed() && /^https?:\/\//i.test(activeTab.page.url())
+          ? activeTab.page.url()
+          : '';
+
+      if (hadSubscribers) {
+        this.broadcast(
+          {
+            type: 'engineChange',
+            engine: mode,
+            switching: true,
+            status: this.getEngineStatus(s.sessionId),
+          },
+          s.sessionId,
+        );
+      }
+
+      await this.closeSessionInternal(s.sessionId, { broadcastShutdown: false });
+
+      if (relaunch && (wasLive || hadSubscribers)) {
+        try {
+          await this.ensureContext(s.sessionId);
+          if (prevUrl) {
+            const page = await this.getActivePage(s.sessionId);
+            await page.goto(prevUrl, { waitUntil: 'commit', timeout: 25_000 }).catch(() => undefined);
+            await page.waitForLoadState('domcontentloaded', { timeout: 10_000 }).catch(() => undefined);
+          }
+          this.notifyTabsChanged(s.sessionId);
+          if (hadSubscribers && this.retargetCapture) {
+            await this.retargetCapture(s.sessionId).catch(() => undefined);
+          }
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          if (hadSubscribers) {
+            this.broadcast({ type: 'error', message: `Failed to switch browser engine to ${mode}: ${message}` }, s.sessionId);
+            this.broadcast(
+              {
+                type: 'engineChange',
+                engine: this.getEngineMode(s.sessionId),
+                switching: false,
+                status: this.getEngineStatus(s.sessionId),
+              },
+              s.sessionId,
+            );
+          }
+          throw error;
+        }
+      }
+
+      if (hadSubscribers) {
+        this.broadcast(
+          {
+            type: 'engineChange',
+            engine: mode,
+            switching: false,
+            status: this.getEngineStatus(s.sessionId),
+          },
+          s.sessionId,
+        );
+      }
+    }
+
+    return this.getEngineStatus(sid);
   }
 
   async close(sessionId?: string): Promise<void> {
@@ -1224,7 +1776,7 @@ class BrowserManager {
     await this.closeSession(normalizeSessionId(sessionId));
   }
 
-  async closeSession(sessionId: string): Promise<void> {
+  private async closeSessionInternal(sessionId: string, opts: { broadcastShutdown: boolean }): Promise<void> {
     const sid = normalizeSessionId(sessionId);
     const s = this.sessions.get(sid);
     if (!s) return;
@@ -1237,7 +1789,13 @@ class BrowserManager {
     if (ctx) {
       await ctx.close().catch(() => undefined);
     }
-    this.broadcast({ type: 'shutdown', reason: 'closed' }, sid);
+    if (opts.broadcastShutdown) {
+      this.broadcast({ type: 'shutdown', reason: 'closed' }, sid);
+    }
+  }
+
+  async closeSession(sessionId: string): Promise<void> {
+    await this.closeSessionInternal(sessionId, { broadcastShutdown: true });
   }
 
   isWebAccessOn(sessionId?: string): boolean {
@@ -1265,13 +1823,53 @@ class BrowserManager {
 
   async moveCursor(x: number, y: number, steps = 1, sessionId?: string): Promise<BrowserCursor> {
     const s = this.getOrCreateState(sessionId);
+    const vp = this.resolveSessionViewport(s);
     const page = await this.getActivePage(s.sessionId);
-    const clampedX = Math.max(0, Math.min(s.viewport.width, x));
-    const clampedY = Math.max(0, Math.min(s.viewport.height, y));
+    const clampedX = Math.max(0, Math.min(vp.width, x));
+    const clampedY = Math.max(0, Math.min(vp.height, y));
     await page.mouse.move(clampedX, clampedY, { steps: Math.max(1, steps) });
     s.cursor = { x: clampedX, y: clampedY, visible: true };
     this.broadcast({ type: 'cursorMove', x: clampedX, y: clampedY, visible: true }, s.sessionId);
     return { ...s.cursor };
+  }
+
+  /**
+   * Standard agent-initiated click with smooth pointer movement so the live
+   * browser panel cursor overlay reflects real motion into the target point.
+   */
+  async performAgentClick(
+    x: number,
+    y: number,
+    options?: { button?: 'left' | 'right' | 'middle'; clickCount?: number },
+    sessionId?: string,
+  ): Promise<{ x: number; y: number; holdMs: number }> {
+    const s = this.getOrCreateState(sessionId);
+    const vp = this.resolveSessionViewport(s);
+    const page = await this.getActivePage(s.sessionId);
+    const button = options?.button ?? 'left';
+    const clickCount = Math.max(1, Math.round(options?.clickCount ?? 1));
+    const cx = Math.max(0, Math.min(vp.width, x));
+    const cy = Math.max(0, Math.min(vp.height, y));
+
+    await this.glideCursor(page, cx, cy);
+    await sleep(20);
+
+    let holdMs = 0;
+    for (let click = 0; click < clickCount; click += 1) {
+      if (click > 0) await sleep(55);
+      await page.mouse.down({ button });
+      s.mouseButtonsDown.add(button);
+      holdMs = takeoverHoldMs();
+      await sleep(holdMs);
+      await page.mouse.up({ button });
+      s.mouseButtonsDown.delete(button);
+    }
+
+    s.cursor = { x: cx, y: cy, visible: true };
+    this.broadcast({ type: 'cursorMove', x: cx, y: cy, visible: true }, s.sessionId);
+    this.broadcastClick(cx, cy, s.sessionId);
+    this.schedulePersistStorage(s, 800);
+    return { x: Math.round(cx), y: Math.round(cy), holdMs };
   }
 
   hideCursor(sessionId?: string): void {
@@ -1308,8 +1906,9 @@ class BrowserManager {
 
   broadcastClick(x: number, y: number, sessionId?: string): void {
     const s = this.getOrCreateState(sessionId);
-    const cx = Math.max(0, Math.min(s.viewport.width, x));
-    const cy = Math.max(0, Math.min(s.viewport.height, y));
+    const vp = this.resolveSessionViewport(s);
+    const cx = Math.max(0, Math.min(vp.width, x));
+    const cy = Math.max(0, Math.min(vp.height, y));
     this.broadcast({ type: 'cursorClick', x: cx, y: cy }, s.sessionId);
   }
 
@@ -1335,6 +1934,15 @@ class BrowserManager {
     const s = this.getOrCreateState(sessionId);
     if (snapshot === undefined) s.watchSnapshots.delete(selector);
     else s.watchSnapshots.set(selector, snapshot);
+  }
+
+  getWatchSnapshot(
+    selector: string,
+    sessionId?: string,
+  ): { found: boolean; snapshot: { html: string; text: string; cls: string; exists: boolean } | null | undefined } {
+    const s = this.getOrCreateState(sessionId);
+    if (!s.watchSnapshots.has(selector)) return { found: false, snapshot: undefined };
+    return { found: true, snapshot: s.watchSnapshots.get(selector) };
   }
 
   listWatched(sessionId?: string): { selector: string; snapshot: { html: string; text: string; cls: string; exists: boolean } | null } | undefined {
@@ -1389,11 +1997,12 @@ class BrowserManager {
     sessionId?: string,
   ): Promise<void> {
     const s = this.getOrCreateState(sessionId);
+    const vp = this.resolveSessionViewport(s);
     const page = await this.getActivePage(s.sessionId);
-    const sx = Math.max(0, Math.min(s.viewport.width, fromX));
-    const sy = Math.max(0, Math.min(s.viewport.height, fromY));
-    const ex = Math.max(0, Math.min(s.viewport.width, toX));
-    const ey = Math.max(0, Math.min(s.viewport.height, toY));
+    const sx = Math.max(0, Math.min(vp.width, fromX));
+    const sy = Math.max(0, Math.min(vp.height, fromY));
+    const ex = Math.max(0, Math.min(vp.width, toX));
+    const ey = Math.max(0, Math.min(vp.height, toY));
     const count = Math.max(1, steps);
     const points: Array<{ x: number; y: number }> = [];
 
@@ -1419,9 +2028,10 @@ class BrowserManager {
 
   async performMouseDown(x: number, y: number, button: 'left' | 'right' | 'middle', sessionId?: string): Promise<void> {
     const s = this.getOrCreateState(sessionId);
+    const vp = this.resolveSessionViewport(s);
     const page = await this.getActivePage(s.sessionId);
-    const cx = Math.max(0, Math.min(s.viewport.width, x));
-    const cy = Math.max(0, Math.min(s.viewport.height, y));
+    const cx = Math.max(0, Math.min(vp.width, x));
+    const cy = Math.max(0, Math.min(vp.height, y));
     await page.mouse.move(cx, cy);
     await page.mouse.down({ button });
     s.mouseButtonsDown.add(button);
@@ -1436,9 +2046,10 @@ class BrowserManager {
     sessionId?: string,
   ): Promise<void> {
     const s = this.getOrCreateState(sessionId);
+    const vp = this.resolveSessionViewport(s);
     const page = await this.getActivePage(s.sessionId);
-    const cx = Math.max(0, Math.min(s.viewport.width, x ?? s.cursor.x));
-    const cy = Math.max(0, Math.min(s.viewport.height, y ?? s.cursor.y));
+    const cx = Math.max(0, Math.min(vp.width, x ?? s.cursor.x));
+    const cy = Math.max(0, Math.min(vp.height, y ?? s.cursor.y));
     if (x !== undefined && y !== undefined) await page.mouse.move(cx, cy);
     await page.mouse.up({ button });
     s.mouseButtonsDown.delete(button);
@@ -1480,7 +2091,7 @@ class BrowserManager {
     );
   }
 
-  endTakeover(sessionId?: string): void {
+  async endTakeover(sessionId?: string): Promise<void> {
     const s = this.getOrCreateState(sessionId);
     if (s.pendingDialog) {
       const id = s.pendingDialog.id;
@@ -1490,16 +2101,18 @@ class BrowserManager {
     }
     if (s.pendingFileChooser) {
       const id = s.pendingFileChooser.id;
-      void s.pendingFileChooser.chooser.setFiles([]).catch(() => undefined);
+      await s.pendingFileChooser.chooser.setFiles([]).catch(() => undefined);
       s.pendingFileChooser = null;
       this.broadcast({ type: 'file-chooser-closed', id }, s.sessionId);
     }
     s.takeoverActive = false;
     s.takeoverBy = '';
     s.handoverMessage = '';
-    // Clearance cookies are usually minted during takeover — flush them now.
-    void this.persistStorage(s);
-    this.broadcast({ type: 'statusChange', mode: 'agent', message: '' }, s.sessionId);
+    try {
+      await this.flushStorageState(s.sessionId);
+    } finally {
+      this.broadcast({ type: 'statusChange', mode: 'agent', message: '' }, s.sessionId);
+    }
   }
 
   isTakeover(sessionId?: string): boolean {
@@ -1537,14 +2150,18 @@ class BrowserManager {
   }
 
   /** Snapshot cookies + localStorage for the session's persistent profile. */
-  private async persistStorage(s: SessionState): Promise<void> {
+  private async persistStorage(s: SessionState, options: { rethrow?: boolean } = {}): Promise<void> {
     const context = s.context;
     if (!context) return;
     try {
       const state = await context.storageState();
       writeStorageStateFile(this.storageStateFile(s.sessionId), state);
-    } catch {
-      // Context already closed — the previous debounced snapshot is still valid.
+    } catch (error) {
+      if (isTargetClosedError(error)) return;
+      const message = error instanceof Error ? error.message : String(error);
+      console.error(`[browser] Failed to persist storageState for session "${s.sessionId}": ${message}`);
+      this.broadcast({ type: 'error', message: `Failed to save browser session cookies: ${message}` }, s.sessionId);
+      if (options.rethrow) throw error;
     }
   }
 
@@ -1555,7 +2172,7 @@ class BrowserManager {
     if (existing) clearTimeout(existing);
     const timer = setTimeout(() => {
       this.storageTimers.delete(s.sessionId);
-      void this.persistStorage(s);
+      void this.persistStorage(s, { rethrow: false });
     }, delayMs);
     timer.unref?.();
     this.storageTimers.set(s.sessionId, timer);
@@ -1569,7 +2186,7 @@ class BrowserManager {
       clearTimeout(timer);
       this.storageTimers.delete(s.sessionId);
     }
-    await this.persistStorage(s);
+    await this.persistStorage(s, { rethrow: true });
   }
 
   private async enqueueInput(s: SessionState, fn: () => Promise<void>): Promise<void> {
@@ -1585,8 +2202,9 @@ class BrowserManager {
   forwardMouseMove(x: number, y: number, sessionId?: string): void {
     const s = this.getOrCreateState(sessionId);
     if (!s.takeoverActive) return;
-    const cx = Math.max(0, Math.min(s.viewport.width, x));
-    const cy = Math.max(0, Math.min(s.viewport.height, y));
+    const vp = this.resolveSessionViewport(s);
+    const cx = Math.max(0, Math.min(vp.width, x));
+    const cy = Math.max(0, Math.min(vp.height, y));
     s.userCursor = { x: cx, y: cy, visible: true };
     s.pendingMove = { x: cx, y: cy };
     if (s.moveLoopActive) return;
@@ -1625,8 +2243,9 @@ class BrowserManager {
   forwardMouseDown(x: number, y: number, button: 'left' | 'right' | 'middle' = 'left', sessionId?: string): Promise<void> {
     const s = this.getOrCreateState(sessionId);
     if (!s.takeoverActive) return Promise.resolve();
-    const cx = Math.max(0, Math.min(s.viewport.width, x));
-    const cy = Math.max(0, Math.min(s.viewport.height, y));
+    const vp = this.resolveSessionViewport(s);
+    const cx = Math.max(0, Math.min(vp.width, x));
+    const cy = Math.max(0, Math.min(vp.height, y));
     s.pendingMove = null;
     return this.enqueueInput(s, async () => {
       const page = await this.getActivePage(s.sessionId);
@@ -1644,8 +2263,9 @@ class BrowserManager {
   forwardMouseUp(x: number, y: number, button: 'left' | 'right' | 'middle' = 'left', sessionId?: string): Promise<void> {
     const s = this.getOrCreateState(sessionId);
     if (!s.takeoverActive) return Promise.resolve();
-    const cx = Math.max(0, Math.min(s.viewport.width, x));
-    const cy = Math.max(0, Math.min(s.viewport.height, y));
+    const vp = this.resolveSessionViewport(s);
+    const cx = Math.max(0, Math.min(vp.width, x));
+    const cy = Math.max(0, Math.min(vp.height, y));
     s.pendingMove = null;
     return this.enqueueInput(s, async () => {
       const page = await this.getActivePage(s.sessionId);
@@ -1674,8 +2294,9 @@ class BrowserManager {
   ): Promise<void> {
     const s = this.getOrCreateState(sessionId);
     if (!s.takeoverActive) return;
-    const cx = Math.max(0, Math.min(s.viewport.width, x));
-    const cy = Math.max(0, Math.min(s.viewport.height, y));
+    const vp = this.resolveSessionViewport(s);
+    const cx = Math.max(0, Math.min(vp.width, x));
+    const cy = Math.max(0, Math.min(vp.height, y));
     s.pendingMove = null;
     return this.enqueueInput(s, async () => {
       const page = await this.getActivePage(s.sessionId);

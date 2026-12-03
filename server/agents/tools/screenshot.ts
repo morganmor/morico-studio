@@ -1,8 +1,8 @@
 
 import type { HarnessToolResult, AgentToolContext } from './shared.js';
-import { bool, checkWebAccessUrl, str } from './shared.js';
+import { bool, checkWebAccessUrl, num, str } from './shared.js';
 import { lookupModelMetadata } from '../../modelMetadata.js';
-import { CAPTURE_SCRIPT, type CaptureReport } from './page-report.js';
+import { buildCaptureScript, type CaptureReport } from './page-report.js';
 import { acquireEphemeralContext } from '../browser/engine.js';
 
 const JPEG_QUALITY = 72;
@@ -33,14 +33,17 @@ export async function screenshotTool(
   const page = await context.newPage();
   try {
     await page.goto(url, { waitUntil: 'commit', timeout: 30_000 });
-    await page.waitForLoadState('domcontentloaded', { timeout: 30_000 }).catch(() => undefined);
+    await page.waitForLoadState('domcontentloaded', { timeout: 30_000 });
     await page.waitForTimeout(150);
 
     const fullPage = bool(args, 'fullPage');
     const selector = str(args, 'selector');
-    const wantElements = bool(args, 'full') ? MAX_ELEMENTS_FULL : MAX_ELEMENTS;
+    const explicitMax = num(args, 'maxElements');
+    const wantElements = explicitMax !== undefined
+      ? Math.max(1, Math.round(explicitMax))
+      : (bool(args, 'full') ? MAX_ELEMENTS_FULL : MAX_ELEMENTS);
 
-    const capture = (await page.evaluate(CAPTURE_SCRIPT)) as CaptureReport;
+    const capture = (await page.evaluate(buildCaptureScript({ maxElements: wantElements }))) as CaptureReport;
     const shotBuffer = selector
       ? await page.locator(selector).screenshot({ type: 'jpeg', quality: JPEG_QUALITY, timeout: 10_000 })
       : await page.screenshot({ fullPage, type: 'jpeg', quality: JPEG_QUALITY });

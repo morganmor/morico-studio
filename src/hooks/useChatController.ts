@@ -328,6 +328,9 @@ async function runCompactionInner(input: {
       input.trigger,
     );
     committed = true;
+    const checkpoints = getCompactionCheckpoints(applied.compaction);
+    const latestCp = checkpoints[checkpoints.length - 1];
+    const checkpointIndex = latestCp?.index ?? checkpoints.length;
     useStore.getState().setCompaction(input.conversationId, applied.compaction);
     useStore.getState().updateTurn(input.conversationId, noteId, {
       content: summary,
@@ -335,9 +338,10 @@ async function runCompactionInner(input: {
         covered: candidate.turns.length,
         replacedTokens: actualSourceTokens,
         trigger: input.trigger,
+        checkpointIndex,
+        nextCheckpoint: checkpointIndex + 1,
       },
     });
-    const checkpoints = getCompactionCheckpoints(applied.compaction);
     const cumulativeSummaryTokens = checkpoints.reduce(
       (sum, cp) => sum + (typeof cp.summaryTokens === 'number' ? cp.summaryTokens : 0),
       0,
@@ -699,27 +703,9 @@ async function resumeAfterInRunCompaction(
       midRunCompactedThisRun.delete(conversationId);
     }
 
-    if (compactionSegment && after) {
-      const targetTurn = after.turns.find((entry) => entry.id === compactionSegment.assistantTurnId);
-      const checkpoints = getCompactionCheckpoints(after.compaction);
-      const latestCheckpoint = checkpoints[checkpoints.length - 1];
-      const existingSegments = targetTurn?.segments ?? [];
-      afterState.updateTurn(conversationId, compactionSegment.assistantTurnId, {
-        segments: [
-          ...existingSegments,
-          {
-            type: 'compaction',
-            id: `compact-${Date.now()}`,
-            beforeTokens: compactionSegment.beforeTokens,
-            afterTokens,
-            coveredTurns:
-              latestCheckpoint?.coveredTurnIds.length ?? after.compaction?.coveredTurnIds.length ?? 0,
-            summary: latestCheckpoint?.summary ?? after.compaction?.summary ?? '',
-            at: Date.now(),
-          },
-        ],
-      });
-    }
+    // Compaction already appends the single canonical mid-session CompactionCard
+    // turn; avoid pushing a duplicate compaction segment inside RunPill.
+    void compactionSegment;
   } else {
     return;
   }
@@ -1341,12 +1327,16 @@ export function useChatController() {
         }
       }
 
-      const history: ChatMessage[] = resume
-        ? []
-        : contextPlan(
-            useStore.getState().conversations.find((entry) => entry.id === conversationId) ??
-              conversation,
-          ).messages;
+      const activeForHistory =
+        useStore.getState().conversations.find((entry) => entry.id === conversationId) ?? conversation;
+      const planForHistory = resume ? null : contextPlan(activeForHistory);
+      const history: ChatMessage[] = resume ? [] : [...(planForHistory?.messages ?? [])];
+      if (!resume && history.length === 0 && planForHistory?.hasSummary) {
+        history.push({
+          role: 'user',
+          content: 'Continue directly from the compaction checkpoint summaries in the system context.',
+        });
+      }
 
       let assistantTurn: Turn;
       
@@ -1502,8 +1492,8 @@ export function useChatController() {
         updateTurn(conversationId, assistantTurn.id, {
           content: text$,
           reasoning,
-          segments: segments.map((segment) => ({ ...segment })),
-          injections: injections.map((injection) => ({ ...injection })),
+          segments: segments.slice(),
+          injections: injections.slice(),
           building: building$,
           inFlightTool: inFlight$,
         });
@@ -1524,8 +1514,11 @@ export function useChatController() {
 
       const appendText = (delta: string) => {
         const last = segments[segments.length - 1];
-        if (last && last.type === 'text') last.text += delta;
-        else segments.push({ id: nextSegmentId('text'), type: 'text', text: delta });
+        if (last && last.type === 'text') {
+          segments[segments.length - 1] = { ...last, text: last.text + delta };
+        } else {
+          segments.push({ id: nextSegmentId('text'), type: 'text', text: delta });
+        }
         text$ += delta;
       };
       
@@ -1582,6 +1575,7 @@ export function useChatController() {
           model: runModel,
           messages: history,
           settings: liveSettings,
+          compactionState: liveConversation?.compaction ?? conversation.compaction,
           trust: liveConversation?.trust,
           operatorDirective: operatorDirectiveText,
           attachmentPaths,
@@ -1646,7 +1640,10 @@ export function useChatController() {
                       segment.type === 'reasoning' && segment.status === 'streaming',
                   );
               if (open) {
-                open.text += delta;
+                const updated = { ...open, text: open.text + delta };
+                const idx = segments.lastIndexOf(open);
+                if (idx >= 0) segments[idx] = updated;
+                reasoningSegments.set(open.id, updated);
               } else {
                 const id = blockId ?? nextSegmentId('reason');
                 const segment = { id, type: 'reasoning' as const, text: delta, status: 'streaming' as const };
@@ -1657,13 +1654,19 @@ export function useChatController() {
               break;
             }
             case 'reasoning_end': {
-              const segment = event.blockId ? reasoningSegments.get(event.blockId) : undefined;
-              if (segment) segment.status = 'done';
-              else {
-                const tail = [...segments]
-                  .reverse()
-                  .find((entry) => entry.type === 'reasoning' && entry.status === 'streaming');
-                if (tail && tail.type === 'reasoning') tail.status = 'done';
+              const target = event.blockId
+                ? reasoningSegments.get(event.blockId)
+                : [...segments]
+                    .reverse()
+                    .find(
+                      (entry): entry is Extract<import('../types').TurnSegment, { type: 'reasoning' }> =>
+                        entry.type === 'reasoning' && entry.status === 'streaming',
+                    );
+              if (target) {
+                const sealed = { ...target, status: 'done' as const };
+                const idx = segments.lastIndexOf(target);
+                if (idx >= 0) segments[idx] = sealed;
+                reasoningSegments.set(target.id, sealed);
               }
               flushNow();
               break;
@@ -1715,7 +1718,10 @@ export function useChatController() {
               const name = event.toolName ?? '?';
               const existing = event.toolCallId
                 ? segments.findIndex(
-                    (segment) => segment.type === 'tool' && segment.toolCallId === event.toolCallId,
+                    (segment) =>
+                      segment.type === 'tool' &&
+                      segment.summary === undefined &&
+                      segment.toolCallId === event.toolCallId,
                   )
                 : -1;
               building$ = undefined;
@@ -1895,6 +1901,25 @@ export function useChatController() {
                   });
                 }
               }
+              break;
+            }
+            case 'review_user_request': {
+              if (event.request?.id && 'summary' in event.request) {
+                useStore.getState().pushReviewRequest(event.request);
+              }
+              break;
+            }
+            case 'review_user_result': {
+              useStore.getState().removeReviewRequest(
+                event.id ?? '',
+                event.status
+                  ? {
+                      status: event.status,
+                      reason: event.reason,
+                      aborted: event.aborted,
+                    }
+                  : undefined,
+              );
               break;
             }
             case 'harness_event': {

@@ -76,6 +76,14 @@ export interface HarnessToolResult {
   panelUrl?: string;
 }
 
+export function toolOk(text: string): HarnessToolResult {
+  return { ok: true, isError: false, text };
+}
+
+export function toolErr(text: string, errorCode = 'schema_error'): HarnessToolResult {
+  return { ok: false, isError: true, errorCode, text };
+}
+
 
 export interface HarnessFreezeState {
   continueCount: number;
@@ -104,6 +112,10 @@ export interface AgentToolContext {
   onGateRequest?: (request: import('../operatorGates.js').OperatorGateRequest) => void;
   
   onGateResolved?: (id: string, decision: import('../operatorGates.js').OperatorGateDecision) => void;
+
+  onReviewUserRequest?: (request: import('./reviewUser.js').ReviewUserRequest) => void;
+
+  onReviewUserResolved?: (result: import('./reviewUser.js').ReviewUserResolvedEvent) => void;
   
   terminalMode?: 'off' | 'ask' | 'auto';
   

@@ -13,6 +13,7 @@ import {
 } from '../addons/registry.js';
 import { getActiveWorkspace, listWorkspaces } from '../agents/workspace.js';
 import { assertAllowedTarget, loadPlaywright } from '../agents/spatial-runtime.js';
+import { resolveViewportOrHost } from '../agents/browser/display.js';
 import { acquireEphemeralContext } from '../agents/browser/engine.js';
 import { listStoredConversationSummaries } from '../conversationStore.js';
 import { callAgentTool } from '../agents/tools/dispatcher.js';
@@ -198,15 +199,17 @@ async function wsScreenshot(args: Record<string, unknown>): Promise<BridgeToolRe
     return textOut(error instanceof Error ? error.message : String(error), true);
   }
 
-  const pw = await loadPlaywright().catch(() => null);
+  const pw = await loadPlaywright();
   if (!pw) {
-    return textOut('playwright-core is not installed — run: pnpm add -D playwright-core (the headless browser needs it).', true);
+    return textOut('playwright-core is not installed — run: pnpm add -D playwright-core (the browser engine needs it).', true);
   }
 
-  const viewport = {
-    width: Math.min(Math.max(Number(args?.viewport_w ?? 1440) || 1440, 200), 3840),
-    height: Math.min(Math.max(Number(args?.viewport_h ?? 900) || 900, 200), 2160),
-  };
+  let viewport: { width: number; height: number };
+  try {
+    viewport = resolveViewportOrHost({ width: args?.viewport_w, height: args?.viewport_h });
+  } catch (error) {
+    return textOut(error instanceof Error ? error.message : String(error), true);
+  }
   const fullPage = args?.full_page === true;
   const selector = typeof args?.selector === 'string' ? args.selector.trim() : '';
   const waitMs = Math.min(Math.max(Number(args?.wait_ms ?? 1200) || 1200, 0), 15_000);
@@ -773,8 +776,8 @@ export function bridgeToolDefs(): BridgeToolDef[] {
           url: { type: 'string', description: 'Full origin of the local server, e.g. "http://localhost:5173/".' },
           selector: { type: 'string', description: 'Optional CSS selector — capture just that element.' },
           full_page: { type: 'boolean', description: 'Capture the whole scrollable page (default viewport only).' },
-          viewport_w: { type: 'number', description: 'Viewport width px (default 1440).' },
-          viewport_h: { type: 'number', description: 'Viewport height px (default 900).' },
+          viewport_w: { type: 'number', description: 'Optional viewport width px (defaults to host display resolution).' },
+          viewport_h: { type: 'number', description: 'Optional viewport height px (defaults to host display resolution).' },
           wait_ms: { type: 'number', description: 'Extra settle wait after load (default 1200, max 15000).' },
           allow_public: { type: 'boolean', description: 'Allow PUBLIC hosts — off by default; bridge is meant for local dev servers.' },
         },

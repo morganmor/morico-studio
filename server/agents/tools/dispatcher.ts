@@ -21,8 +21,8 @@ import { fetchTool, downloadTool } from './net.js';
 import { vaultListTool, vaultRestoreTool, vaultDiffTool } from './vault.js';
 import { runTool, gitTool } from './terminal.js';
 import { askUserTool } from './ask.js';
+import { reviewUserTool } from './reviewUser.js';
 import { addonManageTool } from './addonManage.js';
-import { hashTool, remindTool, depsTool } from './deps-meta.js';
 import { explainErrorTool } from './explain-error.js';
 import { visionTool, visionStatusTool } from './vision.js';
 import { imageTool, imageModelsTool } from './image.js';
@@ -40,15 +40,17 @@ import { taskStartTool, taskOutputTool, taskStopTool } from './bg-task.js';
 import { lspSymbolsTool } from './lsp.js';
 import { treeOutlineTool, treeRefreshTool } from './tree.js';
 import { renderVisualTool } from './visual.js';
-import { execTool } from './exec.js';
 import { browserOpenTool, browserReadTool, browserScreenshotTool, browserWaitTool, browserEvalTool, browserUrlTool, browserClickTool, browserTypeTool, browserCursorMoveTool, browserScrollTool, browserHandoverTool, browserReleaseTool, browserTabsTool, browserSwitchTabTool, browserCloseTabTool, browserClearDataTool, browserDragTool, browserMouseDownTool, browserMouseUpTool, browserHoverTool, browserPressTool, browserBackTool, browserForwardTool, browserReloadTool, browserInspectTool, browserSemanticTool, browserFormTool, browserReadArticleTool, browserWatchTool, browserWatchResultTool, browserMetadataTool, browserSavePageTool, browserSaveImagesTool, browserUploadTool, browserDownloadTool, browserTableTool, browserPdfTool, browserCrawlTool, browserBlockRequestsTool, browserUnblockRequestsTool, browserAuditLogTool, browserRequestApprovalTool, browserPlanTool, browserDebugTool, browserInstallScriptTool, browserListScriptsTool, browserRemoveScriptTool, browserBaselineTool, browserVisualDiffTool, browserMergeTabsTool, browserFanOutTool, browserMarkTool, browserMarksTool, browserRecordTool, browserReplayTool, browserTouchTapTool, browserDialogTool, browserAnnotationsTool } from './browser.js';
 import { browserSnapshotTool } from './browser-snapshot.js';
+import { browserNetworkLogTool, browserSearchScriptsTool } from './browser-cdp.js';
+import { browserScrollSequenceTool } from './browser-visual.js';
+import { browserInspectWebglTool } from './browser-webgl.js';
+import { browserRecordActivityTool, browserRecordInteractionsTool } from './browser-record.js';
 import { screenshotTool } from './screenshot.js';
 import { harnessLockdownTool, harnessChoiceTool } from './lockdown.js';
 import { isWebTool } from './web-access.js';
 import { toolByName } from './registry.js';
 import './registered.js';
-import { harnessReloadNow } from '../reload.js';
 
 
 export async function callAgentTool(
@@ -157,12 +159,6 @@ export async function callAgentTool(
         return await runTool(callArgs, callCtx);
       case 'git':
         return await gitTool(callArgs, callCtx);
-      case 'hash':
-        return hashTool(callArgs);
-      case 'remind':
-        return await remindTool(callArgs, callCtx);
-      case 'harness_reload':
-        return await harnessReloadNow().then((result) => ({ ok: result.ok, isError: !result.ok, text: result.text }));
       case 'vision':
         return await visionTool(callArgs, callCtx);
       case 'vision_status':
@@ -185,8 +181,6 @@ export async function callAgentTool(
         return await checkpointListTool(callArgs, callCtx);
       case 'apply_patch':
         return await applyPatchTool(callArgs, callCtx);
-      case 'deps':
-        return depsTool(callArgs, callCtx);
       case 'glob':
         return await globTool(callArgs, callCtx);
       case 'typecheck':
@@ -213,8 +207,10 @@ export async function callAgentTool(
         return await treeRefreshTool(callArgs, callCtx);
       case 'render_visual':
         return renderVisualTool(callArgs, callCtx);
-      case 'exec':
+      case 'exec': {
+        const { execTool } = await import('./exec.js');
         return await execTool(callArgs, callCtx);
+      }
       case 'browser_open':
         return await browserOpenTool(callArgs, callCtx);
       case 'browser_read':
@@ -335,8 +331,22 @@ export async function callAgentTool(
         return await browserDialogTool(callArgs, callCtx);
       case 'browser_annotations':
         return await browserAnnotationsTool(callArgs, callCtx);
+      case 'browser_network_log':
+        return await browserNetworkLogTool(callArgs, callCtx);
+      case 'browser_search_scripts':
+        return await browserSearchScriptsTool(callArgs, callCtx);
+      case 'browser_scroll_sequence':
+        return await browserScrollSequenceTool(callArgs, callCtx);
+      case 'browser_inspect_webgl':
+        return await browserInspectWebglTool(callArgs, callCtx);
+      case 'browser_record_activity':
+        return await browserRecordActivityTool(callArgs, callCtx);
+      case 'browser_record_interactions':
+        return await browserRecordInteractionsTool(callArgs, callCtx);
       case 'ask_user':
         return await askUserTool(callArgs, callCtx);
+      case 'review_user':
+        return await reviewUserTool(callArgs, callCtx);
       case 'harness_lockdown':
         return await harnessLockdownTool(callArgs, callCtx);
       case 'harness_choice':
@@ -360,11 +370,11 @@ export async function callAgentTool(
             'agent__todo_create, agent__todo_update, agent__todo_list, agent__todo_delete, ' +
             'agent__enter_plan_mode, agent__exit_plan_mode, agent__plan_status, ' +
             'agent__fetch, agent__download, agent__vault_list, agent__vault_restore, agent__run, agent__git, ' +
-            'agent__remind, agent__harness_reload, agent__vision, agent__vision_status, ' +
+            'agent__vision, agent__vision_status, ' +
             'agent__explain_error, agent__search, agent__batch_read, agent__checkpoint, agent__undo, ' +
-            'agent__checkpoint_list, agent__apply_patch, agent__deps, agent__glob, ' +
+            'agent__checkpoint_list, agent__apply_patch, agent__glob, ' +
             'agent__typecheck, agent__test_run, agent__spatial, agent__layout_edit, agent__backend, agent__task_start, agent__task_output, agent__task_stop, ' +
-            'agent__lsp_symbols, agent__ask_user, agent__tree_outline, agent__tree_refresh, agent__render_visual, agent__exec, ' +
+            'agent__lsp_symbols, agent__ask_user, agent__review_user, agent__tree_outline, agent__tree_refresh, agent__render_visual, agent__exec, ' +
             'agent__browser_open, agent__browser_read, agent__browser_screenshot, agent__browser_snapshot, agent__screenshot, agent__browser_wait, agent__browser_eval, agent__browser_url, ' +
             'agent__browser_click, agent__browser_type, agent__browser_cursor_move, agent__browser_scroll, ' +
             'agent__browser_handover, agent__browser_release, agent__browser_tabs, agent__browser_switch_tab, agent__browser_close_tab, agent__browser_clear_data, '
@@ -378,7 +388,8 @@ export async function callAgentTool(
             + 'agent__browser_request_approval, agent__browser_plan, '
             + 'agent__browser_debug, agent__browser_install_script, agent__browser_list_scripts, agent__browser_remove_script, '
             + 'agent__browser_baseline, agent__browser_visual_diff, agent__browser_merge_tabs, agent__browser_fan_out, '
-            + 'agent__browser_mark, agent__browser_marks, agent__browser_record, agent__browser_replay.'
+            + 'agent__browser_mark, agent__browser_marks, agent__browser_record, agent__browser_replay, '
+            + 'agent__browser_network_log, agent__browser_search_scripts, agent__browser_scroll_sequence, agent__browser_inspect_webgl, agent__browser_record_activity, agent__browser_record_interactions.'
         };
       }
     }

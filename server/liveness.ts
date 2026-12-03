@@ -104,8 +104,11 @@ export function deadline(parent: AbortSignal | undefined, ms: number, code: stri
 }
 
 export interface IdleBound extends Deadline {
-  
+
   reset(): void;
+
+  /** Abort the bound request immediately (used by the reasoning watchdog). */
+  abort(reason?: unknown): void;
 }
 
 
@@ -139,9 +142,18 @@ export function idle(parent: AbortSignal | undefined, ms: number, code: string):
     }, ms);
   };
 
+  const abort = (reason?: unknown): void => {
+    if (controller.signal.aborted) return;
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    controller.abort(reason);
+  };
+
   if (parent?.aborted) {
     onParentAbort();
-    return { signal: controller.signal, code, timeoutMs: ms, get expired() { return expired; }, clear, reset };
+    return { signal: controller.signal, code, timeoutMs: ms, get expired() { return expired; }, clear, reset, abort };
   }
   parent?.addEventListener('abort', onParentAbort, { once: true });
   reset();
@@ -155,6 +167,7 @@ export function idle(parent: AbortSignal | undefined, ms: number, code: string):
     },
     clear,
     reset,
+    abort,
   };
 }
 

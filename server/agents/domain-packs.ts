@@ -15,13 +15,10 @@ const GAME_PACK = [
   '- Cap devicePixelRatio at 2: setPixelRatio(Math.min(devicePixelRatio, 2)).',
   '- Handle resize (viewport + camera aspect); pause the loop when the tab is hidden.',
   '- Budget assets up front: agent__asset_inspect (triangles, texture size, bytes) before shipping models.',
-  '- Shaders: validate with agent__shader_check (prelude "three" for ShaderMaterial built-ins).',
-  '- Expose a dev-only `window.__MORIKO_PROBE__ = { renderer, scene }` hook so game_probe can read draw stats.',
 ];
 
 const ARCH_PACK = [
   'Domain · Architecture:',
-  '- Before creating >3 new files or a new module: agent__arch_map first; respect .moriko/architecture.json when it exists.',
   '- Offer an ADR (agent__adr new) for structural decisions (state pattern, module split, engine choice).',
   '- Scaffold from templates when one fits: agent__scaffold { "list": true }.',
 ];

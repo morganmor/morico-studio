@@ -13,7 +13,7 @@ import { startServerRun } from '../../serverRun.js';
 
 function resolveTarget(raw: string): { conversationId: string; label: string; model?: string; providerId?: string } | { error: string } {
   const target = raw.trim();
-  if (!target) return { error: 'A "sessionId" is required — use the id from council_status or the session list.' };
+  if (!target) return { error: 'A "session_id" is required — use the id from council_status or the session list.' };
 
   try {
     const reg = listSessions().find((s) => s.sessionId === target || s.conversationId === target);
@@ -94,7 +94,7 @@ async function callSubAgent(args: Record<string, unknown>, ctx: AgentToolContext
 
 async function stopSubAgent(args: Record<string, unknown>, ctx: AgentToolContext): Promise<HarnessToolResult> {
   const target = str(args, 'sessionId').trim();
-  if (!target) return { ok: false, isError: true, errorCode: 'schema_error', text: 'A "sessionId" is required.' };
+  if (!target) return { ok: false, isError: true, errorCode: 'schema_error', text: 'A "session_id" is required.' };
 
   let stream: { id: string; conversationId: string | null } | undefined;
   try {

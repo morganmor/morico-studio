@@ -149,14 +149,6 @@ export function startTrackedTask(options: {
     cap(`\n[process error: ${error.message}]`);
   });
 
-  const onAbort = (): void => {
-    void terminateTask(task, 'aborted with the run');
-  };
-  if (options.signal) {
-    if (options.signal.aborted) onAbort();
-    else options.signal.addEventListener('abort', onAbort, { once: true });
-  }
-
   tasks.set(taskId, task);
   return { taskId, pid: child.pid ?? null };
 }
@@ -324,7 +316,6 @@ export async function taskStartTool(args: Record<string, unknown>, ctx: AgentToo
     cwd: resolved.absolute,
     cwdLabel: resolved.relative,
     sessionId: ctx.sessionId ?? 'default',
-    signal: ctx.signal,
   });
 
   auditToolCall({

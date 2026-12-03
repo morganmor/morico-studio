@@ -609,9 +609,9 @@ export const storage = {
   saveTreePanelGeometry: (geometry: { x: number; y: number; w: number; h: number }): void =>
     write(DEVICE_KEYS.treePanelGeometry, geometry),
 
-  loadRightPanelMode: (): 'config' | 'tree' | 'addons' | 'diff' =>
-    read<'config' | 'tree' | 'addons' | 'diff'>(DEVICE_KEYS.rightPanelMode, 'config'),
-  saveRightPanelMode: (mode: 'config' | 'tree' | 'addons' | 'diff'): void =>
+  loadRightPanelMode: (): 'config' | 'tree' | 'addons' | 'diff' | 'review' =>
+    read<'config' | 'tree' | 'addons' | 'diff' | 'review'>(DEVICE_KEYS.rightPanelMode, 'config'),
+  saveRightPanelMode: (mode: 'config' | 'tree' | 'addons' | 'diff' | 'review'): void =>
     write(DEVICE_KEYS.rightPanelMode, mode),
 
 

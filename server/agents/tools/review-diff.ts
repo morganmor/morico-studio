@@ -6,7 +6,7 @@ import { str, truncateOutput, requireWorkspace } from './shared.js';
 import { runShellCommand } from '../exec.js';
 import { functionMetrics } from '../ts-ast.js';
 import { defineTool } from './registry.js';
-import { touchedFiles } from './diagnostics.js';
+import { touchedFiles } from '../diagnostics-ledger.js';
 import { approveCommand } from './terminal.js';
 
 interface Issue {

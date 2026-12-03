@@ -2,23 +2,12 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 
 import { Download, Wand2 } from './icons';
 import { brandEmptyDownloadSvg } from '../lib/brandAssets';
+import { downloadImage } from '../lib/uiHelpers';
 import { useStore } from '../store/useStore';
 import { ImageLightbox } from './ImageLightbox';
 import { cx } from './ui';
 
 
-const downloadImage = (url: string, prompt: string) => {
-  const slug =
-    prompt
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, '-')
-      .replace(/^-|-$/g, '')
-      .slice(0, 40) || 'image';
-  const anchor = document.createElement('a');
-  anchor.href = url;
-  anchor.download = `moriko-${slug}.jpg`;
-  anchor.click();
-};
 
 
 export function Gallery() {

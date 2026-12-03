@@ -5,10 +5,8 @@ import type { HarnessToolResult, AgentToolContext } from './shared.js';
 import { str, num, truncateOutput, resolveWithPermission, requireWorkspace, isLoopbackUrl } from './shared.js';
 import { getActiveWorkspace, isInsideRoot } from '../workspace.js';
 import { toolByName } from './registry.js';
-import './registered.js';
 import { requestApproval } from '../permissions.js';
 import { formatRunOutcome, runShellCommand } from '../exec.js';
-import { runTrackedCommand } from './bg-task.js';
 import { auditToolCall } from '../audit.js';
 
 const GIT_ALWAYS_ASK = new Set(['clone', 'push', 'reset', 'clean', 'rebase']);
@@ -351,7 +349,9 @@ export async function runTool(args: Record<string, unknown>, ctx: AgentToolConte
     policy: 'workspace-write' as const,
   };
   // Registered in the shared process registry while it runs: the PROCESSES
-  // panel lists it and its Stop button kills the whole tree.
+  // panel lists it and its Stop button kills the whole tree. Loaded lazily to
+  // keep the terminal policy module free of a runtime import cycle with bg-task.
+  const { runTrackedCommand } = await import('./bg-task.js');
   const outcome = await runTrackedCommand(rawCommand, {
     cwd: cwd.absolute,
     cwdLabel: cwd.relative,

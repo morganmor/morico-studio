@@ -174,17 +174,22 @@ export function functionMetrics(content: string, fileName: string): FunctionMetr
   if (!sourceFile) return [];
   const out: FunctionMetrics[] = [];
 
+  const isMeasuredFn = (n: ts.Node): boolean =>
+    ts.isFunctionDeclaration(n) || ts.isMethodDeclaration(n)
+    || ts.isGetAccessorDeclaration(n) || ts.isSetAccessorDeclaration(n)
+    || (ts.isArrowFunction(n) && ts.isVariableDeclaration(n.parent) && ts.isIdentifier(n.parent.name));
+
   const visit = (node: ts.Node, depth: number): void => {
-    const isFn = ts.isFunctionDeclaration(node) || ts.isMethodDeclaration(node)
-      || ts.isGetAccessorDeclaration(node) || ts.isSetAccessorDeclaration(node)
-      || (ts.isArrowFunction(node) && ts.isVariableDeclaration(node.parent) && ts.isIdentifier(node.parent.name));
-    if (isFn) {
+    if (isMeasuredFn(node)) {
       const name = ts.isArrowFunction(node)
         ? (node.parent as ts.VariableDeclaration).name.getText()
-        : node.name ? node.name.getText() : '(anonymous)';
+        : (node as ts.FunctionDeclaration | ts.MethodDeclaration | ts.AccessorDeclaration).name
+          ? (node as ts.FunctionDeclaration | ts.MethodDeclaration | ts.AccessorDeclaration).name!.getText()
+          : '(anonymous)';
       let cyclomatic = 1;
       let nesting = 0;
       const measure = (n: ts.Node, level: number): void => {
+        if (n !== node && isMeasuredFn(n)) return;
         if (
           ts.isIfStatement(n) || ts.isForStatement(n) || ts.isForOfStatement(n) || ts.isForInStatement(n)
           || ts.isWhileStatement(n) || ts.isDoStatement(n) || ts.isCaseClause(n) || ts.isCatchClause(n)

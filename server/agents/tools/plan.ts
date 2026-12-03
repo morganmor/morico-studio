@@ -31,10 +31,10 @@ export async function enterPlanModeTool(
     'From now until you exit, these are REFUSED before they execute: every file write ' +
       '(edit_file, multi_edit, edit_lines, edit_between, insert_at_line, write, overwrite, apply_patch, ' +
       'layout_edit, rename, move, copy, delete, vault_restore, undo) and every command runner ' +
-      '(run, exec, git except read-only subcommands, task_*, harness_reload).',
+      '(run, exec, git except read-only subcommands, task_*).',
     '',
     'Use the time to READ: read_file, batch_read, grep, glob, read_symbol, context_pack, ' +
-      'deps, interlinked, arch_map, lsp_symbols, tree_outline, and ask_user for anything genuinely unknown.',
+      'lsp_symbols, tree_outline, and ask_user for anything genuinely unknown.',
     '',
     'Leave with agent__exit_plan_mode once you can state: the files you will touch, the ' +
       'approach you chose and why, and how the result will be verified.',

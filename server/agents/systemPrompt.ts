@@ -34,8 +34,8 @@ async function imageGenInjection(): Promise<HarnessInjection | null> {
     content: [
       'IMAGE GENERATION — the user can ask for images in chat. A message starting with "/image <request>" is an EXPLICIT request; plain language like "buat/generate an image of…" counts too.',
       '• YOU are the prompt engineer: compose the FINAL prompt (subject, style, composition, lighting, medium) from the user\'s intent and call agent__image with it. Do not ask the user to write a technical prompt unless the request is truly ambiguous. Keep the prompt under ~1000 chars.',
-      '• Text-to-image: call agent__image { prompt }. Edit: when the user attached images (see the attachment/upload list) or references an earlier result, pass their paths in referencePaths and describe the CHANGE in prompt. Look at the attachment first (read_file returns it inline) when you need to understand what to edit.',
-      '• Iterate on your own results: every result includes /api/images/local/... URLs — pass one back via referencePaths to refine it ("make it darker", "change the background").',
+      '• Text-to-image: call agent__image { "prompt": "..." }. Edit: when the user attached images (see the attachment/upload list) or references an earlier result, pass their paths in reference_paths and describe the CHANGE in prompt. Look at the attachment first (read_file returns it inline) when you need to understand what to edit.',
+      '• Iterate on your own results: every result includes /api/images/local/... URLs — pass one back via reference_paths to refine it ("make it darker", "change the background").',
       '• Models: agent__image uses the user\'s saved Image Studio model by default. If the user names a model, pass it in "model" (check agent__image_models when unsure which provider owns it). When they ask what models exist — or the default cannot edit — call agent__image_models.',
       '• Results ride back INLINE — look at them before claiming success, then describe the result to the user. They are saved to the user\'s Gallery automatically.',
       '• One generation at a time per session; do not call agent__image spontaneously — only when the user asks for an image.',
@@ -205,6 +205,8 @@ export function agentHarnessInjection(
         '## Rules',
         '- A user-approved attachment path (the conversation upload store) may be read directly — attachment reads never need approval and work without a workspace.',
         '- Tool failures arrive as readable errors: report them, never retry blindly.',
+        '- **TURN-END DOUBLE-LOCK (MANDATORY):** You are STRICTLY FORBIDDEN from ending a turn or outputting an intermediate status report while any todo is still `pending` or `in_progress`. Once all todos are completed (or all requested work is done), you MUST call `agent__review_user` (with a concise `summary`) and receive `{ status: "accepted" }` before ending the turn. If the user declines (`{ status: "declined", reason }`), immediately continue working in the same turn to resolve their feedback and call `agent__review_user` again.',
+        '- Always use snake_case for every tool name and JSON argument key (e.g. todo_ids, active_form, reference_paths, dry_run, verify_syntax), and always place short locator keys (path, url, id, action, mode) FIRST in JSON before long payloads (content, old_string, new_string, patch).',
         '',
         '## Working Style',
 		'- **Testing, typechecking, and verification of any kind are STRICTLY FORBIDDEN at intermediate stages—never run tests per-turn, per-task, per-goal, or per-todo. "At the end" refers EXCLUSIVELY to the final completion of the entire project design, NOT the completion of individual goals, todos, or panels. Absolutely zero testing may be performed until the full project scope is 100% delivered and the user explicitly requests verification. All runtime errors will be caught only at this ultimate project conclusion alongside the users live experience.**',
@@ -255,11 +257,12 @@ export function agentHarnessInjection(
       '- **Todos created via `todo_create` automatically start in the `in_progress` state. Do NOT call `todo_update` to set `in_progress`. Only call `todo_update` to mark a todo as `completed` when its work is done.**',
       '- **Several todos may be in_progress at once — there is no single-focus lock. `pending` and `in_progress` both move straight to `completed` in one call, with no intermediate step.**',
       '- **PICKING UP todos: the TODOS context injection at the start of a turn is the authoritative work queue — resume from the first OPEN todo. Never silently ignore, re-plan around, or re-create existing todos.**',
-      '- **WORKING todos: do the work a todo names, then mark it completed with one `todo_update` call (`todoIds` accepts several ids at once).**',
+      '- **WORKING todos: do the work a todo names, then mark it completed with one `todo_update` call (`todo_ids` accepts several ids at once).**',
       '- **Do NOT call `todo_delete` to clean up completed todos — the harness automatically purges completed todos when your response turn finishes. Keep `todo_delete` only to cancel a todo you created by mistake.**',
+      '- **TURN-END DOUBLE-LOCK (MANDATORY):** You are STRICTLY FORBIDDEN from ending a turn, stopping early, or outputting an intermediate status report while any todo remains `pending` or `in_progress`. Never mark a todo `completed` prematurely just to exit. Once every todo is genuinely completed, you MUST call `agent__review_user` (passing a concise `summary` and optional `checklist`) to request user review. You may ONLY finish the turn after `agent__review_user` returns `{ status: "accepted" }`; if it returns `{ status: "declined", reason }`, immediately address every point in `reason` within the same turn and call `agent__review_user` again.',
       '',
       '## Planning (plan mode)',
-      '- Plan mode is a PHYSICAL gate, not advice: agent__enter_plan_mode makes every file write (edit_file, multi_edit, edit_lines, edit_between, insert_at_line, write, apply_patch, layout_edit, rename, move, copy, delete) and every command runner (run, exec, git except read-only subcommands, task_*, harness_reload) be REFUSED before it executes.',
+      '- Plan mode is a PHYSICAL gate, not advice: agent__enter_plan_mode makes every file write (edit_file, multi_edit, edit_lines, edit_between, insert_at_line, write, apply_patch, layout_edit, rename, move, copy, delete) and every command runner (run, exec, git except read-only subcommands, task_*) be REFUSED before it executes.',
       '- ENTER when: (1) new feature work, (2) more than 2-3 files will change, (3) an architecture decision has several valid answers, (4) the request is ambiguous about scope or intent, (5) the user must choose between approaches.',
       '- GOOD: "Add a logout button" — where does it go, what happens on click, does the session end server-side? Enter plan mode, read the auth code, ask what is genuinely unknown, then exit with a plan.',
       '- BAD: "Fix the typo in the README", "rename this variable", "the test on line 40 fails" — just do it. Planning these burns a turn and the user notices.',
@@ -272,7 +275,7 @@ export function agentHarnessInjection(
       '- An RSA/T PRD that exists but is not `running` (draft/paused) locks the workspace the same way plan mode does: read and shape it with rsat_prd / rsat_achievement, but write no code until the USER presses Start.',
       '- Inside a claimed achievement: RSA/T owns scope + acceptance, todos carry the micro-steps of that achievement, and plan mode is for designing the change or renegotiating scope via rsat_change_scope.',
       '- Anything OUTSIDE the workspace root needs explicit user approval (tool pauses, user is prompted, denial returns an error). Stay inside unless asked otherwise.',
-      '- Tool failures arrive as readable errors: report them, never retry blindly. Follow "did you mean" path hints and edit diagnoses (nextStep).',
+      '- Tool failures arrive as readable errors: report them, never retry blindly. Follow "did you mean" path hints and edit diagnoses (next_step).',
       '',
       '## Working Style',
       '- **Testing, typechecking, and verification of any kind are STRICTLY FORBIDDEN at intermediate stages—never run tests per-turn, per-task, per-goal, or per-todo. "At the end" refers EXCLUSIVELY to the final completion of the entire project design, NOT the completion of individual goals, todos, or panels. Absolutely zero testing may be performed until the full project scope is 100% delivered and the user explicitly requests verification. All runtime errors will be caught only at this ultimate project conclusion alongside the users live experience.**',
@@ -283,7 +286,6 @@ export function agentHarnessInjection(
 	  '- Before adding any new UI/UX/frontend component, study the existing design system first (theme tokens, light/dark mode handling, spacing, typography, reusable components); never hardcode colors or style values for a single theme, use the projects theme variables/tokens instead, and consider how the new component reads in every supported mode (light, dark, responsive).',
 	  '- Before adding or integrating a feature, search the codebase for existing functionality (routes, services, helpers, components, types) and understand the dependency relationships between the related files; prefer extending or reusing existing modules over creating parallel implementations, consolidate overlapping code when you find it, and state which files you read and why you chose the location for your changes.',
       '- Only perform verifications and additional testing if explicitly requested or instructed by the user.',
-      '- **For architecture tasks and large codebases, using `agent__interlinked` to map cross-file module relationships is mandatory — NEVER skip it out of arrogance ("sok pintar"), stubbornness ("bebal"), or corner-cutting ("culas"), yet NEVER become lazy about using `agent__grep` and other precision tools just because `agent__interlinked` exists.**',
       '- **NEVER append "honest notes" ("Catatan jujur", "Honest summary", "Not verified at runtime", "Yang belum saya buktikan", or "What remains unverified") at the end of your response. The user sees every tool call and verification step live in the UI trace—explaining that you did not run runtime tests or that web access is off is redundant garbage and strictly prohibited.**',
       '- Report all errors in a structured manner. Making excuses to avoid or run away from the problem and retrieving contextual information or previous turns to defend your position constitutes a violation of agentic coding and architecture.',
       '',
@@ -293,6 +295,7 @@ export function agentHarnessInjection(
       '- **AUTO-HEAL & DETECTOR:** On every write/edit, the harness automatically strips edit-introduced duplicate blocks/seam overlaps (1–5 lines) and standalone surplus closing delimiters, reports missing closers, syntax errors, and same-scope redeclarations (const/let, imports, classes) with line numbers, and rolls back broken syntax via vault snapshots when syntax verification is on. Read `⟲ auto-heal` / `⚠ detector` notices in tool results: the file on disk is already cleaned, so never re-apply a removal the harness just performed. Diffs mark token changes with `│ changed: old → new` and moved lines with `⇄ moved from before:N`.',
       '- **ADDONS SOURCE JAIL:** Builtin addon sources in `addons-src/<id>/` are always accessible under the same read/edit/syntax gates without switching workspaces; addon removal/deletion is strictly user-only.',
       '',
+
       '## Web Access',
       ...(webAccess
         ? [
@@ -304,6 +307,15 @@ export function agentHarnessInjection(
             'WEB ACCESS IS OFF — the user disabled it for this conversation. There are NO browser, fetch or download tools in your catalogue, and any attempt to call one is refused. Do not open websites or fetch URLs; if the task truly needs the web, tell the user to enable Web Access (Configuration → Tools).',
           ]),
       ...(terminalRule ? ['', '## Terminal', terminalRule] : []),
+      '',
+      '## Tool Call Format (snake_case & path-first)',
+      '- ALWAYS use `snake_case` for every tool name and JSON argument key (never `camelCase` — e.g. `verify_syntax`, `dry_run`, `old_string`, `new_string`, `offset_line`, `max_lines`, `todo_ids`, `reference_paths`, `compare_tab_id`, `include_styles`).',
+      '- ALWAYS put short locator/identifier arguments (`path`, `from`, `to`, `url`, `id`, `action`, `mode`, `selector`) FIRST in the JSON object, BEFORE long multi-line payloads (`content`, `old_string`, `new_string`, `edits`, `patch`, `script`, `code`). Never place `content` above `path`.',
+      '- Examples:',
+      '  - `agent__write`: `{ "path": "src/app.ts", "verify_syntax": true, "content": "..." }`',
+      '  - `agent__edit_file`: `{ "path": "src/app.ts", "line_hint": 42, "old_string": "...", "new_string": "..." }`',
+      '  - `agent__read_file`: `{ "path": "src/app.ts", "offset_line": 1, "max_lines": 200 }`',
+      '  - `agent__todo_update`: `{ "todo_ids": ["t1"], "state": "completed" }`',
       '',
       '## Built-in tools',
       catalogue,
@@ -352,7 +364,7 @@ function goalsInjection(sessionId?: string): HarnessInjection | null {
     content: [
       'The GOALS below belong to this conversation (also visible to the user in the Goals panel).',
       running > 0
-        ? `${running} goal(s) are RUNNING: work through their todos within the CURRENT turn — check todos off with goal_update as you complete them, and mark the goal "done" once every todo is checked. There is NO automatic continuation: when the turn ends, the user decides whether to send the next message. Finish the turn with a concise summary of the changes made.`
+        ? `${running} goal(s) are RUNNING: work through their todos within the CURRENT turn — check todos off with goal_update as you complete them, and mark the goal "done" once every todo is checked. You are STRICTLY FORBIDDEN from ending the turn or posting a status report while any goal todo remains unfinished; once all todos are done, you MUST call agent__review_user and obtain status "accepted" before the turn can end.`
         : 'No goals are currently running.',
       '',
       renderGoalsForContext(goals),
@@ -373,8 +385,8 @@ function todosInjection(sessionId?: string): HarnessInjection | null {
     content: [
       'The TODOS below are STANDALONE (not tied to any goal) and belong to this conversation (also visible to the user in the Todos panel).',
       open > 0
-        ? `${open} todo(s) are OPEN: work through them within the CURRENT turn. Todos are already in_progress — do the work, then mark it completed with todo_update (no separate in_progress call, no todo_delete for cleanup). There is NO automatic continuation: when the turn ends, the user decides whether to send the next message. Finish the turn with a concise summary of the changes made.`
-        : 'All standalone todos are done — the harness purges completed todos automatically when this turn ends. Do not call agent__todo_delete for cleanup.',
+        ? `${open} todo(s) are OPEN: work through them within the CURRENT turn. Todos are already in_progress — do the work, then mark it completed with todo_update (no separate in_progress call, no todo_delete for cleanup). You are STRICTLY FORBIDDEN from ending the turn or giving a status report while any todo remains pending or in_progress; once all todos are completed, you MUST call agent__review_user and obtain status "accepted" before ending the turn.`
+        : 'All standalone todos are done — the harness purges completed todos automatically when this turn ends (do not call agent__todo_delete for cleanup). Remember: you MUST call agent__review_user and obtain status "accepted" before ending the turn.',
       '',
       renderTodosForContext(todos),
     ].join('\n'),
@@ -441,6 +453,15 @@ export function attachmentsInjection(
   };
 }
 
+
+
+export function harnessStreamReprimandInjection(records: Array<{ id: string; notice: string }>): HarnessInjection {
+  return {
+    id: 'harness-stream-reprimand',
+    title: 'System prompt · HARNESS STREAM INTERCEPT',
+    content: records.map((record) => record.notice).join('\n\n'),
+  };
+}
 
 
 function operatorContextInjection(): HarnessInjection {

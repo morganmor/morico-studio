@@ -51,7 +51,7 @@ function getLazyWidget(entry: WidgetEntry): ComponentType {
   if (cached) return cached;
   const Lazy = lazy(() => {
     const rel = entry.component.replace(/^\.\//, '').replace(/\.tsx$/, '');
-    return import( `/api/addons/${entry.addonId}/client/${rel}.js?v=${v}`)
+    return import(/* @vite-ignore */ `/api/addons/${entry.addonId}/client/${rel}.js?v=${v}`)
       .then((m) => ({ default: (m.default ?? m[entry.addonId]) as ComponentType }))
       .catch(() => ({ default: WidgetFallback }));
   });

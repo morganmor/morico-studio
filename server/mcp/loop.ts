@@ -7,31 +7,12 @@ import { jobStore, normalizeArgsKey } from '../agents/journal.js';
 import type { ChatSettingsDTO } from '../contracts.js';
 import { listGoals } from '../goals/store.js';
 import { listTodos } from '../todos/store.js';
-import { INLINE_DATA_URL_LIMIT, putBytes } from '../attachmentStore.js';
+import { decodeDataUrl as decodeStoredDataUrl, INLINE_DATA_URL_LIMIT, putBytes } from '../attachmentStore.js';
 import { callWireTool, listWireTools, type McpWireTool } from './manager.js';
-import { toWireSchema } from '../agents/tools/casing.js';
+import { orderToolJsonString, toStrictWireSchema } from '../agents/tools/casing.js';
 import type { ResolvedModelCapability } from '../modelCapability.js';
 import { getLiveCompactionConfig } from '../compactionLiveConfig.js';
 import { getStoredConversation } from '../conversationStore.js';
-
-
-function decodeStoredDataUrl(dataUrl: string): { mime: string; bytes: Buffer } | null {
-  const comma = dataUrl.indexOf(',');
-  if (comma < 0 || !dataUrl.startsWith('data:')) return null;
-  const header = dataUrl.slice(0, comma);
-  const mime = /data:([^;,]+)/.exec(header)?.[1] || 'application/octet-stream';
-  try {
-    const body = dataUrl.slice(comma + 1);
-    const bytes = /;base64/i.test(header)
-      ? Buffer.from(body, 'base64')
-      : Buffer.from(decodeURIComponent(body), 'utf8');
-    return bytes.length > 0 ? { mime, bytes } : null;
-  } catch {
-    return null;
-  }
-}
-
-
 
 
 
@@ -241,15 +222,99 @@ export function wrapUpInstruction(reason: LoopStopReason): string {
 
 
 import type { AskAnswer as AskAnswerWire, AskUserRequest } from '../agents/tools/ask.js';
+import {
+  collectOpenTodoItems,
+  reviewVerdictFromToolOutput,
+  type ReviewUserRequest,
+} from '../agents/tools/reviewUser.js';
 
-export type CatalogueTool = McpWireTool | AgentToolDef;
+const VOLUNTARY_STOP_REASONS = new Set(['stop', 'end_turn', 'STOP']);
+
+export interface TurnCompletionGate {
+  readonly enabled: boolean;
+  readonly reviewAccepted: boolean;
+  observeFollowUp(followUp: Array<Record<string, unknown>>): void;
+  evaluateStop(finishReason?: string): { reason: 'open_todos' | 'review_required'; prompt: string } | null;
+}
+
+export function createTurnCompletionGate(options: {
+  enabled: boolean;
+  sessionId?: string;
+}): TurnCompletionGate {
+  const { enabled, sessionId } = options;
+  let reviewAccepted = false;
+
+  return {
+    get enabled() {
+      return enabled;
+    },
+    get reviewAccepted() {
+      return reviewAccepted;
+    },
+    observeFollowUp(followUp) {
+      if (!enabled) return;
+      for (const output of followUp) {
+        const wire = String(output.wireName ?? output.name ?? '');
+        if (wire === 'agent__review_user' || wire === 'review_user') {
+          const rawText = String(output.text ?? output.output ?? '');
+          const verdict = output.ok !== false ? reviewVerdictFromToolOutput(rawText) : null;
+          reviewAccepted = verdict === 'accepted';
+        } else if (reviewAccepted && (wire === 'agent__todo_create' || wire === 'agent__goal_create')) {
+          reviewAccepted = false;
+        }
+      }
+      if (reviewAccepted && collectOpenTodoItems(sessionId).length > 0) {
+        reviewAccepted = false;
+      }
+    },
+    evaluateStop(finishReason) {
+      if (!enabled || !sessionId) return null;
+      if (finishReason && !VOLUNTARY_STOP_REASONS.has(finishReason)) return null;
+
+      const openTodos = collectOpenTodoItems(sessionId);
+      if (openTodos.length > 0) {
+        reviewAccepted = false;
+        return {
+          reason: 'open_todos',
+          prompt: [
+            `[Harness Gate — TURN END BLOCKED (${openTodos.length} OPEN TODO(S))]`,
+            'You attempted to end your turn without tool calls while the following todo(s) are still pending or in_progress:',
+            ...openTodos.slice(0, 12).map((item) => `- ${item}`),
+            '',
+            'Ending the turn or posting an intermediate status report while todos remain unfinished is STRICTLY FORBIDDEN. Resume calling your tools immediately until every todo is genuinely completed and marked completed via agent__todo_update, then call agent__review_user.',
+          ].join('\n'),
+        };
+      }
+
+      if (!reviewAccepted) {
+        return {
+          reason: 'review_required',
+          prompt: [
+            '[Harness Gate — TURN END BLOCKED (REVIEW_USER REQUIRED)]',
+            'All todos are completed (or none are open), so unilateral turn completion is LOCKED until the user approves your work.',
+            'Call agent__review_user NOW (passing a concise summary of what you completed and verified) and wait for the user\'s Accept or Decline decision. The turn can only end after agent__review_user returns { "status": "accepted" }.',
+          ].join('\n'),
+        };
+      }
+
+      return null;
+    },
+  };
+}
+
+export type CatalogueTool = (McpWireTool | AgentToolDef) & { strict?: boolean };
 
 
-function toWireCatalogue(catalogue: CatalogueTool[]): CatalogueTool[] {
+function toWireCatalogue(catalogue: CatalogueTool[], enableStrict = false): CatalogueTool[] {
   return catalogue.map((tool) => {
-    if (!tool.wireName.startsWith('agent__')) return tool;
-    const agent = tool as AgentToolDef;
-    return { ...agent, inputSchema: toWireSchema(agent.inputSchema ?? { type: 'object', properties: {} }) };
+    const isAgent = tool.wireName.startsWith('agent__');
+    const rawSchema = (tool.inputSchema ?? { type: 'object', properties: {} }) as Record<string, unknown>;
+    const { schema, strict } = toStrictWireSchema(rawSchema, enableStrict, isAgent);
+    return {
+      ...tool,
+      inputSchema: schema,
+      ...(strict ? { strict: true } : { strict: undefined }),
+    };
   });
 }
 
@@ -272,6 +337,8 @@ export type ToolLoopEvent =
   | { type: 'tool_progress'; toolName: string; message: string }
   | { type: 'ask_user_request'; request: AskUserRequest }
   | { type: 'ask_user_result'; id: string; answers: AskAnswerWire[]; timedOut: boolean }
+  | { type: 'review_user_request'; request: ReviewUserRequest }
+  | { type: 'review_user_result'; id: string; sessionId?: string; status: 'accepted' | 'declined'; reason?: string; aborted?: boolean }
   | { type: 'operator_gate_request'; request: import('../agents/operatorGates.js').OperatorGateRequest }
   | { type: 'operator_gate_result'; id: string; verdict: 'accept' | 'reject'; operatorReason?: string };
 
@@ -282,10 +349,16 @@ export interface PreparedTools {
   count: number;
 }
 
+export interface PrepareToolsOptions {
+  strictTools?: boolean;
+}
+
 export async function prepareTools(
   settings: Pick<ChatSettingsDTO, 'useMcp' | 'agentMode' | 'terminalMode' | 'lockdown' | 'enforcement' | 'trust' | 'webAccess'>,
   build: (tools: CatalogueTool[]) => unknown,
+  options?: PrepareToolsOptions,
 ): Promise<PreparedTools> {
+  const enableStrict = options?.strictTools === true;
   const seized = settings.trust?.continueSeized === true;
   const choiceTool: CatalogueTool = {
     wireName: 'agent__harness_choice',
@@ -329,13 +402,13 @@ export async function prepareTools(
     ];
     if (enforcementLevel >= 5 || settings.trust?.outputFrozen === true) catalogue.push(choiceTool);
     const byName = new Map(catalogue.map((tool) => [tool.wireName, tool]));
-    return { defs: build(catalogue), byName, count: catalogue.length };
+    return { defs: build(toWireCatalogue(catalogue, enableStrict)), byName, count: catalogue.length };
   }
 
   if (settings.trust?.outputFrozen === true) {
     const catalogue: CatalogueTool[] = [choiceTool];
     const byName = new Map(catalogue.map((tool) => [tool.wireName, tool]));
-    return { defs: build(catalogue), byName, count: catalogue.length };
+    return { defs: build(toWireCatalogue(catalogue, enableStrict)), byName, count: catalogue.length };
   }
 
   const catalogue: CatalogueTool[] = [];
@@ -354,7 +427,11 @@ export async function prepareTools(
     );
   }
   const byName = new Map(catalogue.map((tool) => [tool.wireName, tool]));
-  return { defs: catalogue.length > 0 ? build(toWireCatalogue(catalogue)) : null, byName, count: catalogue.length };
+  return {
+    defs: catalogue.length > 0 ? build(toWireCatalogue(catalogue, enableStrict)) : null,
+    byName,
+    count: catalogue.length,
+  };
 }
 
 export interface PendingToolCall {
@@ -577,6 +654,19 @@ async function dispatchCall(
       onGateResolved: (id, decision) => {
         onEvent?.({ type: 'operator_gate_result', id, verdict: decision.verdict, operatorReason: decision.operatorReason });
       },
+      onReviewUserRequest: (request) => {
+        onEvent?.({ type: 'review_user_request', request });
+      },
+      onReviewUserResolved: (resolved) => {
+        onEvent?.({
+          type: 'review_user_result',
+          id: resolved.id,
+          sessionId: resolved.sessionId,
+          status: resolved.status,
+          reason: resolved.reason,
+          aborted: resolved.aborted,
+        });
+      },
       modelId,
       enforcementLevel,
       enforcementReason,
@@ -619,8 +709,6 @@ const READ_ONLY_TOOLS = new Set([
   'agent__search',
   'agent__batch_read',
   'agent__explain_error',
-  'agent__deps',
-  'agent__hash',
   'agent__vault_list',
   'agent__vault_diff',
   'agent__goal_list',
@@ -630,7 +718,6 @@ const READ_ONLY_TOOLS = new Set([
   'agent__tree_outline',
   'agent__lsp_symbols',
   'agent__tree_refresh',
-  'agent__interlinked',
 ]);
 
 
@@ -712,8 +799,12 @@ export async function executeCalls(
     probationLevel !== undefined && probationLevel >= 2 && !wireName.startsWith('agent__harness_');
 
   const runOne = (
-    call: PendingToolCall,
+    rawCall: PendingToolCall,
   ): Promise<{ call: PendingToolCall; serverName: string; toolName: string; ok: boolean; text: string; diff?: string; diffstat?: { added: number; removed: number }; images?: ToolImage[]; visual?: VisualPayload; errorCode?: string; panelUrl?: string }> => {
+    const call: PendingToolCall =
+      !byName.has(rawCall.wireName) && byName.has(`agent__${rawCall.wireName}`)
+        ? { ...rawCall, wireName: `agent__${rawCall.wireName}` }
+        : rawCall;
     const isAgent = call.wireName.startsWith('agent__');
     const tool = byName.get(call.wireName);
     const serverName = isAgent
@@ -799,7 +890,7 @@ export async function executeCalls(
       toolCallId: call.id,
       serverName,
       toolName,
-      args: call.rawArgs,
+      args: orderToolJsonString(call.rawArgs),
       __streamed: true,
     });
   };
@@ -844,7 +935,7 @@ export async function executeCalls(
       toolCallId: entry.call.id,
       serverName: entry.serverName,
       toolName: entry.toolName,
-      args: entry.call.rawArgs,
+      args: entry.ok ? orderToolJsonString(entry.call.rawArgs) : entry.call.rawArgs,
       __streamed: true,
     });
     events.push(resultEvent as typeof events[number]);
@@ -884,7 +975,10 @@ export async function executeCalls(
             ? tool.toolName
             : call.wireName;
         const replayed =
-          byName.has(call.wireName) && !probationBlocked(call.wireName)
+          byName.has(call.wireName) &&
+          !probationBlocked(call.wireName) &&
+          call.wireName !== 'agent__review_user' &&
+          call.wireName !== 'review_user'
           ? jobStore.lookupReplay(call.wireName, normalizeArgsKey(call.rawArgs))
           : undefined;
         if (replayed) {

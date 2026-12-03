@@ -19,3 +19,11 @@ export function coerceText(value: unknown): string | null {
   }
   return null;
 }
+
+export function cleanText(value: unknown, max: number): string {
+  return typeof value === 'string' ? value.trim().slice(0, max) : '';
+}
+
+export function safeSession(sessionId: string): string {
+  return sessionId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80) || 'default';
+}

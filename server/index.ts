@@ -36,7 +36,14 @@ import { getLiveCompactionConfig, setLiveCompactionConfig } from './compactionLi
 import { asyncRoute, HttpError } from './http.js';
 import { guardedJsonParser } from './bodyParsers.js';
 import { subscribeTree } from './agents/treeIndex.js';
-import { buildHarnessInjections, ladderReminderInjection, operatorDirectiveInjection, agentHarnessInjection, agentsMdInjection, skillCommandFromText } from './agents/systemPrompt.js';
+import { buildHarnessInjections, ladderReminderInjection, operatorDirectiveInjection, agentHarnessInjection, agentsMdInjection, skillCommandFromText, harnessStreamReprimandInjection } from './agents/systemPrompt.js';
+import {
+  buildCompactionSystemInjection,
+  COMPACTION_INJECTION_ID,
+  stripCompactionInjections,
+} from '../shared/compactionChain.js';
+import type { PlanCompaction } from '../shared/contextPlan.js';
+import { takeStreamReprimands } from './agents/harness-state.js';
 import { attachmentsInjection } from './agents/systemPrompt.js';
 import { jobStore, withRun } from './agents/journal.js';
 import {
@@ -99,6 +106,7 @@ import {
   registerPendingConversationAbort,
   rehydrateRuns,
   resumeStream,
+  touchStream,
   unregisterPendingConversationAbort,
   writeSseChunk,
 } from './streamRegistry.js';
@@ -131,6 +139,11 @@ import {
   hintsFromListing,
   probeProviderModels,
 } from './providerModels.js';
+import {
+  probeAllProvidersStrictOnStartup,
+  probeAndPersistProviderStrict,
+  probeProviderStrictSupport,
+} from './providerStrictProbe.js';
 import { resolveModelCapability, type ResolvedModelCapability } from './modelCapability.js';
 import { MODEL_CAPABILITY_FLAGS, PINNABLE_FIELDS, type ProviderModelConfig, type ProviderModelHint } from './contracts.js';
 import { UpstreamError, type StreamHandler, type StreamParams } from './sse.js';
@@ -216,6 +229,7 @@ async function listProviders(): Promise<ProviderPublic[]> {
       models: provider.models,
       modelConfigs: provider.modelConfigs,
       modelHints: provider.modelHints,
+      ...(typeof provider.strictTools === 'boolean' ? { strictTools: provider.strictTools } : {}),
       hasServerKey: Boolean(await store.getKey(provider.id)),
       userSuppliedKey: Boolean(await store.getKey(provider.id)),
       builtIn: false,
@@ -239,6 +253,7 @@ async function listProviders(): Promise<ProviderPublic[]> {
         const liveModels = await store.getBuiltInLiveModels(definition.id);
         const modelConfigs = await store.getBuiltInModelConfigs(definition.id);
         const modelHints = await store.getBuiltInModelHints(definition.id);
+        const strictTools = await store.getStrictTools(definition.id);
         const catalogue = liveModels.length > 0
           ? [...liveModels, ...userModels]
           : [...resolved.models, ...userModels];
@@ -247,6 +262,7 @@ async function listProviders(): Promise<ProviderPublic[]> {
           models: catalogue,
           modelConfigs: Object.keys(modelConfigs).length > 0 ? modelConfigs : undefined,
           modelHints: Object.keys(modelHints).length > 0 ? modelHints : undefined,
+          ...(typeof strictTools === 'boolean' ? { strictTools } : {}),
           hasServerKey: Boolean(envKey) || Boolean(storedKey) || resolved.hasServerKey,
           userSuppliedKey: !envKey && Boolean(storedKey),
           imageCapabilities: imageCapabilitiesOrNull(
@@ -321,9 +337,16 @@ app.post(
       apiKey: input.apiKey === undefined ? undefined : input.apiKey.trim(),
       models: (input.models ?? []).map((model) => model.trim()).filter(Boolean),
       modelConfigs: input.modelConfigs,
+      strictTools: input.strictTools,
       imageAdapter: input.imageAdapter?.trim() || undefined,
       imageConfig: input.imageConfig,
     });
+
+    const probedStrict = await probeAndPersistProviderStrict(store, saved.id, {
+      apiKey: input.apiKey?.trim() || undefined,
+      models: saved.models,
+    });
+    const effectiveStrict = typeof probedStrict === 'boolean' ? probedStrict : saved.strictTools;
 
     res.status(201).json({
       provider: {
@@ -334,6 +357,7 @@ app.post(
         models: saved.models,
         modelConfigs: saved.modelConfigs,
         modelHints: saved.modelHints,
+        ...(typeof effectiveStrict === 'boolean' ? { strictTools: effectiveStrict } : {}),
         hasServerKey: Boolean(await store.getKey(saved.id)),
         userSuppliedKey: Boolean(await store.getKey(saved.id)),
         builtIn: false,
@@ -407,16 +431,22 @@ app.put(
     const stored = await store.getBuiltInKey(builtIn.id);
     userModels = await store.getBuiltInModels(builtIn.id);
     const liveModels = await store.getBuiltInLiveModels(builtIn.id);
+    const combinedModels = liveModels.length > 0
+      ? [...liveModels, ...userModels]
+      : [...builtIn.models, ...userModels];
+    const strictTools =
+      typeof input?.apiKey === 'string' || Array.isArray(input?.setModels) || Array.isArray(input?.addModels)
+        ? await probeAndPersistProviderStrict(store, builtIn.id, { models: combinedModels })
+        : await store.getStrictTools(builtIn.id);
     res.json({
       ok: true,
       hasServerKey: Boolean(envKey) || Boolean(stored),
       userSuppliedKey: !envKey && Boolean(stored),
-      models: liveModels.length > 0
-        ? [...liveModels, ...userModels]
-        : [...builtIn.models, ...userModels],
+      models: combinedModels,
       userModels,
       liveModels,
       modelHints: await store.getBuiltInModelHints(builtIn.id),
+      ...(typeof strictTools === 'boolean' ? { strictTools } : {}),
     });
   }),
 );
@@ -531,11 +561,13 @@ function sanitizeConfigSubmission(
 app.get(
   '/api/providers/:id/models',
   asyncRoute(async (req, res) => {
-    const credentials = await resolveCredentials(req.params.id);
+    const queryKey = typeof req.query.apiKey === 'string' && req.query.apiKey.trim() ? req.query.apiKey.trim() : undefined;
+    const credentials = await resolveCredentials(req.params.id, queryKey);
     const base = credentials.baseUrl.replace(/\/+$/, '');
 
     if (await isComfyui(base)) {
-      res.json({ models: await probeComfyuiModels(base), entries: [], hints: {}, family: 'opaque' });
+      await store.setStrictTools(req.params.id, false);
+      res.json({ models: await probeComfyuiModels(base), entries: [], hints: {}, family: 'opaque', strictTools: false });
       return;
     }
 
@@ -552,7 +584,16 @@ app.get(
       else await store.mergeModelHints(req.params.id, hints);
     }
 
-    res.json(modelListPayload(probe));
+    const payload = modelListPayload(probe);
+    const strictTools = await probeAndPersistProviderStrict(store, req.params.id, {
+      apiKey: credentials.apiKey,
+      models: payload.models,
+    });
+
+    res.json({
+      ...payload,
+      ...(typeof strictTools === 'boolean' ? { strictTools } : {}),
+    });
   }),
 );
 
@@ -576,12 +617,22 @@ app.post(
             : 'openai';
 
     if (await isComfyui(baseUrl)) {
-      res.json({ models: await probeComfyuiModels(baseUrl), entries: [], hints: {}, family: 'opaque' });
+      res.json({ models: await probeComfyuiModels(baseUrl), entries: [], hints: {}, family: 'opaque', strictTools: false });
       return;
     }
 
     const probe = await probeProviderModels({ baseUrl, apiKey, kind });
-    res.json(modelListPayload(probe));
+    const payload = modelListPayload(probe);
+    const strictTools = await probeProviderStrictSupport({
+      kind,
+      baseUrl,
+      apiKey: apiKey || undefined,
+      models: payload.models,
+    });
+    res.json({
+      ...payload,
+      ...(typeof strictTools === 'boolean' ? { strictTools } : {}),
+    });
   }),
 );
 
@@ -803,7 +854,9 @@ app.post(
         : undefined;
 
     const heartbeat = setInterval(() => {
-      writeSseChunk(res, ': ping\n\n');
+      if (writeSseChunk(res, ': ping\n\n')) {
+        touchStream(streamId);
+      }
     }, 15000);
     res.on('close', () => {
       clearInterval(heartbeat);
@@ -865,6 +918,7 @@ app.post(
 
     
     const capability = await resolveCapabilityFor(body.providerId, body.model);
+    const strictTools = await store.getStrictTools(body.providerId);
 
     const harnessSessionId = typeof body.harness?.sessionId === 'string' ? body.harness.sessionId : undefined;
     const harnessContextId =
@@ -996,6 +1050,44 @@ app.post(
       }
     }
 
+    if (isCompactionRequest) {
+      harnessInjections = stripCompactionInjections(harnessInjections);
+    } else {
+      const activeCompaction =
+        body.compactionState ??
+        (storedConversation && typeof storedConversation.compaction === 'object' && storedConversation.compaction !== null
+          ? (storedConversation.compaction as PlanCompaction)
+          : undefined);
+      const cpInjection = buildCompactionSystemInjection(activeCompaction);
+      if (cpInjection) {
+        const prevCp = persisted.find((entry) => entry.id === COMPACTION_INJECTION_ID);
+        const shouldEmitCp = body.harness?.refresh === true || !prevCp || prevCp.content !== cpInjection.content;
+        if (shouldEmitCp) {
+          send({
+            type: 'harness_injection',
+            id: cpInjection.id,
+            title: cpInjection.title,
+            content: cpInjection.content,
+          });
+        }
+        harnessInjections = [
+          ...harnessInjections.filter((entry) => entry.id !== COMPACTION_INJECTION_ID),
+          { id: cpInjection.id, title: cpInjection.title, content: cpInjection.content },
+        ];
+      } else {
+        harnessInjections = stripCompactionInjections(harnessInjections);
+      }
+    }
+
+    if (harnessSessionId && !isCompactionRequest) {
+      const reprimands = takeStreamReprimands(harnessSessionId);
+      if (reprimands.length > 0) {
+        const injection = harnessStreamReprimandInjection(reprimands);
+        send({ type: 'harness_injection', id: injection.id, title: injection.title, content: injection.content });
+        harnessInjections = [...harnessInjections.filter((entry) => entry.id !== injection.id), injection];
+      }
+    }
+
     if (enforcementLevel > 0 || (body.trust && body.trust.level > 1 && settings.probation?.enabled)) {
       const reminder = ladderReminderInjection(
         enforcementLevel,
@@ -1036,6 +1128,14 @@ app.post(
             : null,
       },
       capability,
+      strictTools,
+      reviewGateEnabled: Boolean(
+        !isCompactionRequest &&
+          harnessSessionId &&
+          settings.agentMode === true &&
+          !inFrozen &&
+          enforcementLevel < 2,
+      ),
     };
 
     let failed = false;
@@ -1216,7 +1316,9 @@ app.get(
     const outcome = resumeStream(req.params.id, res);
     if (outcome !== 'tailing') return;
     const beat = setInterval(() => {
-      writeSseChunk(res, ': ping\n\n');
+      if (writeSseChunk(res, ': ping\n\n')) {
+        touchStream(req.params.id);
+      }
     }, 15000);
     res.on('close', () => clearInterval(beat));
   },
@@ -2383,6 +2485,18 @@ const httpServer = app.listen(PORT, () => {
       const { emitPoint } = await import('./addons/points.js');
       await emitPoint('harness.start', { at: Date.now() });
     } catch {  }
+    try {
+      const strictSummary = await probeAllProvidersStrictOnStartup(store);
+      const strictEntries = Object.entries(strictSummary);
+      if (strictEntries.length > 0) {
+        const formatted = strictEntries
+          .map(([id, ok]) => `${id}:${ok ? 'strict' : 'optional'}`)
+          .join(', ');
+        console.log(`  [providers] strict schema support (${formatted}) saved to providers.json`);
+      }
+    } catch (error) {
+      console.error('  [providers] strict schema startup probe failed:', error);
+    }
     console.log(`  [mcp-bridge] POST /mcp/${bridgeToken()} (actor: council Main Session ${resolveMainSessionId() ?? 'pending'})`);
   })();
 
@@ -2424,6 +2538,12 @@ function gracefulShutdown(): void {
     } catch (error) {
       console.error('  [processes] shutdown cleanup failed:', error);
     } finally {
+      try {
+        const { closeSharedBrowser } = await import('./agents/browser/engine.js');
+        await closeSharedBrowser();
+      } catch (error) {
+        console.error('  [browser] shutdown cleanup failed:', error);
+      }
       try {
         await shutdownAll();
       } catch (error) {

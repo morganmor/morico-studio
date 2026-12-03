@@ -3,6 +3,7 @@ import { parseDataUrl } from '../contracts.js';
 import {
   anthropicThinkingBudget,
   anthropicMaxOutput,
+  concludeStreamIntercept,
   createReasoningBlockEmitter,
   createThinkingScrubState,
   flushNativeReasoning,
@@ -20,12 +21,18 @@ import { gateToolImages, imageCapableFor, separateImageParts, IMAGE_OMITTED_NOTE
 import { ToolBuildTracker } from './toolCallProgress.js';
 import {
   createLoopGuard,
+  createTurnCompletionGate,
   executeCalls,
   prepareTools,
   toolCallSignature,
   wrapUpInstruction,
+  type CatalogueTool,
   type LoopStopReason,
 } from '../mcp/loop.js';
+import {
+  extractPrimaryToolError,
+  sanitizeToolArgsObjectForModelHistory,
+} from '../../shared/toolWire.js';
 import { createContextMeter, createTurnUsageAccumulator, type ContextMeter, type RoundUsageInput } from '../mcp/contextMeter.js';
 
 
@@ -173,13 +180,17 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
   }
   meter.repriceToolMessages(messages.filter((message) => message.role === 'tool').length);
 
-  const prepared = await prepareTools(settings, (tools) =>
+  const buildAnthropicTools = (tools: CatalogueTool[]) =>
     tools.map((tool) => ({
       name: tool.wireName,
       description: tool.description ?? '',
       input_schema: tool.inputSchema ?? { type: 'object', properties: {} },
-    })),
-  );
+      ...(tool.strict ? { strict: true } : {}),
+    }));
+  let strictActive = params.strictTools === true;
+  let prepared = await prepareTools(settings, buildAnthropicTools, {
+    strictTools: strictActive,
+  });
 
   const convo: Array<{ role: 'user' | 'assistant'; content: string | AnthropicBlock[] }> = [];
   const imageCapable = await imageCapableFor(params.model, params.providerId, params.capability);
@@ -234,12 +245,7 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
         blocks.push(...base);
       }
       for (const call of message.tool_calls) {
-        let input: Record<string, unknown> = {};
-        try {
-          input = JSON.parse(call.function.arguments || '{}') as Record<string, unknown>;
-        } catch {
-          input = { _raw: call.function.arguments };
-        }
+        const input = sanitizeToolArgsObjectForModelHistory(call.function.arguments || '{}', true);
         blocks.push({ type: 'tool_use', id: call.id, name: call.function.name, input });
       }
       convo.push({ role: 'assistant', content: blocks });
@@ -253,7 +259,12 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
   
   let compactRequested = false;
   
-  const reasoningBlocks = createReasoningBlockEmitter(onEvent);
+  let activeStreamIdle: { abort: (reason?: unknown) => void } | null = null;
+  const reasoningBlocks = createReasoningBlockEmitter(onEvent, {
+    onViolation: () => {
+      activeStreamIdle?.abort();
+    },
+  }, params.sessionId);
 
   if (prepared.count > 0 && prepared.defs) {
     const defsChars = JSON.stringify(prepared.defs).length;
@@ -276,6 +287,12 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
     continueSeized: params.settings.trust?.continueSeized === true,
     lastReasoning: '',
   };
+  const completionGate = createTurnCompletionGate({
+    enabled:
+      params.reviewGateEnabled ??
+      Boolean(params.sessionId && settings.agentMode === true && !frozen && (settings.enforcement?.level ?? 0) < 2),
+    sessionId: params.sessionId,
+  });
 
   
   const post = (payload: Record<string, unknown>, fetchSignal: AbortSignal): Promise<Response> =>
@@ -298,6 +315,7 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
       return;
     }
     const streamIdle = idle(signal, STREAM_IDLE_MS, 'STREAM_IDLE');
+    activeStreamIdle = streamIdle;
     try {
     const useTools = prepared.count > 0 && !forcedStop;
 
@@ -332,13 +350,23 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
       return body;
     };
 
-    const cache = cacheControlSupported;
+    let cache = cacheControlSupported;
     let response = await post(buildBody(cache), streamIdle.signal);
-    if (!response.ok && cache) {
+    if (!response.ok && (cache || (strictActive && useTools))) {
       const detail = await response.text().catch(() => '');
-      if (/cache_control/i.test(detail)) {
+      let shouldRetry = false;
+      if (cache && /cache_control/i.test(detail)) {
         cacheControlSupported = false;
-        response = await post(buildBody(false), streamIdle.signal);
+        cache = false;
+        shouldRetry = true;
+      }
+      if (strictActive && useTools && /strict|additionalproperties|additional_properties|extra inputs|input_schema/i.test(detail)) {
+        strictActive = false;
+        prepared = await prepareTools(settings, buildAnthropicTools, { strictTools: false });
+        shouldRetry = true;
+      }
+      if (shouldRetry) {
+        response = await post(buildBody(cache), streamIdle.signal);
       } else {
         await assertOk(new Response(detail, { status: response.status }), 'Anthropic');
       }
@@ -454,6 +482,7 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
         default:
           break;
       }
+      if (reasoningBlocks.violation) break;
     }
 
     const nativeTail = flushNativeReasoning(nativeScrub);
@@ -462,6 +491,21 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
       reasoningBlocks.push(nativeTail);
     }
     reasoningBlocks.end();
+    const intercepted = reasoningBlocks.violation;
+    if (intercepted) {
+      meter.flush(onEvent);
+      flushUsage();
+      concludeStreamIntercept({
+        onEvent,
+        sessionId: params.sessionId,
+        violation: intercepted,
+        snapshot: reasoningBlocks.lastBlockText || intercepted.snippet,
+        onViolation: (snapshot) => {
+          freeze.lastReasoning = snapshot;
+        },
+      });
+      return;
+    }
     const contentTail = flushThinkingScrub(contentScrub);
     if (contentTail) {
       text += contentTail;
@@ -489,6 +533,47 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
 
     const pendingCalls = [...toolBlocks.values()].filter((block) => block.opened && block.name);
     if (stopReason !== 'tool_use' || pendingCalls.length === 0) {
+      const gateBlock =
+        pendingCalls.length === 0 && prepared.count > 0 && !forcedStop && !signal?.aborted
+          ? completionGate.evaluateStop(stopReason)
+          : null;
+      if (gateBlock) {
+        if (roundUsage) {
+          guard.record([`__turn_gate__:${gateBlock.reason}`], roundUsage, 0);
+          meter.recordUsage(roundUsage);
+          usageAcc.record(roundUsage, anthropicBilled);
+          onEvent({ type: 'context_telemetry', ...guard.telemetry() });
+        } else {
+          guard.record([`__turn_gate__:${gateBlock.reason}`], undefined, 0);
+        }
+        meter.advanceRound({ keepReasoning: false });
+        convo.push({
+          role: 'assistant',
+          content: [{ type: 'text', text: text.trim() ? text : '(attempted to stop)' }],
+        });
+        meter.addInputChars(gateBlock.prompt.length);
+        convo.push({ role: 'user', content: gateBlock.prompt });
+        forcedStop = guard.stopReason();
+        if (forcedStop === 'compact') {
+          const telemetry = guard.telemetry();
+          onEvent({
+            type: 'context_compaction_request',
+            liveContextTokens: telemetry.liveContextTokens,
+            contextLimit: telemetry.contextLimit,
+            trigger: 'context-limit',
+          });
+          forcedStop = null;
+          flushUsage();
+          meter.flush(onEvent);
+          onEvent({ type: 'done', finishReason: 'context_compaction' });
+          return;
+        }
+        if (forcedStop) {
+          convo.push({ role: 'user', content: wrapUpInstruction(forcedStop) });
+        }
+        meter.flush(onEvent);
+        continue;
+      }
       if (roundUsage) {
         guard.record([], roundUsage, 0);
         meter.recordUsage(roundUsage);
@@ -501,25 +586,14 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
       return;
     }
 
-    const assistantBlocks: AnthropicBlock[] = [];
-    if (text) assistantBlocks.push({ type: 'text', text });
-    for (const block of pendingCalls) {
-      let input: Record<string, unknown> = {};
-      try {
-        input = block.arguments ? (JSON.parse(block.arguments) as Record<string, unknown>) : {};
-      } catch {
-        input = { _raw: block.arguments };
-      }
-      assistantBlocks.push({ type: 'tool_use', id: block.id, name: block.name, input });
-    }
-    meter.addCompletionToolChars(
-      assistantBlocks.reduce((sum, block) => (block.type === 'tool_use' ? sum + block.name.length + JSON.stringify(block.input).length : sum), 0),
-    );
     if (roundUsage) {
       meter.recordUsage(roundUsage);
       usageAcc.record(roundUsage, anthropicBilled);
     }
     meter.advanceRound({ keepReasoning: false });
+
+    const assistantBlocks: AnthropicBlock[] = [];
+    if (text) assistantBlocks.push({ type: 'text', text });
     convo.push({ role: 'assistant', content: assistantBlocks });
 
     if (signal?.aborted) {
@@ -548,6 +622,31 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
       params.settings.trust?.level,
       freeze,
     );
+
+    const outcomeById = new Map<string, { ok: boolean; errorCode?: string }>();
+    for (const output of executed.followUp) {
+      outcomeById.set(String(output.id), {
+        ok: output.ok !== false,
+        errorCode: output.errorCode as string | undefined,
+      });
+    }
+    for (const block of pendingCalls) {
+      const outcome = outcomeById.get(block.id);
+      const input = sanitizeToolArgsObjectForModelHistory(
+        block.arguments,
+        outcome?.ok,
+        outcome?.errorCode,
+      );
+      assistantBlocks.push({ type: 'tool_use', id: block.id, name: block.name, input });
+    }
+    meter.addCompletionToolChars(
+      assistantBlocks.reduce(
+        (sum, block) =>
+          block.type === 'tool_use' ? sum + block.name.length + JSON.stringify(block.input).length : sum,
+        0,
+      ),
+    );
+
     for (const event of executed.events) {
       if (event.__streamed) continue;
       onEvent(event as Parameters<StreamHandler>[0]);
@@ -578,12 +677,19 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
       }
     }
 
-    const resultBlocks: AnthropicBlock[] = executed.followUp.map((output) => {
+    completionGate.observeFollowUp(executed.followUp);
+    const modelToolTexts = executed.followUp.map((output) =>
+      output.ok === false
+        ? extractPrimaryToolError(output.text as string, output.errorCode as string | undefined)
+        : (output.text as string),
+    );
+
+    const resultBlocks: AnthropicBlock[] = executed.followUp.map((output, idx) => {
       const gated = gateToolImages(
         output.images as Array<{ mime: string; dataUrl: string }> | undefined,
         imageCapable,
       );
-      const text0 = output.text as string;
+      const text0 = modelToolTexts[idx] ?? '';
       const text = gated.omitted > 0 ? `${text0}\n\n${IMAGE_OMITTED_NOTE.repeat(gated.omitted)}` : text0;
       const content: string | AnthropicBlock[] = gated.images?.length
         ? [
@@ -611,9 +717,7 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
         errorCode: output.errorCode as string | undefined,
       })),
     );
-    meter.addToolChars(
-      executed.followUp.reduce((sum, output) => sum + String(output.text ?? '').length, 0),
-    );
+    meter.addToolChars(modelToolTexts.reduce((sum, item) => sum + item.length, 0));
     forcedStop = guard.stopReason();
 
     {
@@ -669,10 +773,27 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
       return;
     }
     } catch (error) {
+      const intercepted = reasoningBlocks.violation;
+      if (intercepted) {
+        reasoningBlocks.end();
+        meter.flush(onEvent);
+        flushUsage();
+        concludeStreamIntercept({
+          onEvent,
+          sessionId: params.sessionId,
+          violation: intercepted,
+          snapshot: reasoningBlocks.lastBlockText || intercepted.snippet,
+          onViolation: (snapshot) => {
+            freeze.lastReasoning = snapshot;
+          },
+        });
+        return;
+      }
       meter.flush(onEvent);
       flushUsage();
       throw error;
     } finally {
+      activeStreamIdle = null;
       streamIdle.clear();
     }
   }

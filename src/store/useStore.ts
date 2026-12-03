@@ -7,6 +7,9 @@ import type {
   AskAnswer,
   AskUserRequest,
   OperatorGateRequest,
+  ReviewUserHistoryEntry,
+  ReviewUserRequest,
+  RightPanelMode,
   AgentWorkspaceInfo,
   Accent,
   ChatSettings,
@@ -159,6 +162,22 @@ interface AppState {
   setPendingOperatorGates: (requests: OperatorGateRequest[]) => void;
   resolveOperatorGate: (id: string, verdict: 'accept' | 'reject', reason: string) => Promise<void>;
 
+  pendingReviews: ReviewUserRequest[];
+  reviewHistory: ReviewUserHistoryEntry[];
+  reviewWindowOpen: boolean;
+  reviewWindowCollapsed: boolean;
+  pushReviewRequest: (request: ReviewUserRequest) => void;
+  removeReviewRequest: (
+    id: string,
+    resolution?: { status: 'accepted' | 'declined'; reason?: string; aborted?: boolean },
+  ) => void;
+  setPendingReviews: (requests: ReviewUserRequest[]) => void;
+  resolveReviewRequest: (id: string, status: 'accepted' | 'declined', reason: string) => Promise<void>;
+  setReviewWindowOpen: (open: boolean) => void;
+  toggleReviewWindow: () => void;
+  setReviewWindowCollapsed: (collapsed: boolean) => void;
+  openReviewPanelInDock: () => void;
+
   
   importConversation: (conversation: Conversation) => string;
 
@@ -173,7 +192,7 @@ interface AppState {
   settingsWidth: number;
   settingsOpen: boolean;
   
-  rightPanelMode: 'config' | 'tree' | 'addons' | 'diff';
+  rightPanelMode: RightPanelMode;
   
   diffPanelTurnId: string | null;
   
@@ -363,7 +382,7 @@ interface AppState {
   commitSettingsWidth: () => void;
   commitDiffDockWidth: () => void;
   toggleSettings: () => void;
-  setRightPanelMode: (mode: 'config' | 'tree' | 'addons' | 'diff') => void;
+  setRightPanelMode: (mode: RightPanelMode) => void;
   
   imagePickerWanted: boolean;
   requestImagePicker: () => void;
@@ -554,7 +573,7 @@ function withLoadedBody(id: string, mutate: () => void): void {
 
 
 
-const syncedJson = new Map<string, string>();
+const syncedRef = new Map<string, Conversation>();
 
 
 const settingsDirtyIds = new Set<string>();
@@ -633,7 +652,7 @@ function applyServerSummaryMeta(
     };
   });
   if (updatedEntry && turnsUnchanged && options?.markSyncedIfClean) {
-    syncedJson.set(conversationId, JSON.stringify(updatedEntry));
+    syncedRef.set(conversationId, updatedEntry);
   }
 }
 
@@ -669,7 +688,7 @@ function dispatchQueuedConfig(conversationId: string): Promise<void> {
           settingsDirtyIds.delete(conversationId);
         }
         const turnsAlreadySyncedBefore =
-          Boolean(queued.initialConversation || sentInitial) || syncedJson.has(conversationId);
+          Boolean(queued.initialConversation || sentInitial) || syncedRef.has(conversationId);
         applyServerSummaryMeta(conversationId, summary, {
           prePatchTurnsRef,
           markSyncedIfClean: isLatestEpoch && turnsAlreadySyncedBefore,
@@ -923,7 +942,7 @@ function computeSyncBatch(snapshot: Conversation[]): {
   for (const conversation of snapshot) {
     if (conversation.turnsLoaded === false) continue;
     if (!generating.has(conversation.id)) {
-      if (syncedJson.get(conversation.id) !== JSON.stringify(conversation)) {
+      if (syncedRef.get(conversation.id) !== conversation) {
         upsert.push(conversation);
       }
       continue;
@@ -936,11 +955,13 @@ function computeSyncBatch(snapshot: Conversation[]): {
       upsert.push(conversation);
       continue;
     }
+    // While generating, server/turnMirror + jsonTailStore owns live assistant-turn persistence;
+    // only push unsynced non-assistant turns (e.g. a brand-new user prompt) from the client.
     const known = syncedTurnCount.get(conversation.id) ?? 0;
     const pending = conversation.turns.slice(Math.max(0, known));
     const trailing = conversation.turns[conversation.turns.length - 1];
-    if (trailing && !pending.includes(trailing)) pending.push(trailing);
     for (const turn of pending) {
+      if (turn === trailing && turn.role === 'assistant') continue;
       turnPatches.push({
         conversationId: conversation.id,
         turnId: turn.id,
@@ -978,7 +999,7 @@ async function doServerSync(): Promise<void> {
     consumeTurnDeletions(conversationId, [turnId]);
   }
   for (const id of batch.removeIds) {
-    syncedJson.delete(id);
+    syncedRef.delete(id);
     serverKnownIds.delete(id);
     syncedTurnCount.delete(id);
     pendingDeletions.delete(id);
@@ -1035,7 +1056,8 @@ async function foldServerSummaries(
   snapshot: Conversation[],
 ): Promise<void> {
   const local = snapshot;
-  const sentJson = new Map(sent.map((entry) => [entry.id, JSON.stringify(entry)]));
+  const sentRef = new Map(sent.map((entry) => [entry.id, entry]));
+  const liveStateById = new Map(useStore.getState().conversations.map((entry) => [entry.id, entry]));
   const live = generatingConversationIds();
   const resolved = new Map<string, Conversation>();
   const toFetch: string[] = [];
@@ -1063,8 +1085,9 @@ async function foldServerSummaries(
       toFetch.push(summary.id);
       continue;
     }
+    const currentLocal = liveStateById.get(summary.id) ?? localEntry;
     const editedAfterSend =
-      sentJson.has(summary.id) && JSON.stringify(localEntry) !== sentJson.get(summary.id);
+      sentRef.has(summary.id) && currentLocal !== sentRef.get(summary.id);
     const configPending =
       settingsDirtyIds.has(summary.id) ||
       configSyncInFlight.has(summary.id) ||
@@ -1081,7 +1104,7 @@ async function foldServerSummaries(
           : localEntry;
       resolved.set(summary.id, entryWithLive);
       if (!editedAfterSend && !live.has(summary.id) && localMatchesSummary(localEntry, summary)) {
-        syncedJson.set(summary.id, JSON.stringify(entryWithLive));
+        syncedRef.set(summary.id, entryWithLive);
       }
       continue;
     }
@@ -1111,7 +1134,7 @@ async function foldServerSummaries(
         ...(mergedLive !== undefined ? { liveContext: mergedLive } : {}),
       };
       resolved.set(clean.id, clean);
-      syncedJson.set(clean.id, JSON.stringify(clean));
+      syncedRef.set(clean.id, clean);
     }
   }
   const next = assembleMerged(summaries, resolved, local);
@@ -1163,7 +1186,7 @@ async function initConversationSync(): Promise<void> {
       const ackedIds = new Set(acked.map((entry) => entry.id));
       for (const entry of legacy) {
         if (!ackedIds.has(entry.id)) continue;
-        syncedJson.set(entry.id, JSON.stringify(entry));
+        syncedRef.set(entry.id, entry);
         serverKnownIds.add(entry.id);
         syncedTurnCount.set(entry.id, entry.turns.length);
       }
@@ -1205,7 +1228,7 @@ async function initConversationSync(): Promise<void> {
       if (!convo) continue;
       const clean = { ...convo, turns: dedupeTurns(convo.turns) };
       resolved.set(clean.id, clean);
-      syncedJson.set(clean.id, JSON.stringify(clean));
+      syncedRef.set(clean.id, clean);
     }
     for (const id of toFetch) {
       if (resolved.has(id)) continue;
@@ -1275,10 +1298,10 @@ if (typeof window !== 'undefined') {
           consumeTurnDeletions(conversationId, [turnId]);
         }
         for (const conversation of batch.upsert) {
-          syncedJson.set(conversation.id, JSON.stringify(conversation));
+          syncedRef.set(conversation.id, conversation);
         }
         for (const id of batch.removeIds) {
-          syncedJson.delete(id);
+          syncedRef.delete(id);
         }
       }
     }
@@ -1332,6 +1355,10 @@ export const useStore = create<AppState>((set, get) => ({
   pendingPermissions: [],
   pendingAskUser: [],
   pendingOperatorGates: [],
+  pendingReviews: [],
+  reviewHistory: [],
+  reviewWindowOpen: false,
+  reviewWindowCollapsed: false,
 
   view: storage.loadView(),
   sidebarCollapsed: storage.loadSidebarCollapsed(),
@@ -2092,6 +2119,96 @@ export const useStore = create<AppState>((set, get) => ({
     get().removeOperatorGate(id);
   },
 
+  pushReviewRequest: (request) => {
+    if (!request.id) return;
+    if (get().pendingReviews.some((entry) => entry.id === request.id)) return;
+    const dockedToReview = get().settingsOpen && get().rightPanelMode === 'review';
+    set({
+      pendingReviews: [...get().pendingReviews, request],
+      reviewWindowCollapsed: false,
+      ...(dockedToReview ? {} : { reviewWindowOpen: true }),
+    });
+  },
+
+  removeReviewRequest: (id, resolution) => {
+    const found = get().pendingReviews.find((entry) => entry.id === id);
+    const nextPending = get().pendingReviews.filter((entry) => entry.id !== id);
+    const nextHistory =
+      found && resolution && !resolution.aborted
+        ? [
+            {
+              ...found,
+              decidedAt: Date.now(),
+              status: resolution.status,
+              reason: resolution.reason,
+            },
+            ...get().reviewHistory.filter((entry) => entry.id !== id),
+          ].slice(0, 30)
+        : get().reviewHistory;
+    set({
+      pendingReviews: nextPending,
+      reviewHistory: nextHistory,
+      ...(nextPending.length === 0 ? { reviewWindowOpen: false } : {}),
+    });
+  },
+
+  setPendingReviews: (requests) => {
+    const prevIds = new Set(get().pendingReviews.map((entry) => entry.id));
+    const decidedIds = new Set(get().reviewHistory.map((entry) => entry.id));
+    const hasFreshArrival = requests.some(
+      (entry) => !prevIds.has(entry.id) && !decidedIds.has(entry.id),
+    );
+    const dockedToReview = get().settingsOpen && get().rightPanelMode === 'review';
+    set({
+      pendingReviews: requests,
+      ...(hasFreshArrival && !dockedToReview
+        ? { reviewWindowOpen: true, reviewWindowCollapsed: false }
+        : {}),
+    });
+  },
+
+  resolveReviewRequest: async (id, status, reason) => {
+    const { decideReviewUserApi } = await import('../lib/api');
+    try {
+      await decideReviewUserApi(id, status, reason);
+    } catch (error) {
+      get().showNotice('review.decideFailed', undefined, {
+        detail: error instanceof Error ? error.message : undefined,
+      });
+      return;
+    }
+    get().removeReviewRequest(id, { status, reason: reason || undefined });
+  },
+
+  setReviewWindowOpen: (open) => {
+    set({
+      reviewWindowOpen: open,
+      ...(open ? { reviewWindowCollapsed: false } : {}),
+    });
+  },
+
+  toggleReviewWindow: () => {
+    const next = !get().reviewWindowOpen;
+    set({
+      reviewWindowOpen: next,
+      ...(next ? { reviewWindowCollapsed: false } : {}),
+    });
+  },
+
+  setReviewWindowCollapsed: (collapsed) => {
+    set({ reviewWindowCollapsed: collapsed });
+  },
+
+  openReviewPanelInDock: () => {
+    set({
+      settingsOpen: true,
+      rightPanelMode: 'review',
+      reviewWindowOpen: false,
+    });
+    storage.saveSettingsOpen(true);
+    storage.saveRightPanelMode('review');
+  },
+
   setModel: (model) => {
     set({ model });
     storage.saveModel(model);
@@ -2292,7 +2409,7 @@ export const useStore = create<AppState>((set, get) => ({
     set({ conversations: next });
     persist(next);
     syncedTurnCount.set(conversationId, turns.length);
-    syncedJson.delete(conversationId);
+    syncedRef.delete(conversationId);
     get().setLiveContext(conversationId, null);
     void runServerSync().then(() => get().recomputeContext(conversationId));
   },
@@ -2399,7 +2516,7 @@ export const useStore = create<AppState>((set, get) => ({
         ...(nextLive !== get().liveContext ? { liveContext: nextLive } : {}),
       });
       if (!preserveLocalConfig) {
-        syncedJson.set(id, JSON.stringify(full));
+        syncedRef.set(id, full);
       }
       syncedTurnCount.set(id, full.turns.length);
       lastSyncSnapshot = next;
@@ -2446,7 +2563,7 @@ export const useStore = create<AppState>((set, get) => ({
       ...(nextLive !== get().liveContext ? { liveContext: nextLive } : {}),
     });
     if (!preserveLocalConfig) {
-      syncedJson.set(fetched.id, JSON.stringify(fetched));
+      syncedRef.set(fetched.id, fetched);
     }
     syncedTurnCount.set(fetched.id, fetched.turns.length);
     lastSyncSnapshot = next;
@@ -2616,7 +2733,7 @@ export const useStore = create<AppState>((set, get) => ({
           }),
         }));
         if (adopted && canMarkSynced) {
-          syncedJson.set(conversationId, JSON.stringify(adopted));
+          syncedRef.set(conversationId, adopted);
         }
       });
     return trimmed;

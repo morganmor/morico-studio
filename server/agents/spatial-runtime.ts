@@ -8,6 +8,7 @@ import {
   type SpatialConstraint,
 } from './spatial.js';
 import { getActiveWorkspace } from './workspace.js';
+import { resolveViewportOrHost } from './browser/display.js';
 import { acquireEphemeralContext, getSharedBrowser, loadPlaywright } from './browser/engine.js';
 
 export { loadPlaywright };
@@ -129,7 +130,7 @@ export function assertAllowedTarget(raw: string, allowPublic: boolean): URL {
 }
 
 
-const DEFAULT_VIEWPORT = { width: 1440, height: 900 };
+
 
 const RUNTIME_LOAD_TIMEOUT_MS = 10_000;
 
@@ -273,10 +274,9 @@ export async function captureRuntime(
     );
   }
 
-  const viewport = {
-    width: Math.min(Math.max(opts.viewport?.w ?? DEFAULT_VIEWPORT.width, 200), 3840),
-    height: Math.min(Math.max(opts.viewport?.h ?? DEFAULT_VIEWPORT.height, 200), 2160),
-  };
+  const viewport = resolveViewportOrHost(
+    opts.viewport ? { width: opts.viewport.w, height: opts.viewport.h } : undefined,
+  );
 
   let context: import('playwright-core').BrowserContext | null = null;
   const deadline = setTimeout(() => { void context?.close().catch(() => undefined); }, RUNTIME_DEADLINE_MS);
@@ -287,11 +287,7 @@ export async function captureRuntime(
     activeProbeContexts.add(context);
   } catch (error) {
     clearTimeout(deadline);
-    throw new Error(
-      'Could not launch a headless browser (tried channel "msedge", then "chromium"). Install Microsoft Edge or run ' +
-      '"npx playwright install chromium" once (downloads ~150 MB). ' +
-      `Underlying error: ${error instanceof Error ? error.message : String(error)}`,
-    );
+    throw error instanceof Error ? error : new Error(String(error));
   }
 
   let page: import('playwright-core').Page | null = null;
