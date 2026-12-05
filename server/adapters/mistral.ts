@@ -39,6 +39,8 @@ import { createContextMeter, createTurnUsageAccumulator, type ContextMeter, type
 import { buildSystemInstruction, splitContentBlocks } from './openai.js';
 import { gateToolImages, imageCapableFor, separateImageParts, separateVideoParts, IMAGE_OMITTED_NOTE, VIDEO_OMITTED_NOTE } from './visionGate.js';
 import { ToolBuildTracker } from './toolCallProgress.js';
+import { isSessionReadOnly, onSessionReadOnlyChange } from '../agents/harness-state.js';
+import { LIVE_READ_ONLY_ACTIVATED_NOTICE, LIVE_READ_ONLY_RELEASED_NOTICE } from '../agents/systemPrompt.js';
 
 interface PendingOpenAiCall {
   id?: string;
@@ -139,8 +141,11 @@ export async function streamMistral(
       },
     }));
   let strictActive = params.strictTools === true;
+  let lastPreparedReadOnly = isSessionReadOnly(params.sessionId);
   let prepared: PreparedTools = await prepareTools(settings, buildMistralTools, {
     strictTools: strictActive,
+    sessionId: params.sessionId,
+    readOnly: lastPreparedReadOnly,
   });
 
   const imageCapable = await imageCapableFor(params.model, params.providerId, params.capability);
@@ -183,11 +188,23 @@ export async function streamMistral(
   ];
   
   let activeStreamIdle: { abort: (reason?: unknown) => void } | null = null;
+  let readOnlyInterrupted = false;
   const reasoningBlocks = createReasoningBlockEmitter(onEvent, {
     onViolation: () => {
       activeStreamIdle?.abort();
     },
-  }, params.sessionId);
+  }, params.sessionId, {
+    model: params.model,
+    skipRecon: params.isCompaction === true,
+  });
+  const unsubscribeReadOnly = params.sessionId
+    ? onSessionReadOnlyChange(params.sessionId, (readOnly) => {
+        if (readOnly && !lastPreparedReadOnly) {
+          readOnlyInterrupted = true;
+          activeStreamIdle?.abort();
+        }
+      })
+    : () => {};
 
   const guard = createLoopGuard(params.contextLimit, params.compactGuard);
   let forcedStop: LoopStopReason | null = null;
@@ -222,6 +239,7 @@ export async function streamMistral(
     sessionId: params.sessionId,
   });
 
+  try {
   for (let iteration = 0; ; iteration += 1) {
     if (signal?.aborted) {
       meter.flush(onEvent);
@@ -229,6 +247,29 @@ export async function streamMistral(
       onEvent({ type: 'done', finishReason: 'aborted' });
       return;
     }
+    const liveReadOnly = isSessionReadOnly(params.sessionId);
+    if (liveReadOnly !== lastPreparedReadOnly) {
+      prepared = await prepareTools(settings, buildMistralTools, {
+        strictTools: strictActive,
+        sessionId: params.sessionId,
+        readOnly: liveReadOnly,
+      });
+      lastPreparedReadOnly = liveReadOnly;
+      const defsChars = prepared.count > 0 && prepared.defs ? JSON.stringify(prepared.defs).length : 0;
+      onEvent({ type: 'context_tools', chars: defsChars });
+      const notice = liveReadOnly ? LIVE_READ_ONLY_ACTIVATED_NOTICE : LIVE_READ_ONLY_RELEASED_NOTICE;
+      onEvent({
+        type: 'harness_injection',
+        id: liveReadOnly ? 'read-only-mode-live' : 'read-only-mode-released',
+        title: liveReadOnly ? 'System prompt · READ-ONLY MODE (LIVE)' : 'System prompt · WRITE/EDIT RESTORED',
+        content: notice,
+      });
+      meter.addInputChars(notice.length);
+      convo.push({ role: 'user', content: notice });
+    }
+    readOnlyInterrupted = false;
+    let text = '';
+    let turnReasoning = '';
     const streamIdle = idle(signal, STREAM_IDLE_MS, 'STREAM_IDLE');
     activeStreamIdle = streamIdle;
     try {
@@ -278,7 +319,11 @@ export async function streamMistral(
       const detail = await response.text().catch(() => '');
       if (/strict|additionalproperties|additional_properties|structured_outputs|json_schema/i.test(detail)) {
         strictActive = false;
-        prepared = await prepareTools(settings, buildMistralTools, { strictTools: false });
+        prepared = await prepareTools(settings, buildMistralTools, {
+          strictTools: false,
+          sessionId: params.sessionId,
+          readOnly: lastPreparedReadOnly,
+        });
         body.tools = prepared.defs;
         response = await fetch(endpointUrl, {
           method: 'POST',
@@ -294,9 +339,6 @@ export async function streamMistral(
     await assertOk(response, 'Mistral');
     if (!response.body) throw new Error('Mistral returned an empty stream.');
 
-    let text = '';
-    
-    let turnReasoning = '';
     const contentScrub = createThinkingScrubState();
     const argsScrub = new Map<number, ThinkingScrubState>();
     let sawUsage: RoundUsageInput | undefined;
@@ -396,7 +438,7 @@ export async function streamMistral(
         buildTracker.maybeEmit(onEvent, isFirst);
       }
       if (choice?.finish_reason) finishReason = choice.finish_reason;
-      if (reasoningBlocks.violation) break;
+      if (reasoningBlocks.violation || readOnlyInterrupted) break;
 
       if (chunk.usage) {
         sawUsage = {
@@ -416,6 +458,38 @@ export async function streamMistral(
       onEvent({ type: 'text', delta: contentTail });
     }
     reasoningBlocks.end();
+    if (readOnlyInterrupted && !signal?.aborted) {
+      readOnlyInterrupted = false;
+      const nowReadOnly = isSessionReadOnly(params.sessionId);
+      prepared = await prepareTools(settings, buildMistralTools, {
+        strictTools: strictActive,
+        sessionId: params.sessionId,
+        readOnly: nowReadOnly,
+      });
+      lastPreparedReadOnly = nowReadOnly;
+      const defsChars = prepared.count > 0 && prepared.defs ? JSON.stringify(prepared.defs).length : 0;
+      onEvent({ type: 'context_tools', chars: defsChars });
+      onEvent({
+        type: 'harness_injection',
+        id: 'read-only-mode-live',
+        title: 'System prompt · READ-ONLY MODE (LIVE)',
+        content: LIVE_READ_ONLY_ACTIVATED_NOTICE,
+      });
+      const assistantReasoning = turnReasoning.trim();
+      meter.advanceRound({ keepReasoning: Boolean((thinking || assistantReasoning !== '') && turnReasoning) });
+      const interruptedText = text.trim() ? text : '[Interrupted: session switched to Read-Only mode mid-stream]';
+      convo.push({
+        role: 'assistant',
+        content:
+          thinking || assistantReasoning !== ''
+            ? toMistralChunks(interruptedText, turnReasoning || null) ?? interruptedText
+            : interruptedText,
+      });
+      meter.addInputChars(LIVE_READ_ONLY_ACTIVATED_NOTICE.length);
+      convo.push({ role: 'user', content: LIVE_READ_ONLY_ACTIVATED_NOTICE });
+      meter.flush(onEvent);
+      continue;
+    }
     const intercepted = reasoningBlocks.violation;
     if (intercepted) {
       meter.flush(onEvent);
@@ -710,6 +784,39 @@ export async function streamMistral(
       return;
     }
     } catch (error) {
+      if (readOnlyInterrupted && !signal?.aborted) {
+        readOnlyInterrupted = false;
+        reasoningBlocks.end();
+        const nowReadOnly = isSessionReadOnly(params.sessionId);
+        prepared = await prepareTools(settings, buildMistralTools, {
+          strictTools: strictActive,
+          sessionId: params.sessionId,
+          readOnly: nowReadOnly,
+        });
+        lastPreparedReadOnly = nowReadOnly;
+        const defsChars = prepared.count > 0 && prepared.defs ? JSON.stringify(prepared.defs).length : 0;
+        onEvent({ type: 'context_tools', chars: defsChars });
+        onEvent({
+          type: 'harness_injection',
+          id: 'read-only-mode-live',
+          title: 'System prompt · READ-ONLY MODE (LIVE)',
+          content: LIVE_READ_ONLY_ACTIVATED_NOTICE,
+        });
+        const assistantReasoning = turnReasoning.trim();
+        meter.advanceRound({ keepReasoning: Boolean((thinking || assistantReasoning !== '') && turnReasoning) });
+        const interruptedText = text.trim() ? text : '[Interrupted: session switched to Read-Only mode mid-stream]';
+        convo.push({
+          role: 'assistant',
+          content:
+            thinking || assistantReasoning !== ''
+              ? toMistralChunks(interruptedText, turnReasoning || null) ?? interruptedText
+              : interruptedText,
+        });
+        meter.addInputChars(LIVE_READ_ONLY_ACTIVATED_NOTICE.length);
+        convo.push({ role: 'user', content: LIVE_READ_ONLY_ACTIVATED_NOTICE });
+        meter.flush(onEvent);
+        continue;
+      }
       const intercepted = reasoningBlocks.violation;
       if (intercepted) {
         reasoningBlocks.end();
@@ -726,6 +833,7 @@ export async function streamMistral(
         });
         return;
       }
+      reasoningBlocks.end();
       meter.flush(onEvent);
       flushUsage();
       throw error;
@@ -733,5 +841,8 @@ export async function streamMistral(
       activeStreamIdle = null;
       streamIdle.clear();
     }
+  }
+  } finally {
+    unsubscribeReadOnly();
   }
 }

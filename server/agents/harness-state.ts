@@ -37,6 +37,7 @@ export interface StreamInterceptRecord {
 export interface HarnessQueueSnapshot {
   sessionId: string;
   policyMode: HarnessPolicyMode;
+  readOnlyMode: boolean;
   streamStrikes: number;
   pendingReprimands: number;
 }
@@ -44,6 +45,7 @@ export interface HarnessQueueSnapshot {
 interface HarnessSessionState {
   sessionId: string;
   policyMode: HarnessPolicyMode;
+  readOnlyMode: boolean;
   streamStrikes: number;
   reprimandSeq: number;
   pendingReprimands: StreamInterceptRecord[];
@@ -54,11 +56,13 @@ const MAX_SESSIONS = 200;
 const MAX_PENDING_REPRIMANDS = 6;
 
 const sessions = new Map<string, HarnessSessionState>();
+const readOnlyListeners = new Map<string, Set<(readOnly: boolean) => void>>();
 const HARNESS_SESSIONS_DIR = path.join(appDataDir, 'harness-sessions');
 
 interface PersistedHarnessSession {
   sessionId: string;
   policyMode?: HarnessPolicyMode;
+  readOnlyMode?: boolean;
   streamStrikes?: number;
   reprimandSeq?: number;
   pendingReprimands?: StreamInterceptRecord[];
@@ -73,6 +77,7 @@ function persistSessionState(state: HarnessSessionState): void {
   const payload: PersistedHarnessSession = {
     sessionId: state.sessionId,
     policyMode: state.policyMode,
+    readOnlyMode: state.readOnlyMode,
     streamStrikes: state.streamStrikes,
     reprimandSeq: state.reprimandSeq,
     pendingReprimands: [...state.pendingReprimands],
@@ -104,6 +109,7 @@ function loadPersistedSessionState(key: string): HarnessSessionState | null {
   return {
     sessionId: key,
     policyMode: normalizeHarnessPolicyMode(raw.policyMode),
+    readOnlyMode: raw.readOnlyMode === true,
     streamStrikes: typeof raw.streamStrikes === 'number' ? raw.streamStrikes : 0,
     reprimandSeq: typeof raw.reprimandSeq === 'number' ? raw.reprimandSeq : 0,
     pendingReprimands: Array.isArray(raw.pendingReprimands)
@@ -142,6 +148,7 @@ function createState(sessionId: string): HarnessSessionState {
   return {
     sessionId,
     policyMode: 'strict',
+    readOnlyMode: false,
     streamStrikes: 0,
     reprimandSeq: 0,
     pendingReprimands: [],
@@ -170,9 +177,58 @@ export function getHarnessQueueSnapshot(sessionId?: string): HarnessQueueSnapsho
   return {
     sessionId: state.sessionId,
     policyMode: state.policyMode,
+    readOnlyMode: state.readOnlyMode,
     streamStrikes: state.streamStrikes,
     pendingReprimands: state.pendingReprimands.length,
   };
+}
+
+export function isSessionReadOnly(sessionId?: string): boolean {
+  if (!sessionId || !sessionId.trim()) return false;
+  return stateFor(sessionId).readOnlyMode === true;
+}
+
+export function onSessionReadOnlyChange(
+  sessionId: string | undefined,
+  listener: (readOnly: boolean) => void,
+): () => void {
+  const key = sessionKey(sessionId);
+  let bucket = readOnlyListeners.get(key);
+  if (!bucket) {
+    bucket = new Set();
+    readOnlyListeners.set(key, bucket);
+  }
+  bucket.add(listener);
+  return () => {
+    const active = readOnlyListeners.get(key);
+    if (!active) return;
+    active.delete(listener);
+    if (active.size === 0) readOnlyListeners.delete(key);
+  };
+}
+
+export function setSessionReadOnly(
+  sessionId: string | undefined,
+  readOnly: boolean,
+): HarnessQueueSnapshot {
+  const state = stateFor(sessionId);
+  const next = readOnly === true;
+  const changed = state.readOnlyMode !== next;
+  state.readOnlyMode = next;
+  state.updatedAt = Date.now();
+  if (changed) {
+    const listeners = readOnlyListeners.get(state.sessionId);
+    if (listeners) {
+      for (const listener of [...listeners]) {
+        try {
+          listener(next);
+        } catch {
+        }
+      }
+    }
+  }
+  persistSessionState(state);
+  return getHarnessQueueSnapshot(sessionId);
 }
 
 export function getHarnessPolicyMode(sessionId?: string): HarnessPolicyMode {

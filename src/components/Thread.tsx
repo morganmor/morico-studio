@@ -394,6 +394,7 @@ export const Thread = memo(function Thread({ turns, streaming, bottomPad = 144, 
   const [fullscreenVisual, setFullscreenVisual] = useState<VisualSpec | null>(null);
 
   const activeId = useStore((state) => state.activeId);
+  const compactingLive = useStore((state) => Boolean(state.activeId && state.compactingId === state.activeId));
   const crashedRun = useStore((state) => (activeId ? state.crashedRuns[activeId] : undefined));
   const pendingSteers = useStore((state) => (activeId ? state.pendingSteers[activeId] : undefined));
 
@@ -468,7 +469,10 @@ export const Thread = memo(function Thread({ turns, streaming, bottomPad = 144, 
   }, []);
 
   const deferredTurns = turns;
-  const streamSignature = threadStreamSignature(deferredTurns);
+  const showPendingCompactionCard =
+    compactingLive &&
+    !deferredTurns.some((turn) => turn.kind === 'compaction' && !turn.compactionMeta);
+  const streamSignature = `${threadStreamSignature(deferredTurns)}${showPendingCompactionCard ? '|cp-live' : ''}`;
   const { endRef, navigateTo, jumpToTurnStart, jumpToTurnEnd, reanchorToEdge, teleportTo, pinnedRef } = useStickToBottom(streamSignature);
 
   
@@ -828,6 +832,20 @@ export const Thread = memo(function Thread({ turns, streaming, bottomPad = 144, 
             </div>
           );
         })}
+        {showPendingCompactionCard ? (
+          <div className="w-full" data-turnid="__compacting_live__">
+            <CompactionCard
+              turn={{
+                id: '__compacting_live__',
+                role: 'assistant',
+                kind: 'compaction',
+                content: '',
+                createdAt: 0,
+              }}
+              live
+            />
+          </div>
+        ) : null}
         {pendingSteers && pendingSteers.length > 0 ? (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
             {pendingSteers.map((entry) => (
@@ -1083,7 +1101,7 @@ const MessageRow = memo(function MessageRow({
       <div className="w-full">
         <CompactionCard
           turn={turn}
-          live={isLast && (streaming || compactingLive)}
+          live={compactingLive && !turn.compactionMeta}
           onDelete={() => onDeleteTurn(turn.id)}
         />
       </div>
@@ -3800,10 +3818,16 @@ function CompactionCard({ turn, live, onDelete }: { turn: Turn; live: boolean; o
         {}
         <div className={cx('col', !open && 'shut')} aria-hidden={!open}>
           <div className="col-in">
-            {turn.content ? (
+            {turn.content || live ? (
               <div className="cp-body-in" id={`${bodyId}-body`}>
-                {}
-                <CompactionSections sections={sections} live={live} />
+                {turn.content ? (
+                  <CompactionSections sections={sections} live={live} />
+                ) : (
+                  <div className="cp-live-status">
+                    <Loader2 className="ic spin" aria-hidden="true" />
+                    <span>Analyzing context and building checkpoint summary…</span>
+                  </div>
+                )}
               </div>
             ) : null}
           </div>

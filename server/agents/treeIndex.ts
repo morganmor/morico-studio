@@ -3,7 +3,7 @@ import { watch, type FSWatcher } from 'node:fs';
 import { existsSync, readdirSync, readFileSync, statSync, unlinkSync } from 'node:fs';
 import path from 'node:path';
 
-import { atomicWriteJson } from '../atomicWrite.js';
+import { atomicWriteJson, atomicWriteJsonAsync } from '../atomicWrite.js';
 import { treeIndexDir } from '../paths.js';
 import { listWorkspaces } from './workspace.js';
 

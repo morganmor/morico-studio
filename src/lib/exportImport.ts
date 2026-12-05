@@ -21,7 +21,7 @@ export async function importBundle(file: File, onDone: () => void | Promise<void
       providerKeys?: Record<string, string>;
     };
 
-    if (parsed.kind !== 'nova-ai-studio-export' || !Array.isArray(parsed.conversations)) {
+    if (parsed.kind !== 'moriko-export' || !Array.isArray(parsed.conversations)) {
       showNotice('export.notBundle');
       return;
     }

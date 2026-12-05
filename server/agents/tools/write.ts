@@ -3,7 +3,6 @@ import { mkdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import type { HarnessToolResult, AgentToolContext } from './shared.js';
 import { str, bool } from './shared.js';
-import { healEditedContent, formatHealNotes } from '../edit-heal.js';
 import { buildUnifiedDiff, diffStatFromOps } from '../diff.js';
 import { recordAfterWrite } from '../read-policy.js';
 import { resolveWriteTarget, verifyWrittenSyntax } from './edit-core.js';
@@ -35,9 +34,7 @@ export async function writeTool(args: Record<string, unknown>, ctx: AgentToolCon
     return { ok: false, isError: true, text: 'Creating an empty file needs no write tool call — nothing to write. If you intended to create an empty file, pass a single newline: content: "\\n".' };
   }
 
-  const heal = healEditedContent('', content, absolute);
-  const healNote = formatHealNotes(heal);
-  const finalContent = heal.content;
+  const finalContent = content;
 
   if (dryRun) {
     return {
@@ -45,8 +42,7 @@ export async function writeTool(args: Record<string, unknown>, ctx: AgentToolCon
       isError: false,
       text:
         `dry_run -- NO changes written. Creating ${relative} ` +
-        `(${Buffer.byteLength(finalContent, 'utf8')} bytes) would succeed — call write again with dry_run: false to apply.` +
-        healNote,
+        `(${Buffer.byteLength(finalContent, 'utf8')} bytes) would succeed — call write again with dry_run: false to apply.`,
       diff: buildUnifiedDiff('', finalContent, relative),
       diffstat: diffStatFromOps('', finalContent),
     };
@@ -91,7 +87,7 @@ export async function writeTool(args: Record<string, unknown>, ctx: AgentToolCon
   return {
     ok: true,
     isError: false,
-    text: `Created ${relative} (${Buffer.byteLength(finalContent, 'utf8')} bytes).` + healNote,
+    text: `Created ${relative} (${Buffer.byteLength(finalContent, 'utf8')} bytes).`,
     diff: buildUnifiedDiff('', finalContent, relative),
     diffstat: diffStatFromOps('', finalContent),
   };

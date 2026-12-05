@@ -90,6 +90,7 @@ export function isProviderKind(value: unknown): value is ProviderKind {
     value === 'openai' ||
     value === 'gemini' ||
     value === 'anthropic' ||
-    value === 'mistral'
+    value === 'mistral' ||
+    value === '9router'
   );
 }

@@ -13,6 +13,7 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import { streamAnthropic } from './adapters/anthropic.js';
 import { streamGemini } from './adapters/gemini.js';
 import { streamMistral } from './adapters/mistral.js';
+import { streamNineRouter } from './adapters/nineRouter.js';
 import { streamOpenAiCompatible } from './adapters/openai.js';
 import { agentRouter } from './agents/routes.js';
 import { killTrackedProcessesSync, stopAllTrackedProcesses } from './agents/tools/bg-task.js';
@@ -36,14 +37,25 @@ import { getLiveCompactionConfig, setLiveCompactionConfig } from './compactionLi
 import { asyncRoute, HttpError } from './http.js';
 import { guardedJsonParser } from './bodyParsers.js';
 import { subscribeTree } from './agents/treeIndex.js';
-import { buildHarnessInjections, ladderReminderInjection, operatorDirectiveInjection, agentHarnessInjection, agentsMdInjection, skillCommandFromText, harnessStreamReprimandInjection } from './agents/systemPrompt.js';
+import {
+  buildHarnessInjections,
+  compactionRuntimeInjection,
+  readOnlyModeInjection,
+  ladderReminderInjection,
+  operatorDirectiveInjection,
+  agentHarnessInjection,
+  agentsMdInjection,
+  skillCommandFromText,
+  harnessStreamReprimandInjection,
+} from './agents/systemPrompt.js';
 import {
   buildCompactionSystemInjection,
   COMPACTION_INJECTION_ID,
+  getActiveCheckpointNumber,
   stripCompactionInjections,
 } from '../shared/compactionChain.js';
 import type { PlanCompaction } from '../shared/contextPlan.js';
-import { takeStreamReprimands } from './agents/harness-state.js';
+import { isSessionReadOnly, takeStreamReprimands } from './agents/harness-state.js';
 import { attachmentsInjection } from './agents/systemPrompt.js';
 import { jobStore, withRun } from './agents/journal.js';
 import {
@@ -323,7 +335,7 @@ app.post(
     if (!input?.label?.trim()) throw new HttpError(400, 'A provider label is required.');
     if (!input?.baseUrl?.trim()) throw new HttpError(400, 'A base URL is required.');
     if (!isProviderKind(input.kind)) {
-      throw new HttpError(400, 'Provider kind must be "openai", "gemini", "anthropic", or "mistral".');
+      throw new HttpError(400, 'Provider kind must be "openai", "gemini", "anthropic", "mistral", or "9router".');
     }
     if (input.id && findBuiltIn(input.id)) {
       throw new HttpError(400, `"${input.id}" is a built-in provider id. Choose another id.`);
@@ -614,7 +626,9 @@ app.post(
           ? 'anthropic'
           : body.kind === 'mistral'
             ? 'mistral'
-            : 'openai';
+            : body.kind === '9router'
+              ? '9router'
+              : 'openai';
 
     if (await isComfyui(baseUrl)) {
       res.json({ models: await probeComfyuiModels(baseUrl), entries: [], hints: {}, family: 'opaque', strictTools: false });
@@ -730,6 +744,10 @@ app.post(
             ...(body.settings?.systemInstruction !== undefined
               ? { systemInstruction: body.settings.systemInstruction }
               : {}),
+            ...(body.settings?.agentMode === false ? { agentMode: false } : {}),
+            ...(body.settings?.useMcp === false ? { useMcp: false } : {}),
+            ...(body.settings?.fetchWeb === false ? { fetchWeb: false } : {}),
+            ...(body.settings?.webAccess === false ? { webAccess: false } : {}),
             thinkingLevel: body.settings?.thinkingLevel ?? 'off',
             temperature: body.settings?.temperature ?? 0.2,
             topP: body.settings?.topP ?? 0.9,
@@ -936,6 +954,12 @@ app.post(
             typeof entry?.content === 'string',
         )
       : [];
+    const activeCompaction =
+      body.compactionState ??
+      (storedConversation && typeof storedConversation.compaction === 'object' && storedConversation.compaction !== null
+        ? (storedConversation.compaction as PlanCompaction)
+        : undefined);
+    const activeCheckpointNumber = getActiveCheckpointNumber(activeCompaction);
     let harnessInjections: Awaited<ReturnType<typeof buildHarnessInjections>> = persisted;
     if (body.harness?.refresh) {
       const fresh = await buildHarnessInjections(
@@ -954,6 +978,7 @@ app.post(
           ? body.operatorDirective
           : undefined,
         capability,
+        { activeCheckpointNumber },
       );
       for (const injection of fresh) {
         send({
@@ -985,6 +1010,44 @@ app.post(
           };
           send({ type: 'harness_injection', id: stub.id, title: stub.title, content: stub.content });
           harnessInjections = harnessInjections.map((entry) => (entry.id === 'agent-tools' ? stub : entry));
+        }
+        const freshCompactionRuntime = compactionRuntimeInjection(
+          settings,
+          harnessSessionId,
+          capability,
+          activeCheckpointNumber,
+        );
+        const oldCompactionRuntime = harnessInjections.find((entry) => entry.id === 'compaction-runtime');
+        if (!oldCompactionRuntime || oldCompactionRuntime.content !== freshCompactionRuntime.content) {
+          send({
+            type: 'harness_injection',
+            id: freshCompactionRuntime.id,
+            title: freshCompactionRuntime.title,
+            content: freshCompactionRuntime.content,
+          });
+          harnessInjections = oldCompactionRuntime
+            ? harnessInjections.map((entry) =>
+                entry.id === 'compaction-runtime' ? freshCompactionRuntime : entry,
+              )
+            : [...harnessInjections, freshCompactionRuntime];
+        }
+        if (isSessionReadOnly(harnessSessionId)) {
+          const freshReadOnly = readOnlyModeInjection();
+          const oldReadOnly = harnessInjections.find((entry) => entry.id === 'read-only-mode');
+          if (!oldReadOnly || oldReadOnly.content !== freshReadOnly.content) {
+            send({
+              type: 'harness_injection',
+              id: freshReadOnly.id,
+              title: freshReadOnly.title,
+              content: freshReadOnly.content,
+            });
+          }
+          harnessInjections = [
+            ...harnessInjections.filter((entry) => entry.id !== 'read-only-mode' && entry.id !== 'mcp-tools'),
+            freshReadOnly,
+          ];
+        } else {
+          harnessInjections = harnessInjections.filter((entry) => entry.id !== 'read-only-mode');
         }
         const freshMd = agentsMdInjection(harnessSessionId);
         const oldMd = harnessInjections.find((entry) => entry.id === 'agents-md');
@@ -1053,11 +1116,6 @@ app.post(
     if (isCompactionRequest) {
       harnessInjections = stripCompactionInjections(harnessInjections);
     } else {
-      const activeCompaction =
-        body.compactionState ??
-        (storedConversation && typeof storedConversation.compaction === 'object' && storedConversation.compaction !== null
-          ? (storedConversation.compaction as PlanCompaction)
-          : undefined);
       const cpInjection = buildCompactionSystemInjection(activeCompaction);
       if (cpInjection) {
         const prevCp = persisted.find((entry) => entry.id === COMPACTION_INJECTION_ID);
@@ -1136,6 +1194,7 @@ app.post(
           !inFrozen &&
           enforcementLevel < 2,
       ),
+      isCompaction: isCompactionRequest,
     };
 
     let failed = false;
@@ -1150,6 +1209,9 @@ app.post(
             break;
           case 'mistral':
             await streamMistral(params, send);
+            break;
+          case '9router':
+            await streamNineRouter(params, send);
             break;
           default:
             await streamOpenAiCompatible(params, send);

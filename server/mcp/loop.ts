@@ -13,6 +13,25 @@ import { orderToolJsonString, toStrictWireSchema } from '../agents/tools/casing.
 import type { ResolvedModelCapability } from '../modelCapability.js';
 import { getLiveCompactionConfig } from '../compactionLiveConfig.js';
 import { getStoredConversation } from '../conversationStore.js';
+import { isSessionReadOnly, onSessionReadOnlyChange } from '../agents/harness-state.js';
+
+export const READ_ONLY_ALLOWED_WIRE_TOOL = 'agent__read_file';
+
+export function isWireToolAllowedInReadOnly(wireName: string): boolean {
+  return (
+    wireName === READ_ONLY_ALLOWED_WIRE_TOOL ||
+    wireName === 'agent__harness_choice' ||
+    wireName === 'agent__harness_lockdown'
+  );
+}
+
+export function readOnlyBlockedMessage(wireName: string): string {
+  return [
+    `READ-ONLY MODE ACTIVE — ${wireName} was immediately blocked by live user control.`,
+    `All tools except ${READ_ONLY_ALLOWED_WIRE_TOOL} have been revoked on the server. Nothing was written, edited, deleted, or executed.`,
+    `You may only call ${READ_ONLY_ALLOWED_WIRE_TOOL} to inspect files, or reply directly until the user restores write/edit access.`,
+  ].join('\n');
+}
 
 
 
@@ -319,6 +338,7 @@ export function createTurnCompletionGate(options: {
     },
     evaluateStop(finishReason) {
       if (!enabled || !sessionId) return null;
+      if (isSessionReadOnly(sessionId)) return null;
       if (finishReason && !VOLUNTARY_STOP_REASONS.has(finishReason)) return null;
 
       const openTodos = collectOpenTodoItems(sessionId);
@@ -411,6 +431,8 @@ export interface PreparedTools {
 
 export interface PrepareToolsOptions {
   strictTools?: boolean;
+  sessionId?: string;
+  readOnly?: boolean;
 }
 
 export async function prepareTools(
@@ -471,7 +493,22 @@ export async function prepareTools(
     return { defs: build(toWireCatalogue(catalogue, enableStrict)), byName, count: catalogue.length };
   }
 
+  const readOnly = options?.readOnly ?? isSessionReadOnly(options?.sessionId);
   const catalogue: CatalogueTool[] = [];
+  if (readOnly) {
+    if (settings.agentMode && enforcementLevel < 2) {
+      catalogue.push(
+        ...listAgentToolDefs().filter((def) => def.wireName === READ_ONLY_ALLOWED_WIRE_TOOL),
+      );
+    }
+    const byName = new Map(catalogue.map((tool) => [tool.wireName, tool]));
+    return {
+      defs: catalogue.length > 0 ? build(toWireCatalogue(catalogue, enableStrict)) : null,
+      byName,
+      count: catalogue.length,
+    };
+  }
+
   let mcpActive = false;
   if (settings.useMcp && enforcementLevel !== 2) {
     const mcp = await listWireTools();
@@ -672,6 +709,13 @@ async function dispatchCall(
   let panelUrl: string | undefined;
   pauseStreamSlot();
   try {
+    if (isSessionReadOnly(sessionId) && !isWireToolAllowedInReadOnly(call.wireName)) {
+      return {
+        ok: false,
+        text: readOnlyBlockedMessage(call.wireName),
+        errorCode: 'read_only_mode',
+      };
+    }
     if (call.wireName.startsWith('agent__')) {
     const args = safeParseArgs(call.rawArgs);
     const result = await callAgentTool(call.wireName, args, {
@@ -858,6 +902,27 @@ export async function executeCalls(
   const probationBlocked = (wireName: string): boolean =>
     probationLevel !== undefined && probationLevel >= 2 && !wireName.startsWith('agent__harness_');
 
+  const readOnlyBlocked = (wireName: string): boolean =>
+    isSessionReadOnly(sessionId) && !isWireToolAllowedInReadOnly(wireName);
+
+  const nonReadOnlyAbort = new AbortController();
+  const onParentAbort = (): void => {
+    nonReadOnlyAbort.abort();
+  };
+  if (signal) {
+    if (signal.aborted) nonReadOnlyAbort.abort();
+    else signal.addEventListener('abort', onParentAbort, { once: true });
+  }
+  if (isSessionReadOnly(sessionId)) {
+    nonReadOnlyAbort.abort();
+  }
+  const unsubReadOnly = sessionId
+    ? onSessionReadOnlyChange(sessionId, (readOnly) => {
+        if (readOnly) nonReadOnlyAbort.abort();
+      })
+    : () => {};
+
+  try {
   const runOne = (
     rawCall: PendingToolCall,
   ): Promise<{ call: PendingToolCall; serverName: string; toolName: string; ok: boolean; text: string; diff?: string; diffstat?: { added: number; removed: number }; images?: ToolImage[]; visual?: VisualPayload; errorCode?: string; panelUrl?: string }> => {
@@ -887,6 +952,16 @@ export async function executeCalls(
         errorCode: 'probation_blocked',
       });
     }
+    if (readOnlyBlocked(call.wireName)) {
+      return Promise.resolve({
+        call,
+        serverName,
+        toolName,
+        ok: false,
+        text: readOnlyBlockedMessage(call.wireName),
+        errorCode: 'read_only_mode',
+      });
+    }
     if (!tool) {
       return Promise.resolve({
         call,
@@ -903,10 +978,23 @@ export async function executeCalls(
         errorCode: 'not_in_catalogue',
       });
     }
+    const callSignal = isWireToolAllowedInReadOnly(call.wireName) ? signal : nonReadOnlyAbort.signal;
     return dispatchCallMaybeRetry(
-      call, signal, sessionId, terminalMode, confirmDeletes, modelId, onEvent,
+      call, callSignal, sessionId, terminalMode, confirmDeletes, modelId, onEvent,
       READ_ONLY_TOOLS.has(call.wireName), enforcementLevel, enforcementReason, webAccess, capability, freeze,
-    ).then((result) => ({ call, serverName, toolName, ...result }));
+    ).then((result) => {
+      if (!result.ok && !signal?.aborted && readOnlyBlocked(call.wireName)) {
+        return {
+          call,
+          serverName,
+          toolName,
+          ok: false,
+          text: readOnlyBlockedMessage(call.wireName),
+          errorCode: 'read_only_mode',
+        };
+      }
+      return { call, serverName, toolName, ...result };
+    });
   };
 
   const indexed = calls.map((call, index) => ({ call, index }));
@@ -1037,6 +1125,7 @@ export async function executeCalls(
         const replayed =
           byName.has(call.wireName) &&
           !probationBlocked(call.wireName) &&
+          !readOnlyBlocked(call.wireName) &&
           call.wireName !== 'agent__review_user' &&
           call.wireName !== 'review_user'
           ? jobStore.lookupReplay(call.wireName, normalizeArgsKey(call.rawArgs))
@@ -1101,7 +1190,9 @@ export async function executeCalls(
           ? tool.toolName
           : item.call.wireName;
       const replayed =
-        byName.has(item.call.wireName) && !probationBlocked(item.call.wireName)
+        byName.has(item.call.wireName) &&
+        !probationBlocked(item.call.wireName) &&
+        !readOnlyBlocked(item.call.wireName)
         ? jobStore.lookupReplay(item.call.wireName, normalizeArgsKey(item.call.rawArgs))
         : undefined;
       if (replayed) {
@@ -1248,4 +1339,8 @@ export async function executeCalls(
   } catch {  }
 
   return { followUp, events };
+  } finally {
+    unsubReadOnly();
+    signal?.removeEventListener('abort', onParentAbort);
+  }
 }

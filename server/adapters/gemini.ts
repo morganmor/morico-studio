@@ -34,6 +34,8 @@ import {
   orderToolJsonValue,
   sanitizeToolArgsObjectForModelHistory,
 } from '../../shared/toolWire.js';
+import { isSessionReadOnly, onSessionReadOnlyChange } from '../agents/harness-state.js';
+import { LIVE_READ_ONLY_ACTIVATED_NOTICE, LIVE_READ_ONLY_RELEASED_NOTICE } from '../agents/systemPrompt.js';
 
 
 type GeminiRequestPart =
@@ -146,11 +148,16 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
   let losslessDeclarations = true;
   
   const declToWire = new Map<string, string>();
-  const prepared = await prepareTools(settings, (tools) => {
+  const buildGeminiTools = (tools: CatalogueTool[]) => {
     catalogue = tools;
     declToWire.clear();
     for (const tool of tools) declToWire.set(geminiToolName(tool.wireName), tool.wireName);
     return { functionDeclarations: tools.map(toGeminiDeclaration) };
+  };
+  let lastPreparedReadOnly = isSessionReadOnly(params.sessionId);
+  let prepared = await prepareTools(settings, buildGeminiTools, {
+    sessionId: params.sessionId,
+    readOnly: lastPreparedReadOnly,
   });
   const legacyDefs = (): unknown => ({
     functionDeclarations: catalogue.map(toGeminiDeclarationLegacy),
@@ -208,11 +215,23 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
   let compactRequested = false;
   
   let activeStreamIdle: { abort: (reason?: unknown) => void } | null = null;
+  let readOnlyInterrupted = false;
   const reasoningBlocks = createReasoningBlockEmitter(onEvent, {
     onViolation: () => {
       activeStreamIdle?.abort();
     },
-  }, params.sessionId);
+  }, params.sessionId, {
+    model: params.model,
+    skipRecon: params.isCompaction === true,
+  });
+  const unsubscribeReadOnly = params.sessionId
+    ? onSessionReadOnlyChange(params.sessionId, (readOnly) => {
+        if (readOnly && !lastPreparedReadOnly) {
+          readOnlyInterrupted = true;
+          activeStreamIdle?.abort();
+        }
+      })
+    : () => {};
 
   if (prepared.count > 0 && prepared.defs) {
     const defsChars = JSON.stringify(prepared.defs).length;
@@ -242,6 +261,17 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
     sessionId: params.sessionId,
   });
 
+  const appendGeminiUserNotice = (notice: string): void => {
+    meter.addInputChars(notice.length);
+    const last = convo[convo.length - 1];
+    if (last && last.role === 'user') {
+      last.parts.push({ text: notice });
+      return;
+    }
+    convo.push({ role: 'user', parts: [{ text: notice }] });
+  };
+
+  try {
   for (;;) {
     if (signal?.aborted) {
       meter.flush(onEvent);
@@ -249,6 +279,26 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
       onEvent({ type: 'done', finishReason: 'aborted' });
       return;
     }
+    const liveReadOnly = isSessionReadOnly(params.sessionId);
+    if (liveReadOnly !== lastPreparedReadOnly) {
+      prepared = await prepareTools(settings, buildGeminiTools, {
+        sessionId: params.sessionId,
+        readOnly: liveReadOnly,
+      });
+      lastPreparedReadOnly = liveReadOnly;
+      const defsChars = prepared.count > 0 && prepared.defs ? JSON.stringify(prepared.defs).length : 0;
+      onEvent({ type: 'context_tools', chars: defsChars });
+      const notice = liveReadOnly ? LIVE_READ_ONLY_ACTIVATED_NOTICE : LIVE_READ_ONLY_RELEASED_NOTICE;
+      onEvent({
+        type: 'harness_injection',
+        id: liveReadOnly ? 'read-only-mode-live' : 'read-only-mode-released',
+        title: liveReadOnly ? 'System prompt · READ-ONLY MODE (LIVE)' : 'System prompt · WRITE/EDIT RESTORED',
+        content: notice,
+      });
+      appendGeminiUserNotice(notice);
+    }
+    readOnlyInterrupted = false;
+    let roundText = '';
     const streamIdle = idle(signal, STREAM_IDLE_MS, 'STREAM_IDLE');
     activeStreamIdle = streamIdle;
     try {
@@ -337,7 +387,6 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
     }
 
     let finishReason: string | undefined;
-    let roundText = '';
     const calls: Array<{
       id: string;
       name: string;
@@ -415,7 +464,7 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
         usage = chunk.usageMetadata;
       }
       if (candidate?.finishReason) finishReason = candidate.finishReason;
-      if (reasoningBlocks.violation) break;
+      if (reasoningBlocks.violation || readOnlyInterrupted) break;
     }
 
     const nativeTail = flushNativeReasoning(nativeScrub);
@@ -424,6 +473,31 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
       reasoningBlocks.push(nativeTail);
     }
     reasoningBlocks.end();
+    if (readOnlyInterrupted && !signal?.aborted) {
+      readOnlyInterrupted = false;
+      const nowReadOnly = isSessionReadOnly(params.sessionId);
+      prepared = await prepareTools(settings, buildGeminiTools, {
+        sessionId: params.sessionId,
+        readOnly: nowReadOnly,
+      });
+      lastPreparedReadOnly = nowReadOnly;
+      const defsChars = prepared.count > 0 && prepared.defs ? JSON.stringify(prepared.defs).length : 0;
+      onEvent({ type: 'context_tools', chars: defsChars });
+      onEvent({
+        type: 'harness_injection',
+        id: 'read-only-mode-live',
+        title: 'System prompt · READ-ONLY MODE (LIVE)',
+        content: LIVE_READ_ONLY_ACTIVATED_NOTICE,
+      });
+      meter.advanceRound({ keepReasoning: false });
+      convo.push({
+        role: 'model',
+        parts: [{ text: roundText.trim() ? roundText : '[Interrupted: session switched to Read-Only mode mid-stream]' }],
+      });
+      appendGeminiUserNotice(LIVE_READ_ONLY_ACTIVATED_NOTICE);
+      meter.flush(onEvent);
+      continue;
+    }
     const intercepted = reasoningBlocks.violation;
     if (intercepted) {
       meter.flush(onEvent);
@@ -702,6 +776,32 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
       return;
     }
     } catch (error) {
+      if (readOnlyInterrupted && !signal?.aborted) {
+        readOnlyInterrupted = false;
+        reasoningBlocks.end();
+        const nowReadOnly = isSessionReadOnly(params.sessionId);
+        prepared = await prepareTools(settings, buildGeminiTools, {
+          sessionId: params.sessionId,
+          readOnly: nowReadOnly,
+        });
+        lastPreparedReadOnly = nowReadOnly;
+        const defsChars = prepared.count > 0 && prepared.defs ? JSON.stringify(prepared.defs).length : 0;
+        onEvent({ type: 'context_tools', chars: defsChars });
+        onEvent({
+          type: 'harness_injection',
+          id: 'read-only-mode-live',
+          title: 'System prompt · READ-ONLY MODE (LIVE)',
+          content: LIVE_READ_ONLY_ACTIVATED_NOTICE,
+        });
+        meter.advanceRound({ keepReasoning: false });
+        convo.push({
+          role: 'model',
+          parts: [{ text: roundText.trim() ? roundText : '[Interrupted: session switched to Read-Only mode mid-stream]' }],
+        });
+        appendGeminiUserNotice(LIVE_READ_ONLY_ACTIVATED_NOTICE);
+        meter.flush(onEvent);
+        continue;
+      }
       const intercepted = reasoningBlocks.violation;
       if (intercepted) {
         reasoningBlocks.end();
@@ -718,6 +818,7 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
         });
         return;
       }
+      reasoningBlocks.end();
       meter.flush(onEvent);
       flushUsage();
       throw error;
@@ -725,5 +826,8 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
       activeStreamIdle = null;
       streamIdle.clear();
     }
+  }
+  } finally {
+    unsubscribeReadOnly();
   }
 }

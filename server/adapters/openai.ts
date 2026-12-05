@@ -38,6 +38,8 @@ import {
 import { createContextMeter, createTurnUsageAccumulator, type ContextMeter, type RoundUsageInput } from '../mcp/contextMeter.js';
 import { gateToolImages, imageCapableFor, separateImageParts, separateVideoParts, IMAGE_OMITTED_NOTE, VIDEO_OMITTED_NOTE } from './visionGate.js';
 import { ToolBuildTracker } from './toolCallProgress.js';
+import { isSessionReadOnly, onSessionReadOnlyChange } from '../agents/harness-state.js';
+import { LIVE_READ_ONLY_ACTIVATED_NOTICE, LIVE_READ_ONLY_RELEASED_NOTICE } from '../agents/systemPrompt.js';
 
 
 export function buildSystemInstruction(params: StreamParams): string {
@@ -102,8 +104,11 @@ export async function streamOpenAiCompatible(
       },
     }));
   let strictActive = params.strictTools === true;
+  let lastPreparedReadOnly = isSessionReadOnly(params.sessionId);
   let prepared: PreparedTools = await prepareTools(settings, buildOpenAiTools, {
     strictTools: strictActive,
+    sessionId: params.sessionId,
+    readOnly: lastPreparedReadOnly,
   });
 
   const imageCapable = await imageCapableFor(params.model, params.providerId, params.capability);
@@ -198,11 +203,23 @@ export async function streamOpenAiCompatible(
   ];
   
   let activeStreamIdle: { abort: (reason?: unknown) => void } | null = null;
+  let readOnlyInterrupted = false;
   const reasoningBlocks = createReasoningBlockEmitter(onEvent, {
     onViolation: () => {
       activeStreamIdle?.abort();
     },
-  }, params.sessionId);
+  }, params.sessionId, {
+    model: params.model,
+    skipRecon: params.isCompaction === true,
+  });
+  const unsubscribeReadOnly = params.sessionId
+    ? onSessionReadOnlyChange(params.sessionId, (readOnly) => {
+        if (readOnly && !lastPreparedReadOnly) {
+          readOnlyInterrupted = true;
+          activeStreamIdle?.abort();
+        }
+      })
+    : () => {};
 
   const guard = createLoopGuard(params.contextLimit, params.compactGuard);
   let forcedStop: LoopStopReason | null = null;
@@ -237,6 +254,7 @@ export async function streamOpenAiCompatible(
     sessionId: params.sessionId,
   });
 
+  try {
   for (let iteration = 0; ; iteration += 1) {
     if (signal?.aborted) {
       meter.flush(onEvent);
@@ -244,6 +262,29 @@ export async function streamOpenAiCompatible(
       onEvent({ type: 'done', finishReason: 'aborted' });
       return;
     }
+    const liveReadOnly = isSessionReadOnly(params.sessionId);
+    if (liveReadOnly !== lastPreparedReadOnly) {
+      prepared = await prepareTools(settings, buildOpenAiTools, {
+        strictTools: strictActive,
+        sessionId: params.sessionId,
+        readOnly: liveReadOnly,
+      });
+      lastPreparedReadOnly = liveReadOnly;
+      const defsChars = prepared.count > 0 && prepared.defs ? JSON.stringify(prepared.defs).length : 0;
+      onEvent({ type: 'context_tools', chars: defsChars });
+      const notice = liveReadOnly ? LIVE_READ_ONLY_ACTIVATED_NOTICE : LIVE_READ_ONLY_RELEASED_NOTICE;
+      onEvent({
+        type: 'harness_injection',
+        id: liveReadOnly ? 'read-only-mode-live' : 'read-only-mode-released',
+        title: liveReadOnly ? 'System prompt · READ-ONLY MODE (LIVE)' : 'System prompt · WRITE/EDIT RESTORED',
+        content: notice,
+      });
+      meter.addInputChars(notice.length);
+      convo.push({ role: 'user', content: notice });
+    }
+    readOnlyInterrupted = false;
+    let text = '';
+    let turnReasoning = '';
     const streamIdle = idle(signal, STREAM_IDLE_MS, 'STREAM_IDLE');
     activeStreamIdle = streamIdle;
     try {
@@ -289,7 +330,11 @@ export async function streamOpenAiCompatible(
       const detail = await response.text().catch(() => '');
       if (/strict|additionalproperties|additional_properties|structured_outputs|json_schema/i.test(detail)) {
         strictActive = false;
-        prepared = await prepareTools(settings, buildOpenAiTools, { strictTools: false });
+        prepared = await prepareTools(settings, buildOpenAiTools, {
+          strictTools: false,
+          sessionId: params.sessionId,
+          readOnly: lastPreparedReadOnly,
+        });
         body.tools = prepared.defs;
         response = await fetch(endpointUrl, {
           method: 'POST',
@@ -305,9 +350,6 @@ export async function streamOpenAiCompatible(
     await assertOk(response, 'Provider');
     if (!response.body) throw new Error('Provider returned an empty stream.');
 
-    let text = '';
-    
-    let turnReasoning = '';
     const contentScrub = createThinkingScrubState();
     
     const nativeScrub = createThinkingScrubState('native');
@@ -417,7 +459,7 @@ export async function streamOpenAiCompatible(
         buildTracker.maybeEmit(onEvent, isFirst);
       }
       if (choice?.finish_reason) finishReason = choice.finish_reason;
-      if (reasoningBlocks.violation) break;
+      if (reasoningBlocks.violation || readOnlyInterrupted) break;
 
       if (chunk.usage) {
         const total = chunk.usage.total_tokens;
@@ -455,6 +497,35 @@ export async function streamOpenAiCompatible(
       onEvent({ type: 'text', delta: contentTail });
     }
     reasoningBlocks.end();
+    if (readOnlyInterrupted && !signal?.aborted) {
+      readOnlyInterrupted = false;
+      const nowReadOnly = isSessionReadOnly(params.sessionId);
+      prepared = await prepareTools(settings, buildOpenAiTools, {
+        strictTools: strictActive,
+        sessionId: params.sessionId,
+        readOnly: nowReadOnly,
+      });
+      lastPreparedReadOnly = nowReadOnly;
+      const defsChars = prepared.count > 0 && prepared.defs ? JSON.stringify(prepared.defs).length : 0;
+      onEvent({ type: 'context_tools', chars: defsChars });
+      onEvent({
+        type: 'harness_injection',
+        id: 'read-only-mode-live',
+        title: 'System prompt · READ-ONLY MODE (LIVE)',
+        content: LIVE_READ_ONLY_ACTIVATED_NOTICE,
+      });
+      const assistantReasoning = turnReasoning || (requiresReasoningContent ? '' : undefined);
+      meter.advanceRound({ keepReasoning: Boolean(assistantReasoning) });
+      convo.push({
+        role: 'assistant',
+        content: text.trim() ? text : '[Interrupted: session switched to Read-Only mode mid-stream]',
+        ...(assistantReasoning !== undefined ? { reasoning_content: assistantReasoning } : {}),
+      });
+      meter.addInputChars(LIVE_READ_ONLY_ACTIVATED_NOTICE.length);
+      convo.push({ role: 'user', content: LIVE_READ_ONLY_ACTIVATED_NOTICE });
+      meter.flush(onEvent);
+      continue;
+    }
     const intercepted = reasoningBlocks.violation;
     if (intercepted) {
       meter.flush(onEvent);
@@ -762,6 +833,36 @@ export async function streamOpenAiCompatible(
       return;
     }
     } catch (error) {
+      if (readOnlyInterrupted && !signal?.aborted) {
+        readOnlyInterrupted = false;
+        reasoningBlocks.end();
+        const nowReadOnly = isSessionReadOnly(params.sessionId);
+        prepared = await prepareTools(settings, buildOpenAiTools, {
+          strictTools: strictActive,
+          sessionId: params.sessionId,
+          readOnly: nowReadOnly,
+        });
+        lastPreparedReadOnly = nowReadOnly;
+        const defsChars = prepared.count > 0 && prepared.defs ? JSON.stringify(prepared.defs).length : 0;
+        onEvent({ type: 'context_tools', chars: defsChars });
+        onEvent({
+          type: 'harness_injection',
+          id: 'read-only-mode-live',
+          title: 'System prompt · READ-ONLY MODE (LIVE)',
+          content: LIVE_READ_ONLY_ACTIVATED_NOTICE,
+        });
+        const assistantReasoning = turnReasoning || (requiresReasoningContent ? '' : undefined);
+        meter.advanceRound({ keepReasoning: Boolean(assistantReasoning) });
+        convo.push({
+          role: 'assistant',
+          content: text.trim() ? text : '[Interrupted: session switched to Read-Only mode mid-stream]',
+          ...(assistantReasoning !== undefined ? { reasoning_content: assistantReasoning } : {}),
+        });
+        meter.addInputChars(LIVE_READ_ONLY_ACTIVATED_NOTICE.length);
+        convo.push({ role: 'user', content: LIVE_READ_ONLY_ACTIVATED_NOTICE });
+        meter.flush(onEvent);
+        continue;
+      }
       const intercepted = reasoningBlocks.violation;
       if (intercepted) {
         reasoningBlocks.end();
@@ -778,6 +879,7 @@ export async function streamOpenAiCompatible(
         });
         return;
       }
+      reasoningBlocks.end();
       meter.flush(onEvent);
       flushUsage();
       throw error;
@@ -785,5 +887,8 @@ export async function streamOpenAiCompatible(
       activeStreamIdle = null;
       streamIdle.clear();
     }
+  }
+  } finally {
+    unsubscribeReadOnly();
   }
 }

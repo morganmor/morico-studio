@@ -33,6 +33,8 @@ export interface StreamParams {
   attachmentPaths?: string[];
 
   reviewGateEnabled?: boolean;
+
+  isCompaction?: boolean;
 }
 
 export type StreamHandler = (event: StreamEvent) => void;

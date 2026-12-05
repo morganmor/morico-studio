@@ -3,7 +3,10 @@ import {
   type PlanCompaction,
   type PlanTurn,
 } from '../shared/contextPlan.js';
-import { buildCompactionSystemInjection } from '../shared/compactionChain.js';
+import {
+  buildCompactionSystemInjection,
+  getActiveCheckpointNumber,
+} from '../shared/compactionChain.js';
 import { buildHarnessInjections } from './agents/systemPrompt.js';
 import { toGeminiDeclaration } from './adapters/geminiSchema.js';
 import type {
@@ -161,6 +164,12 @@ export async function computeServerLiveContext(
     options?.providerKind ? Promise.resolve(options.providerKind) : resolveServerProviderKind(providerId),
   ]);
 
+  const compaction =
+    typeof conversation.compaction === 'object' && conversation.compaction !== null
+      ? (conversation.compaction as PlanCompaction)
+      : undefined;
+  const activeCheckpointNumber = getActiveCheckpointNumber(compaction);
+
   let systemInstruction = options?.systemInstructionOverride ?? '';
   if (options?.systemInstructionOverride === undefined) {
     const injections = await buildHarnessInjections(
@@ -171,7 +180,7 @@ export async function computeServerLiveContext(
       trust,
       undefined,
       capability,
-      { peekReminders: true },
+      { peekReminders: true, activeCheckpointNumber },
     );
     const stable = settings.systemInstruction?.trim() ?? '';
     const volatile = injections
@@ -203,16 +212,12 @@ export async function computeServerLiveContext(
           parameters: tool.inputSchema ?? { type: 'object', properties: {} },
         },
       }));
-    });
+    }, { sessionId: conversation.id });
     toolCount = prepared.count;
     toolDefsChars = prepared.count > 0 && prepared.defs ? JSON.stringify(prepared.defs).length : 0;
   }
 
   const turns = Array.isArray(conversation.turns) ? (conversation.turns as PlanTurn[]) : [];
-  const compaction =
-    typeof conversation.compaction === 'object' && conversation.compaction !== null
-      ? (conversation.compaction as PlanCompaction)
-      : undefined;
   const plan = contextPlan({ turns, compaction });
 
   const canReason =

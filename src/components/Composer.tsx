@@ -19,6 +19,8 @@ import {
   ListFilter,
   ListTodo,
   Loader2,
+  Lock,
+  LockOpen,
   Music,
   Paperclip,
   Plug,
@@ -37,6 +39,7 @@ import {
   attachmentRefUrl,
   fetchHarnessStatusApi,
   setHarnessPolicyModeApi,
+  setHarnessReadOnlyApi,
   storeBytesRef,
   uploadAttachment,
   type HarnessQueueSnapshot,
@@ -160,6 +163,7 @@ export function Composer({
   const theme = useStore((state) => state.theme);
   const setTheme = useStore((state) => state.setTheme);
   const newConversation = useStore((state) => state.newConversation);
+  const compacting = useStore((state) => Boolean(state.activeId && state.compactingId === state.activeId));
 
   const runSlashCommand = async (command: SlashCommand, args: string): Promise<void> => {
     if (command.builtin) {
@@ -207,6 +211,9 @@ export function Composer({
         case '/plan':
           await togglePlanMode();
           return;
+        case '/readonly':
+          await toggleReadOnlyMode();
+          return;
         default:
           return;
       }
@@ -241,6 +248,7 @@ export function Composer({
       { c: '/clear', h: 'Start a fresh chat', builtin: true },
       { c: '/theme', h: 'Toggle light / dark', builtin: true },
       { c: '/plan', h: 'Plan mode — explore without editing (toggle)', builtin: true },
+      { c: '/readonly', h: 'Read-only mode — revoke all tools except read_file live (toggle)', builtin: true },
       { c: '/help', h: 'Keyboard shortcuts', builtin: true },
     ],
     [],
@@ -276,6 +284,7 @@ export function Composer({
   const [planModeLock, setPlanModeLock] = useState<{ status: string; title: string } | null>(null);
   const [harnessSnapshot, setHarnessSnapshot] = useState<HarnessQueueSnapshot | null>(null);
   const [harnessBusy, setHarnessBusy] = useState(false);
+  const [readOnlyBusy, setReadOnlyBusy] = useState(false);
   const bannerFull = settings.agentMode ? 'AGENT MODE ACTIVE' : 'CHAT MODE ONLY';
   const { text: bannerText, done: bannerDone } = useTypewriterStatus(bannerFull, 10_000);
   const updateSettings = useStore((state) => state.updateSettings);
@@ -323,6 +332,28 @@ export function Composer({
 
   const harnessPolicyMode = harnessSnapshot?.policyMode ?? 'strict';
   const isOpenFree = harnessPolicyMode === 'openfree';
+  const isReadOnlyMode = harnessSnapshot?.readOnlyMode === true;
+
+  const toggleReadOnlyMode = useCallback(
+    async (next?: boolean): Promise<void> => {
+      if (!activeChatId || readOnlyBusy) return;
+      setReadOnlyBusy(true);
+      try {
+        const target = next ?? !isReadOnlyMode;
+        const res = await setHarnessReadOnlyApi(activeChatId, target);
+        setHarnessSnapshot(res.snapshot);
+        showNotice(res.snapshot.readOnlyMode ? 'harness.readOnlyOn' : 'harness.readOnlyOff');
+        window.dispatchEvent(new CustomEvent('moriko:harness-changed'));
+      } catch (error) {
+        showNotice('slash.runFailed', {
+          detail: `Could not switch read-only mode: ${error instanceof Error ? error.message : String(error)}`,
+        });
+      } finally {
+        setReadOnlyBusy(false);
+      }
+    },
+    [activeChatId, isReadOnlyMode, readOnlyBusy, showNotice],
+  );
 
   const toggleHarnessPolicy = useCallback(async () => {
     if (!activeChatId || harnessBusy) return;
@@ -473,6 +504,7 @@ export function Composer({
   const canSend =
     (draft.trim().length > 0 || attachments.length > 0) &&
     !streaming &&
+    !compacting &&
     !blockedReason;
 
   
@@ -869,6 +901,32 @@ export function Composer({
               </Tip>
             ) : null}
 
+            {settings.agentMode ? (
+              <Tip
+                label={
+                  isReadOnlyMode
+                    ? 'READ-ONLY active — all tools except read_file are revoked live on the server. Click to restore write/edit'
+                    : 'Write/Edit active — click anytime (even mid-generation) to lock server to read_file only'
+                }
+              >
+                <button
+                  type="button"
+                  className={cx('pill', isReadOnlyMode && 'readonly')}
+                  disabled={!activeChatId || readOnlyBusy}
+                  aria-pressed={isReadOnlyMode}
+                  aria-label={isReadOnlyMode ? 'Read-only mode active — click to restore write/edit' : 'Switch to read-only mode (read_file only)'}
+                  onClick={() => void toggleReadOnlyMode()}
+                >
+                  {isReadOnlyMode ? (
+                    <Lock className="ic" aria-hidden="true" />
+                  ) : (
+                    <LockOpen className="ic" aria-hidden="true" />
+                  )}
+                  <span>{isReadOnlyMode ? 'Read-only' : 'Write'}</span>
+                </button>
+              </Tip>
+            ) : null}
+
             {}
             <div style={{ position: 'relative', display: 'flex', alignItems: 'center', gap: 6 }} data-plus-popover>
               <button
@@ -1023,6 +1081,12 @@ export function Composer({
 
             {}
             <div className="composer-actions contents">
+            {compacting ? (
+              <span className="pill compacting" role="status" aria-live="polite">
+                <Loader2 className="ic spin" aria-hidden="true" />
+                <span>Compacting…</span>
+              </span>
+            ) : null}
             <ContextChip streaming={streaming} />
 
             {streaming ? (
@@ -1080,6 +1144,17 @@ export function Composer({
                 </>
                 )}
               </>
+            ) : compacting ? (
+              <Tip label="Cancel compaction">
+                <button
+                  type="button"
+                  onClick={onStop}
+                  aria-label="Cancel compaction"
+                  className="pill"
+                >
+                  <Square className="ic" style={{ fill: 'currentColor' }} aria-hidden="true" />
+                </button>
+              </Tip>
             ) : (
               <button
                 type="button"

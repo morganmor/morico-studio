@@ -48,7 +48,9 @@ import {
   getHarnessQueueSnapshot,
   normalizeHarnessPolicyMode,
   setHarnessPolicyMode,
+  setSessionReadOnly,
 } from './harness-state.js';
+import { readReasoningRecon } from './reasoning-recon.js';
 
 
 function sanitizeTreeRules(input: unknown): IgnoreRules {
@@ -758,6 +760,32 @@ export function agentRouter(): Router {
       res.json({ ok: true, snapshot });
     }),
   );
+
+  router.post(
+    '/harness/read-only',
+    asyncRoute(async (req, res) => {
+      const body = (req.body ?? {}) as { sessionId?: unknown; session?: unknown; readOnly?: unknown };
+      const targetSession =
+        (typeof body.sessionId === 'string' && body.sessionId.trim()) ||
+        (typeof body.session === 'string' && body.session.trim()) ||
+        '';
+      if (!targetSession) {
+        throw new HttpError(400, 'A "sessionId" is required.');
+      }
+      if (typeof body.readOnly !== 'boolean') {
+        throw new HttpError(400, 'A boolean "readOnly" is required.');
+      }
+      const snapshot = setSessionReadOnly(targetSession, body.readOnly);
+      res.json({ ok: true, snapshot });
+    }),
+  );
+
+  router.get('/reasoning-recon', (req, res) => {
+    const session = typeof req.query.session === 'string' ? req.query.session.trim() : '';
+    if (!session) throw new HttpError(400, 'A "session" query parameter is required.');
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(readReasoningRecon(session));
+  });
 
 
 

@@ -2,7 +2,6 @@
 import { readFileSync, statSync, writeFileSync } from 'node:fs';
 import type { HarnessToolResult, AgentToolContext } from './shared.js';
 import { str, bool } from './shared.js';
-import { healEditedContent, formatHealNotes } from '../edit-heal.js';
 import { buildUnifiedDiff, diffStatFromOps } from '../diff.js';
 import { recordAfterWrite } from '../read-policy.js';
 import { resolveWriteTarget, loadEditable, verifyWrittenSyntax } from './edit-core.js';
@@ -30,10 +29,7 @@ export async function overwriteTool(args: Record<string, unknown>, ctx: AgentToo
   const loaded = loadEditable(resolved.target, ctx, 'overwrite', str(args, 'expectedReadHash'));
   if (!loaded.ok) return loaded.result;
   const original = loaded.data.content;
-
-  const heal = healEditedContent(original, content, absolute);
-  const healNote = formatHealNotes(heal);
-  const finalContent = heal.content;
+  const finalContent = content;
 
   if (dryRun) {
     return {
@@ -41,8 +37,7 @@ export async function overwriteTool(args: Record<string, unknown>, ctx: AgentToo
       isError: false,
       text:
         `dryRun -- NO changes written. Overwriting ${relative} ` +
-        `(${Buffer.byteLength(finalContent, 'utf8')} bytes) would succeed — call overwrite again with dryRun: false to apply.` +
-        healNote,
+        `(${Buffer.byteLength(finalContent, 'utf8')} bytes) would succeed — call overwrite again with dryRun: false to apply.`,
       diff: buildUnifiedDiff(original, finalContent, relative),
       diffstat: diffStatFromOps(original, finalContent),
     };
@@ -74,7 +69,6 @@ export async function overwriteTool(args: Record<string, unknown>, ctx: AgentToo
             text:
               `SYNTAX GUARD — overwrite rolled back: ${probe.failed} ` +
               `The file was restored to snapshot ${snapshotId}; nothing is broken on disk.` +
-              healNote +
               ' Next step: re-read the file and craft content that keeps it parseable.',
           };
         } catch (restoreError) {
@@ -108,7 +102,7 @@ export async function overwriteTool(args: Record<string, unknown>, ctx: AgentToo
   return {
     ok: true,
     isError: false,
-    text: `Overwrote ${relative} (${Buffer.byteLength(finalContent, 'utf8')} bytes).${vaultNote}` + healNote,
+    text: `Overwrote ${relative} (${Buffer.byteLength(finalContent, 'utf8')} bytes).${vaultNote}`,
     diff: buildUnifiedDiff(original, finalContent, relative),
     diffstat: diffStatFromOps(original, finalContent),
   };

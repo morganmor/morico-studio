@@ -15,6 +15,7 @@ import {
 } from './agents/harness-stream-watchdog.js';
 import { isHarnessOpenFree } from './agents/harness-state.js';
 import { recordStreamInterception } from './agents/harness-state.js';
+import { appendReasoningRecon } from './agents/reasoning-recon.js';
 import {
   isCataloguedProvider,
   lookupExactProviderModel,
@@ -233,10 +234,16 @@ export interface ReasoningBlockEmitter {
   readonly reasoningWindow: string;
 }
 
+export interface ReasoningReconOptions {
+  model?: string;
+  skipRecon?: boolean;
+}
+
 export function createReasoningBlockEmitter(
   onEvent: StreamHandler,
   guard?: ReasoningBlockGuard,
   sessionId?: string,
+  recon?: ReasoningReconOptions,
 ): ReasoningBlockEmitter {
   let counter = 0;
   let openId: string | null = null;
@@ -270,7 +277,17 @@ export function createReasoningBlockEmitter(
       if (openId === null) return;
       const id = openId;
       openId = null;
-      if (current.trim()) lastClosed = current;
+      if (current.trim()) {
+        lastClosed = current;
+        if (recon?.skipRecon !== true) {
+          appendReasoningRecon({
+            sessionId,
+            blockId: id,
+            model: recon?.model,
+            text: current,
+          });
+        }
+      }
       current = '';
       watchdog?.reset();
       onEvent({ type: 'reasoning_end', blockId: id } satisfies StreamEvent);

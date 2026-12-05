@@ -22,7 +22,7 @@ const LEGACY_ARCHIVE = path.join(appDataDir, 'conversations.json');
 export type StoredConversation = { id: string } & Record<string, unknown>;
 
 
-const MAX_RECORD_JSON = 24_000_000;
+const MAX_RECORD_JSON = 500_000_000;
 
 
 interface ManifestFile {

@@ -1,5 +1,6 @@
 import { describeAttachment } from '../attachments.js';
 import type { ChatSettingsDTO } from '../contracts.js';
+import { getLiveCompactionConfig } from '../compactionLiveConfig.js';
 import { listGoals, renderGoalsForContext } from '../goals/store.js';
 import { listTodos, renderTodosForContext } from '../todos/store.js';
 import { resolveWithoutProvider, type ResolvedModelCapability } from '../modelCapability.js';
@@ -12,6 +13,7 @@ import { listImageCapableProviders } from '../images/runtime.js';
 import { getActiveWorkspace } from './workspace.js';
 import { collectAgentsMd } from './agentsMd.js';
 import { listSkills, loadSkill } from '../skills/store.js';
+import { isSessionReadOnly } from './harness-state.js';
 
 
 
@@ -223,7 +225,9 @@ export function agentHarnessInjection(
     };
   }
 
+  const readOnly = isSessionReadOnly(sessionId);
   const catalogue = listAgentToolDefs()
+    .filter((def) => !readOnly || def.wireName === 'agent__read_file')
     .filter((def) => !isTerminalTool(def.wireName) || terminalMode !== 'off')
     .filter((def) => webAccess || !isWebTool(def.wireName))
     .filter((def) => mcpResources || !MCP_RESOURCE_WIRE_TOOLS.has(def.wireName))
@@ -292,7 +296,7 @@ export function agentHarnessInjection(
       '## Execution Gates',
       '- **READ-BEFORE-EDIT (mandatory):** Every file mutation on an existing file requires a current read receipt covering the edited region; copy edit anchors verbatim from receipted output so they match uniquely. Structural outlines/folds are maps only, never edit receipts.',
       '- **FOLD-FIRST (mandatory):** Any file >400 lines must be structurally mapped before window-reading, then read only the needed block — except when the target region is already pinpointed (existing receipt, earlier map, single-line lookup, or known line offset) or the file is ≤400 lines.',
-      '- **AUTO-HEAL & DETECTOR:** On every write/edit, the harness automatically strips edit-introduced duplicate blocks/seam overlaps (1–5 lines) and standalone surplus closing delimiters, reports missing closers, syntax errors, and same-scope redeclarations (const/let, imports, classes) with line numbers, and rolls back broken syntax via vault snapshots when syntax verification is on. Read `⟲ auto-heal` / `⚠ detector` notices in tool results: the file on disk is already cleaned, so never re-apply a removal the harness just performed. Diffs mark token changes with `│ changed: old → new` and moved lines with `⇄ moved from before:N`.',
+      '- **SYNTAX GUARD & DIFFS:** When syntax verification is on (`verify_syntax: true`), broken JS/TS/JSON/CSS syntax is rolled back cleanly via vault snapshots without mutating your written content. Diffs mark token changes with `│ changed: old → new` and moved lines with `⇄ moved from before:N`.',
       '- **ADDONS SOURCE JAIL:** Builtin addon sources in `addons-src/<id>/` are always accessible under the same read/edit/syntax gates without switching workspaces; addon removal/deletion is strictly user-only.',
       '',
 
@@ -619,8 +623,111 @@ export function ladderReminderInjection(
 }
 
 
+export const LIVE_READ_ONLY_ACTIVATED_NOTICE = [
+  '[HARNESS LIVE INTERVENTION — READ-ONLY MODE ACTIVATED]',
+  'The user switched this session to READ-ONLY mode right now.',
+  'Every tool except `agent__read_file` has been immediately revoked from your tool catalogue on the server.',
+  'Do NOT attempt to write, edit, delete, run commands, or call any other tool — they are blocked immediately.',
+  'Only `agent__read_file` remains available until the user restores write/edit access.',
+].join('\n');
+
+export const LIVE_READ_ONLY_RELEASED_NOTICE = [
+  '[HARNESS LIVE NOTICE — WRITE/EDIT TOOLS RESTORED]',
+  'The user turned off Read-Only mode for this session. Your configured workspace and MCP tools are available again.',
+].join('\n');
+
+export function readOnlyModeInjection(): HarnessInjection {
+  return {
+    id: 'read-only-mode',
+    title: 'System prompt · READ-ONLY MODE',
+    content: [
+      'READ-ONLY MODE IS ACTIVE (USER-CONTROLLED LOCK).',
+      'The user restricted this session to read-only inspection. Every tool except `agent__read_file` has been revoked on the server.',
+      'Do NOT attempt to write, edit, delete, run terminal/git commands, or call MCP/write tools — every call other than `agent__read_file` is immediately refused.',
+      'Use `agent__read_file` to inspect files or reply directly until the user disables Read-Only mode.',
+    ].join('\n'),
+  };
+}
+
+export function compactionRuntimeInjection(
+  settings: Pick<ChatSettingsDTO, 'autoCompact' | 'maxContextTokens' | 'compactThresholdTokens' | 'compactThresholdRatio'>,
+  sessionId?: string,
+  capability?: ResolvedModelCapability,
+  activeCheckpointNumber = 1,
+): HarnessInjection {
+  const live = getLiveCompactionConfig(sessionId);
+  const autoCompact = live ? live.autoCompact !== false : settings.autoCompact !== false;
+  const modelLimit = capability?.context ?? null;
+  const manualLimit = live
+    ? live.maxContextTokens
+    : typeof settings.maxContextTokens === 'number' && settings.maxContextTokens > 0
+      ? settings.maxContextTokens
+      : null;
+  const effectiveLimit =
+    manualLimit !== null && manualLimit > 0 && (modelLimit === null || manualLimit < modelLimit)
+      ? manualLimit
+      : modelLimit ?? manualLimit;
+  const thresholdTokens = live
+    ? live.compactThresholdTokens
+    : typeof settings.compactThresholdTokens === 'number' && settings.compactThresholdTokens > 0
+      ? settings.compactThresholdTokens
+      : null;
+  const rawRatio = live
+    ? live.compactThresholdRatio
+    : typeof settings.compactThresholdRatio === 'number' && Number.isFinite(settings.compactThresholdRatio)
+      ? settings.compactThresholdRatio
+      : 0.95;
+  const ratio = rawRatio !== null ? Math.min(0.98, Math.max(0.5, rawRatio)) : 0.95;
+  const ratioPct = Math.round(ratio * 100);
+  const checkpointLabel = `${Math.max(1, Math.trunc(activeCheckpointNumber))}.0`;
+  const limitText = effectiveLimit ? `${effectiveLimit.toLocaleString('en-US')} tokens` : 'provider model context window';
+
+  const triggerText = thresholdTokens
+    ? `${thresholdTokens.toLocaleString('en-US')} active tokens`
+    : effectiveLimit
+      ? `${Math.round(effectiveLimit * ratio).toLocaleString('en-US')} tokens (${ratioPct}% of ${limitText}; mid-run server handoff at ${Math.round(effectiveLimit * Math.min(ratio, 0.85)).toLocaleString('en-US')}–${Math.round(effectiveLimit * ratio).toLocaleString('en-US')} tokens)`
+      : `${ratioPct}% of context limit (mid-run server handoff at 85%)`;
+
+  const lines = [
+    `CONTEXT WINDOW & COMPACTION RUNTIME — ACTIVE CHECKPOINT ${checkpointLabel}.`,
+    `- Effective context window per checkpoint: ${limitText}.`,
+    autoCompact
+      ? `- Automatic context compaction is ENABLED (trigger: ${triggerText}).`
+      : `- Automatic context compaction is currently OFF (the user can trigger manual /compact at any time).`,
+    ...(autoCompact
+      ? [
+          '- HOW COMPACTION WORKS HERE: You are NOT trapped in a single context window or a single output pass. This harness executes an unbounded multi-round tool loop across persistent disk files. Whenever active context approaches the trigger threshold mid-run, the server pauses cleanly (`context_compaction`), condenses ONLY the current checkpoint turns into a cumulative checkpoint summary (`1.0 -> 2.0 -> ... -> N.0`, avoiding summary-of-a-summary degradation), injects the cumulative chain, and AUTOMATICALLY RESUMES your tool execution seamlessly while every file and progress record on disk stays intact.',
+        ]
+      : [
+          '- Persistent files and progress records on disk survive across turns and manual compactions (`Checkpoint 1.0 -> 2.0 -> ... -> N.0`).',
+        ]),
+    '- MANDATORY SCOPE & CONTINUITY RULE: Never assume a large codebase or multi-module task cannot fit in one session. You are STRICTLY FORBIDDEN from reducing scope, substituting a simplified subset/MVP, skipping required source reads, or fabricating reference implementations from memory under the excuse of "limited context", "saving context", or "cannot fit in one session/output". Keep full 100% requested scope, track progress on disk when working on large tasks, and execute faithfully across compactions until the entire task is done.',
+  ];
+
+  return {
+    id: 'compaction-runtime',
+    title: 'System prompt · Context & compaction runtime',
+    content: lines.join('\n'),
+  };
+}
+
 export async function buildHarnessInjections(
-  settings: Pick<ChatSettingsDTO, 'structuredOutputs' | 'agentMode' | 'useMcp' | 'terminalMode' | 'lockdown' | 'enforcement' | 'probation' | 'webAccess' | 'agentWorkflow'>,
+  settings: Pick<
+    ChatSettingsDTO,
+    | 'structuredOutputs'
+    | 'agentMode'
+    | 'useMcp'
+    | 'terminalMode'
+    | 'lockdown'
+    | 'enforcement'
+    | 'probation'
+    | 'webAccess'
+    | 'agentWorkflow'
+    | 'autoCompact'
+    | 'maxContextTokens'
+    | 'compactThresholdTokens'
+    | 'compactThresholdRatio'
+  >,
   sessionId?: string,
   attachmentPaths?: string[],
   modelId?: string,
@@ -629,7 +736,7 @@ export async function buildHarnessInjections(
   operatorDirective?: string,
   
   capability?: ResolvedModelCapability,
-  options?: { peekReminders?: boolean },
+  options?: { peekReminders?: boolean; activeCheckpointNumber?: number },
 ): Promise<HarnessInjection[]> {
   const injections: HarnessInjection[] = [];
 
@@ -694,6 +801,17 @@ export async function buildHarnessInjections(
       mcpResources,
     );
     if (agent) injections.push(agent);
+    injections.push(
+      compactionRuntimeInjection(
+        settings,
+        sessionId,
+        capability,
+        options?.activeCheckpointNumber ?? 1,
+      ),
+    );
+    if (isSessionReadOnly(sessionId)) {
+      injections.push(readOnlyModeInjection());
+    }
     try {
       const { getActiveWorkspace } = await import('./workspace.js');
       const { domainPackInjections } = await import('./domain-packs.js');
@@ -716,7 +834,7 @@ export async function buildHarnessInjections(
     const skills = skillsInjection(sessionId);
     if (skills) injections.push(skills);
   }
-  if (settings.useMcp) {
+  if (settings.useMcp && !isSessionReadOnly(sessionId)) {
     const mcp = await mcpToolsInjection();
     if (mcp) injections.push(mcp);
   }

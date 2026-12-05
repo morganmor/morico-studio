@@ -73,6 +73,7 @@ export type HarnessPolicyMode = 'strict' | 'openfree';
 export interface HarnessQueueSnapshot {
   sessionId: string;
   policyMode: HarnessPolicyMode;
+  readOnlyMode: boolean;
   streamStrikes: number;
   pendingReprimands: number;
 }
@@ -93,6 +94,19 @@ export async function setHarnessPolicyModeApi(
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ sessionId, mode }),
+  });
+  if (!response.ok) await parseError(response);
+  return (await response.json()) as { ok: boolean; snapshot: HarnessQueueSnapshot };
+}
+
+export async function setHarnessReadOnlyApi(
+  sessionId: string,
+  readOnly: boolean,
+): Promise<{ ok: boolean; snapshot: HarnessQueueSnapshot }> {
+  const response = await fetch('/api/agent/harness/read-only', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sessionId, readOnly }),
   });
   if (!response.ok) await parseError(response);
   return (await response.json()) as { ok: boolean; snapshot: HarnessQueueSnapshot };

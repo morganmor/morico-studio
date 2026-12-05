@@ -34,6 +34,8 @@ import {
   sanitizeToolArgsObjectForModelHistory,
 } from '../../shared/toolWire.js';
 import { createContextMeter, createTurnUsageAccumulator, type ContextMeter, type RoundUsageInput } from '../mcp/contextMeter.js';
+import { isSessionReadOnly, onSessionReadOnlyChange } from '../agents/harness-state.js';
+import { LIVE_READ_ONLY_ACTIVATED_NOTICE, LIVE_READ_ONLY_RELEASED_NOTICE } from '../agents/systemPrompt.js';
 
 
 type CacheControl = { type: 'ephemeral' };
@@ -188,8 +190,11 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
       ...(tool.strict ? { strict: true } : {}),
     }));
   let strictActive = params.strictTools === true;
+  let lastPreparedReadOnly = isSessionReadOnly(params.sessionId);
   let prepared = await prepareTools(settings, buildAnthropicTools, {
     strictTools: strictActive,
+    sessionId: params.sessionId,
+    readOnly: lastPreparedReadOnly,
   });
 
   const convo: Array<{ role: 'user' | 'assistant'; content: string | AnthropicBlock[] }> = [];
@@ -260,11 +265,23 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
   let compactRequested = false;
   
   let activeStreamIdle: { abort: (reason?: unknown) => void } | null = null;
+  let readOnlyInterrupted = false;
   const reasoningBlocks = createReasoningBlockEmitter(onEvent, {
     onViolation: () => {
       activeStreamIdle?.abort();
     },
-  }, params.sessionId);
+  }, params.sessionId, {
+    model: params.model,
+    skipRecon: params.isCompaction === true,
+  });
+  const unsubscribeReadOnly = params.sessionId
+    ? onSessionReadOnlyChange(params.sessionId, (readOnly) => {
+        if (readOnly && !lastPreparedReadOnly) {
+          readOnlyInterrupted = true;
+          activeStreamIdle?.abort();
+        }
+      })
+    : () => {};
 
   if (prepared.count > 0 && prepared.defs) {
     const defsChars = JSON.stringify(prepared.defs).length;
@@ -307,6 +324,21 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
       body: JSON.stringify(payload),
     });
 
+  const appendAnthropicUserNotice = (notice: string): void => {
+    meter.addInputChars(notice.length);
+    const last = convo[convo.length - 1];
+    if (last && last.role === 'user') {
+      if (typeof last.content === 'string') {
+        last.content = `${last.content}\n\n${notice}`;
+      } else {
+        last.content.push({ type: 'text', text: notice });
+      }
+      return;
+    }
+    convo.push({ role: 'user', content: notice });
+  };
+
+  try {
   for (;;) {
     if (signal?.aborted) {
       meter.flush(onEvent);
@@ -314,6 +346,27 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
       onEvent({ type: 'done', finishReason: 'aborted' });
       return;
     }
+    const liveReadOnly = isSessionReadOnly(params.sessionId);
+    if (liveReadOnly !== lastPreparedReadOnly) {
+      prepared = await prepareTools(settings, buildAnthropicTools, {
+        strictTools: strictActive,
+        sessionId: params.sessionId,
+        readOnly: liveReadOnly,
+      });
+      lastPreparedReadOnly = liveReadOnly;
+      const defsChars = prepared.count > 0 && prepared.defs ? JSON.stringify(prepared.defs).length : 0;
+      onEvent({ type: 'context_tools', chars: defsChars });
+      const notice = liveReadOnly ? LIVE_READ_ONLY_ACTIVATED_NOTICE : LIVE_READ_ONLY_RELEASED_NOTICE;
+      onEvent({
+        type: 'harness_injection',
+        id: liveReadOnly ? 'read-only-mode-live' : 'read-only-mode-released',
+        title: liveReadOnly ? 'System prompt · READ-ONLY MODE (LIVE)' : 'System prompt · WRITE/EDIT RESTORED',
+        content: notice,
+      });
+      appendAnthropicUserNotice(notice);
+    }
+    readOnlyInterrupted = false;
+    let text = '';
     const streamIdle = idle(signal, STREAM_IDLE_MS, 'STREAM_IDLE');
     activeStreamIdle = streamIdle;
     try {
@@ -362,7 +415,11 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
       }
       if (strictActive && useTools && /strict|additionalproperties|additional_properties|extra inputs|input_schema/i.test(detail)) {
         strictActive = false;
-        prepared = await prepareTools(settings, buildAnthropicTools, { strictTools: false });
+        prepared = await prepareTools(settings, buildAnthropicTools, {
+          strictTools: false,
+          sessionId: params.sessionId,
+          readOnly: lastPreparedReadOnly,
+        });
         shouldRetry = true;
       }
       if (shouldRetry) {
@@ -387,7 +444,6 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
       error?: { message?: string };
     }
 
-    let text = '';
     const nativeScrub = createThinkingScrubState('native');
     let stopReason: string | undefined;
     let usage: { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number } | undefined;
@@ -482,7 +538,7 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
         default:
           break;
       }
-      if (reasoningBlocks.violation) break;
+      if (reasoningBlocks.violation || readOnlyInterrupted) break;
     }
 
     const nativeTail = flushNativeReasoning(nativeScrub);
@@ -491,6 +547,32 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
       reasoningBlocks.push(nativeTail);
     }
     reasoningBlocks.end();
+    if (readOnlyInterrupted && !signal?.aborted) {
+      readOnlyInterrupted = false;
+      const nowReadOnly = isSessionReadOnly(params.sessionId);
+      prepared = await prepareTools(settings, buildAnthropicTools, {
+        strictTools: strictActive,
+        sessionId: params.sessionId,
+        readOnly: nowReadOnly,
+      });
+      lastPreparedReadOnly = nowReadOnly;
+      const defsChars = prepared.count > 0 && prepared.defs ? JSON.stringify(prepared.defs).length : 0;
+      onEvent({ type: 'context_tools', chars: defsChars });
+      onEvent({
+        type: 'harness_injection',
+        id: 'read-only-mode-live',
+        title: 'System prompt · READ-ONLY MODE (LIVE)',
+        content: LIVE_READ_ONLY_ACTIVATED_NOTICE,
+      });
+      meter.advanceRound({ keepReasoning: false });
+      convo.push({
+        role: 'assistant',
+        content: [{ type: 'text', text: text.trim() ? text : '[Interrupted: session switched to Read-Only mode mid-stream]' }],
+      });
+      appendAnthropicUserNotice(LIVE_READ_ONLY_ACTIVATED_NOTICE);
+      meter.flush(onEvent);
+      continue;
+    }
     const intercepted = reasoningBlocks.violation;
     if (intercepted) {
       meter.flush(onEvent);
@@ -773,6 +855,33 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
       return;
     }
     } catch (error) {
+      if (readOnlyInterrupted && !signal?.aborted) {
+        readOnlyInterrupted = false;
+        reasoningBlocks.end();
+        const nowReadOnly = isSessionReadOnly(params.sessionId);
+        prepared = await prepareTools(settings, buildAnthropicTools, {
+          strictTools: strictActive,
+          sessionId: params.sessionId,
+          readOnly: nowReadOnly,
+        });
+        lastPreparedReadOnly = nowReadOnly;
+        const defsChars = prepared.count > 0 && prepared.defs ? JSON.stringify(prepared.defs).length : 0;
+        onEvent({ type: 'context_tools', chars: defsChars });
+        onEvent({
+          type: 'harness_injection',
+          id: 'read-only-mode-live',
+          title: 'System prompt · READ-ONLY MODE (LIVE)',
+          content: LIVE_READ_ONLY_ACTIVATED_NOTICE,
+        });
+        meter.advanceRound({ keepReasoning: false });
+        convo.push({
+          role: 'assistant',
+          content: [{ type: 'text', text: text.trim() ? text : '[Interrupted: session switched to Read-Only mode mid-stream]' }],
+        });
+        appendAnthropicUserNotice(LIVE_READ_ONLY_ACTIVATED_NOTICE);
+        meter.flush(onEvent);
+        continue;
+      }
       const intercepted = reasoningBlocks.violation;
       if (intercepted) {
         reasoningBlocks.end();
@@ -789,6 +898,7 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
         });
         return;
       }
+      reasoningBlocks.end();
       meter.flush(onEvent);
       flushUsage();
       throw error;
@@ -796,5 +906,8 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
       activeStreamIdle = null;
       streamIdle.clear();
     }
+  }
+  } finally {
+    unsubscribeReadOnly();
   }
 }

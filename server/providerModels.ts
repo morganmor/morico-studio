@@ -426,7 +426,7 @@ export function hintsFromListing(
 }
 
 
-export type ProbeKind = 'openai' | 'gemini' | 'anthropic' | 'mistral';
+export type ProbeKind = 'openai' | 'gemini' | 'anthropic' | 'mistral' | '9router';
 
 export interface ProbeTarget {
   baseUrl: string;

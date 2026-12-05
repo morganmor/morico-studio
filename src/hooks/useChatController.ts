@@ -43,6 +43,8 @@ export interface CompactionFailure {
   message: string;
 }
 
+const compactionRunInFlight = new Set<string>();
+
 async function runCompaction(input: {
   conversationId: string;
   providerId: string;
@@ -66,7 +68,9 @@ async function runCompaction(input: {
   | CompactionFailure
   | null
 > {
-  if (useStore.getState().compactingId === input.conversationId) return null;
+  if (compactionRunInFlight.has(input.conversationId)) return null;
+  compactionRunInFlight.add(input.conversationId);
+  followPreviouslyLive.delete(input.conversationId);
   useStore.getState().setCompacting(input.conversationId);
   const owned = new AbortController();
   const relay = () => owned.abort();
@@ -83,7 +87,11 @@ async function runCompaction(input: {
   } finally {
     input.signal?.removeEventListener('abort', relay);
     clearCompactionAbort(input.conversationId);
-    if (useStore.getState().compactingId === input.conversationId) {
+    compactionRunInFlight.delete(input.conversationId);
+    if (
+      useStore.getState().compactingId === input.conversationId &&
+      !pendingMidRunCompaction.has(input.conversationId)
+    ) {
       useStore.getState().setCompacting(null);
     }
   }
@@ -170,8 +178,12 @@ async function runCompactionInner(input: {
       messages: ChatMessage[];
       systemInstruction?: string;
       fallbackNotice?: boolean;
+      disableTools?: boolean;
     }> = [];
     if (dedicated) {
+      const sameRoute =
+        input.settings.summarizerProviderId === input.providerId &&
+        input.settings.summarizerModel === input.model;
       attempts.push({
         route: {
           providerId: input.settings.summarizerProviderId!,
@@ -179,6 +191,7 @@ async function runCompactionInner(input: {
         },
         messages: replayMessages,
         fallbackNotice: true,
+        disableTools: !sameRoute,
       });
     }
     attempts.push({
@@ -189,6 +202,7 @@ async function runCompactionInner(input: {
       route: { providerId: input.providerId, model: input.model },
       messages: legacyMessages,
       systemInstruction: COMPACT_SYSTEM_INSTRUCTION,
+      disableTools: true,
     });
 
     type SummarizeResult =
@@ -204,6 +218,7 @@ async function runCompactionInner(input: {
       route: { providerId: string; model: string };
       messages: ChatMessage[];
       systemInstruction?: string;
+      disableTools?: boolean;
     }): Promise<SummarizeResult> => {
       let text = '';
       let lastPaintAt = 0;
@@ -217,6 +232,9 @@ async function runCompactionInner(input: {
             ...conversation.settings,
             ...(attempt.systemInstruction
               ? { systemInstruction: attempt.systemInstruction }
+              : {}),
+            ...(attempt.disableTools
+              ? { agentMode: false, useMcp: false, fetchWeb: false, webAccess: false }
               : {}),
             thinkingLevel: 'off',
             temperature: 0.2,
@@ -270,7 +288,11 @@ async function runCompactionInner(input: {
     let resolvedUsage: { promptTokens?: number; completionTokens?: number } | undefined;
     let resolved = false;
     let lastError = '';
-    for (const attempt of attempts) {
+    for (let attemptIndex = 0; attemptIndex < attempts.length; attemptIndex += 1) {
+      const attempt = attempts[attemptIndex]!;
+      if (attemptIndex > 0) {
+        useStore.getState().updateTurn(input.conversationId, noteId, { content: '' });
+      }
       const result = await summarizeOnce(attempt);
       if ('aborted' in result) return null;
       if ('summary' in result) {
@@ -332,16 +354,21 @@ async function runCompactionInner(input: {
     const latestCp = checkpoints[checkpoints.length - 1];
     const checkpointIndex = latestCp?.index ?? checkpoints.length;
     useStore.getState().setCompaction(input.conversationId, applied.compaction);
-    useStore.getState().updateTurn(input.conversationId, noteId, {
-      content: summary,
-      compactionMeta: {
-        covered: candidate.turns.length,
-        replacedTokens: actualSourceTokens,
-        trigger: input.trigger,
-        checkpointIndex,
-        nextCheckpoint: checkpointIndex + 1,
+    useStore.getState().updateTurn(
+      input.conversationId,
+      noteId,
+      {
+        content: summary,
+        compactionMeta: {
+          covered: candidate.turns.length,
+          replacedTokens: actualSourceTokens,
+          trigger: input.trigger,
+          checkpointIndex,
+          nextCheckpoint: checkpointIndex + 1,
+        },
       },
-    });
+      { syncNow: true },
+    );
     const cumulativeSummaryTokens = checkpoints.reduce(
       (sum, cp) => sum + (typeof cp.summaryTokens === 'number' ? cp.summaryTokens : 0),
       0,
@@ -576,6 +603,7 @@ const runSettled = new Set<string>();
 
 async function syncLiveContextAfterCompaction(conversationId: string): Promise<void> {
   await awaitConfigSync(conversationId);
+  await flushServerSync();
   await useStore.getState().recomputeContext(conversationId);
 }
 
@@ -601,8 +629,13 @@ async function compactAndReport(
     await syncLiveContextAfterCompaction(conversationId);
     if (outcome.prePassed) {
       showNotice('compact.prePassed');
-    } else {
+    } else if (trigger === 'manual') {
       showNotice('compact.manualDone', { turns: outcome.covered });
+    } else {
+      showNotice('compact.autoDone', {
+        turns: outcome.covered,
+        tokens: Math.round(outcome.replacedTokens / 1000),
+      });
     }
     return true;
   }
@@ -637,17 +670,22 @@ function requestMidRunCompaction(
     return;
   }
   pendingMidRunCompaction.set(conversationId, trigger);
+  followPreviouslyLive.delete(conversationId);
+  useStore.getState().setCompacting(conversationId);
   useStore
     .getState()
     .showNotice(trigger === 'manual' ? 'compact.scheduledManual' : 'compact.scheduledAuto');
 
-  const record = storage.loadStreamIds()[conversationId];
-  if (record) {
-    void fetch(`/api/chat/stream/${encodeURIComponent(record.streamId)}/abort`, {
+  const streamId = activeStreamIds.get(conversationId) ?? storage.loadStreamIds()[conversationId]?.streamId;
+  if (streamId) {
+    void fetch(`/api/chat/stream/${encodeURIComponent(streamId)}/abort`, {
       method: 'POST',
     }).catch(() => undefined);
     storage.clearStreamId(conversationId);
   }
+  void fetch(`/api/chat/conversation/${encodeURIComponent(conversationId)}/abort`, {
+    method: 'POST',
+  }).catch(() => undefined);
   autoRetryPending.current.delete(conversationId);
   useStore.getState().setGenRunning(conversationId, false);
   abortsRef.current.get(conversationId)?.abort();
@@ -660,62 +698,79 @@ async function resumeAfterInRunCompaction(
   conversationId: string,
   compactionSegment?: { assistantTurnId: string; beforeTokens: number },
 ): Promise<void> {
-  const state = useStore.getState();
-  const conversation = state.conversations.find((entry) => entry.id === conversationId);
-  if (!conversation) return;
-  const providerId = conversation.providerId || state.providerId;
-  const provider = state.providers.find((entry) => entry.id === providerId);
-  const model = conversation.model || state.model;
-  const caps = resolveCapability(providerId, model);
-  const tokensBefore = measuredActiveTokens(conversation, caps, state.liveContext[conversationId]);
+  followPreviouslyLive.delete(conversationId);
+  useStore.getState().setCompacting(conversationId);
+  try {
+    const state = useStore.getState();
+    const conversation = state.conversations.find((entry) => entry.id === conversationId);
+    if (!conversation) return;
+    const providerId = conversation.providerId || state.providerId;
+    const provider = state.providers.find((entry) => entry.id === providerId);
+    const model = conversation.model || state.model;
+    const caps = resolveCapability(providerId, model);
+    const tokensBefore = measuredActiveTokens(conversation, caps, state.liveContext[conversationId]);
 
-  let compacted = false;
-  if (provider && model) {
-    const busyDeadline = Date.now() + 90_000;
-    while (useStore.getState().compactingId === conversationId && Date.now() < busyDeadline) {
-      await new Promise((resolve) => window.setTimeout(resolve, 250));
-    }
-
-    const latestConv = useStore
-      .getState()
-      .conversations.find((entry) => entry.id === conversationId);
-    const candidate = latestConv ? compactCandidate(latestConv) : null;
-    if (candidate) {
-      compacted = await compactAndReport(conversationId, provider.id, model, 'context-limit').catch(
-        () => false,
-      );
-      if (!compacted) {
-        midRunCompactedThisRun.delete(conversationId);
-        return;
+    let compacted = false;
+    if (provider && model) {
+      const busyDeadline = Date.now() + 90_000;
+      while (compactionRunInFlight.has(conversationId) && Date.now() < busyDeadline) {
+        await new Promise((resolve) => window.setTimeout(resolve, 250));
       }
+
+      const latestConv = useStore
+        .getState()
+        .conversations.find((entry) => entry.id === conversationId);
+      const candidate = latestConv ? compactCandidate(latestConv) : null;
+      if (candidate) {
+        compacted = await compactAndReport(conversationId, provider.id, model, 'context-limit').catch(
+          () => false,
+        );
+        if (!compacted) {
+          midRunCompactedThisRun.delete(conversationId);
+          return;
+        }
+      } else {
+        compacted = true;
+      }
+
+      const afterState = useStore.getState();
+      const after = afterState.conversations.find((entry) => entry.id === conversationId);
+      const afterTokens = after
+        ? measuredActiveTokens(after, caps, afterState.liveContext[conversationId])
+        : 0;
+      const stillOverLimit =
+        Boolean(after) &&
+        (afterTokens >= tokensBefore ||
+          triggerForMeasuredTokens(after!.settings, caps, afterTokens) !== null);
+      if (stillOverLimit) {
+        midRunCompactedThisRun.add(conversationId);
+      } else {
+        midRunCompactedThisRun.delete(conversationId);
+      }
+
+      // Compaction already appends the single canonical mid-session CompactionCard
+      // turn; avoid pushing a duplicate compaction segment inside RunPill.
+      void compactionSegment;
     } else {
-      compacted = true;
+      return;
     }
 
-    const afterState = useStore.getState();
-    const after = afterState.conversations.find((entry) => entry.id === conversationId);
-    const afterTokens = after
-      ? measuredActiveTokens(after, caps, afterState.liveContext[conversationId])
-      : 0;
-    if (after && afterTokens < tokensBefore) {
-      midRunCompactedThisRun.add(conversationId);
-    } else {
-      midRunCompactedThisRun.delete(conversationId);
+    if (!compacted || userStoppedRuns.has(conversationId)) return;
+
+    await awaitConfigSync(conversationId);
+    await flushServerSync();
+    const dispatched = await sendForLoop(conversationId, { continueOnly: true });
+    if (!dispatched) {
+      useStore.getState().showNotice('compact.continueHint');
     }
-
-    // Compaction already appends the single canonical mid-session CompactionCard
-    // turn; avoid pushing a duplicate compaction segment inside RunPill.
-    void compactionSegment;
-  } else {
-    return;
-  }
-
-  if (!compacted || userStoppedRuns.has(conversationId)) return;
-
-  await awaitConfigSync(conversationId);
-  const dispatched = await sendForLoop(conversationId, { continueOnly: true });
-  if (!dispatched) {
-    useStore.getState().showNotice('compact.continueHint');
+  } finally {
+    if (
+      useStore.getState().compactingId === conversationId &&
+      !compactionRunInFlight.has(conversationId) &&
+      !pendingMidRunCompaction.has(conversationId)
+    ) {
+      useStore.getState().setCompacting(null);
+    }
   }
 }
 
@@ -738,6 +793,7 @@ async function settleMidRunCompaction(conversationId: string): Promise<void> {
     const trigger = pendingMidRunCompaction.get(conversationId);
     if (!trigger) return;
     pendingMidRunCompaction.delete(conversationId);
+    followPreviouslyLive.delete(conversationId);
 
     const state = useStore.getState();
     const conversation = state.conversations.find((entry) => entry.id === conversationId);
@@ -747,7 +803,7 @@ async function settleMidRunCompaction(conversationId: string): Promise<void> {
     if (!conversation || !provider || !model) return;
 
     const busyDeadline = Date.now() + 90_000;
-    while (useStore.getState().compactingId && Date.now() < busyDeadline) {
+    while (compactionRunInFlight.size > 0 && Date.now() < busyDeadline) {
       await new Promise((resolve) => window.setTimeout(resolve, 250));
     }
 
@@ -763,7 +819,12 @@ async function settleMidRunCompaction(conversationId: string): Promise<void> {
     const afterTokens = after
       ? measuredActiveTokens(after, caps, afterState.liveContext[conversationId])
       : 0;
-    if (compacted && after && afterTokens < tokensBefore) {
+    const stillOverLimit =
+      compacted &&
+      Boolean(after) &&
+      (afterTokens >= tokensBefore ||
+        triggerForMeasuredTokens(after!.settings, caps, afterTokens) !== null);
+    if (stillOverLimit) {
       midRunCompactedThisRun.add(conversationId);
     } else {
       midRunCompactedThisRun.delete(conversationId);
@@ -778,9 +839,17 @@ async function settleMidRunCompaction(conversationId: string): Promise<void> {
       return;
     }
     await awaitConfigSync(conversationId);
+    await flushServerSync();
     await sendForLoop(conversationId, { continueOnly: true });
   } finally {
     midRunCompactingInFlight.delete(conversationId);
+    if (
+      useStore.getState().compactingId === conversationId &&
+      !compactionRunInFlight.has(conversationId) &&
+      !pendingMidRunCompaction.has(conversationId)
+    ) {
+      useStore.getState().setCompacting(null);
+    }
   }
 }
 
@@ -819,13 +888,23 @@ function resetFollowBookkeeping(conversationId: string): void {
   followRefreshAt.delete(conversationId);
 }
 
+function isConversationCompacting(conversationId: string): boolean {
+  return (
+    pendingMidRunCompaction.has(conversationId) ||
+    midRunCompactingInFlight.has(conversationId) ||
+    compactionRunInFlight.has(conversationId) ||
+    useStore.getState().compactingId === conversationId
+  );
+}
+
 async function followRefreshBody(conversationId: string): Promise<void> {
+  if (attachedConversations.has(conversationId) || isConversationCompacting(conversationId)) return;
   const store = useStore.getState();
   const local = store.conversations.find((entry) => entry.id === conversationId);
   if (!local) return;
   const fetched = await fetchConversationDetail(conversationId);
   if (!fetched) return;
-  if (attachedConversations.has(conversationId)) return;
+  if (attachedConversations.has(conversationId) || isConversationCompacting(conversationId)) return;
   useStore.getState().adoptFetchedBody(fetched, { preferServerLive: true });
 }
 
@@ -994,7 +1073,9 @@ export function useChatController() {
     }
     refreshLiveStreamsNow();
     window.setTimeout(() => void flushServerSync(), 120);
-    if (useStore.getState().compactingId === id) {
+    pendingMidRunCompaction.delete(id);
+    runSettled.delete(id);
+    if (useStore.getState().compactingId === id || compactionRunInFlight.has(id)) {
       abortCompaction(id);
       useStore.getState().setCompacting(null);
     }
@@ -1559,6 +1640,7 @@ export function useChatController() {
         tier5Terminate = liveTrust?.level === 5;
 
         pressureTimer = window.setInterval(() => {
+          if (guardCompaction !== null) return;
           const liveConv = useStore.getState().conversations.find((entry) => entry.id === conversationId);
           if (!liveConv) return;
           const liveCaps = resolveCapability(liveConv.providerId, liveConv.model);
@@ -2032,7 +2114,7 @@ export function useChatController() {
                   ...(event.lastBuckets ? { lastBuckets: event.lastBuckets } : {}),
                 },
               });
-              if (typeof event.promptTokens === 'number' && event.promptTokens > 0) {
+              if (guardCompaction === null && typeof event.promptTokens === 'number' && event.promptTokens > 0) {
                 const liveConv = useStore
                   .getState()
                   .conversations.find((entry) => entry.id === conversationId);
@@ -2103,10 +2185,16 @@ export function useChatController() {
               break;
             }
             case 'context_compaction_request': {
+              const firstNotice = guardCompaction === null;
               guardCompaction = {
                 liveContextTokens: event.liveContextTokens ?? 0,
                 contextLimit: event.contextLimit ?? null,
               };
+              followPreviouslyLive.delete(conversationId);
+              if (firstNotice) {
+                useStore.getState().setCompacting(conversationId);
+                useStore.getState().showNotice('compact.scheduledAuto');
+              }
               break;
             }
             case 'error':
@@ -2216,11 +2304,21 @@ export function useChatController() {
           assistantTurnId: assistantTurn.id,
           beforeTokens,
         });
+      } else if (
+        guardCompaction !== null &&
+        useStore.getState().compactingId === conversationId &&
+        !pendingMidRunCompaction.has(conversationId) &&
+        !compactionRunInFlight.has(conversationId) &&
+        !midRunCompactingInFlight.has(conversationId)
+      ) {
+        useStore.getState().setCompacting(null);
       }
 
       // STOP MARK (stop-bug): a user-stopped turn is marked on the wire (see
       if (controller.signal.aborted && !failure) {
-        updateTurn(conversationId, assistantTurn.id, { finishReason: 'user_stop' });
+        updateTurn(conversationId, assistantTurn.id, {
+          finishReason: pendingMidRunCompaction.has(conversationId) ? 'context_compaction' : 'user_stop',
+        });
       }
 
       const naturalStop = !forcedFinish || !FORCED_FINISH_REASONS.has(forcedFinish);
@@ -2516,6 +2614,7 @@ export function useChatController() {
         if (attachedConversations.has(conversationId)) continue;
         if (resumeInFlight.has(conversationId)) continue;
         if (autoContinueFired.has(conversationId)) continue;
+        if (isConversationCompacting(conversationId)) continue;
         const stopped = stoppedStreams.get(conversationId);
         if (stopped !== undefined && (stopped === null || stopped === streamId)) {
           void fetch(`/api/chat/stream/${encodeURIComponent(stopped ?? streamId)}/abort`, {
@@ -2563,6 +2662,7 @@ export function useChatController() {
       for (const [conversationId, streamId] of streams) {
         if (attachedConversations.has(conversationId)) continue;
         if (resumeInFlight.has(conversationId)) continue;
+        if (isConversationCompacting(conversationId)) continue;
         const local = useStore.getState().conversations.find((entry) => entry.id === conversationId);
         if (!local || local.turnsLoaded === false) continue;
         const last = followRefreshAt.get(conversationId) ?? 0;
@@ -2577,6 +2677,7 @@ export function useChatController() {
         followRefreshAt.delete(conversationId);
         if (attachedConversations.has(conversationId)) continue;
         if (resumeInFlight.has(conversationId)) continue;
+        if (isConversationCompacting(conversationId)) continue;
         const local = useStore.getState().conversations.find((entry) => entry.id === conversationId);
         if (!local || local.turnsLoaded === false) continue;
         void followRefreshBody(conversationId).catch(() => undefined);

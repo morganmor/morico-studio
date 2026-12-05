@@ -648,7 +648,7 @@ function compactionDirective(framing: 'replay' | 'transcript'): string {
     '',
     'Rules:',
     '- Write concise English engineering prose. Preserve exact file paths, commands, error strings, identifiers, numeric values, function signatures, and syntax fragments.',
-    '- Capture user feedback and explicit instructions faithfully, especially corrections.',
+    '- Capture user feedback, explicit hard rules, non-negotiable scope requirements (e.g. full parity, read-before-write, zero stubs), and on-disk progress tracker paths verbatim — never soften or narrow the original scope.',
     '- Do NOT mention this summarization request or that the context was compacted.',
     '- Never reference the <analysis> block inside the checkpoint — it is discarded, so a pointer to it would dangle.',
     '- Output only the checkpoint text.',

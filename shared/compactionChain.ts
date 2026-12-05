@@ -94,6 +94,7 @@ export function buildCompactionSystemInjection(
   const content = [
     `COMPACTION MEMORY — ACTIVE CHECKPOINT ${bundle.activeCheckpointLabel}.`,
     `The blocks below carry the cumulative summaries from Checkpoint 1.0 through Checkpoint ${formatCheckpointLabel(lastSummaryNum)} (${lastSummaryNum} ${lastSummaryNum === 1 ? 'summary' : 'summaries'}).`,
+    `Auto-compaction remains active for future checkpoints (${bundle.activeCheckpointLabel} -> ${formatCheckpointLabel(bundle.activeCheckpointNumber + 1)}) and all workspace files written to disk remain intact. Do NOT reduce the original user scope due to context limits.`,
     'Treat every captured decision, file path, edit, error fix, and constraint as established background. Continue working directly on the active turns that follow without restating or acknowledging this injection.',
     '',
     '<compacted-checkpoints>',

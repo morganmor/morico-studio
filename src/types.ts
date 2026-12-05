@@ -1,6 +1,6 @@
 
 
-export type ProviderKind = 'openai' | 'gemini' | 'anthropic' | 'mistral';
+export type ProviderKind = 'openai' | 'gemini' | 'anthropic' | 'mistral' | '9router';
 
 
 export type BrowserEngineMode = 'playwright' | 'nodriver';

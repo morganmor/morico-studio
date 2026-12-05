@@ -63,6 +63,8 @@ export const vaultDir = path.join(HOME_ROOT, 'vault');
 
 export const treeIndexDir = path.join(HOME_ROOT, 'tree-index');
 
+export const reasoningReconDir = path.join(HOME_ROOT, 'reasoning-recon');
+
 
 export const conversationDir = path.join(HOME_ROOT, 'conversation');
 

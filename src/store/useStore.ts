@@ -621,6 +621,7 @@ function applyServerSummaryMeta(
   const turnsUnchanged =
     options?.prePatchTurnsRef === undefined ||
     current.turns === options.prePatchTurnsRef;
+  const turnsCountMatchesServer = current.turns.length === summary.turnCount;
   const serverLive = summary.liveContext as LiveContextTelemetry | undefined;
   const nextLive = serverLive
     ? (pickNewerLiveContext(state.liveContext[conversationId] ?? current.liveContext, serverLive) ??
@@ -633,11 +634,15 @@ function applyServerSummaryMeta(
       if (entry.id !== conversationId) return entry;
       const baseRev = entry.rev ?? 0;
       const serverRev = summary.rev ?? 0;
-      const resolvedRev = turnsUnchanged ? Math.max(baseRev, serverRev) : Math.max(baseRev, serverRev + 1);
+      const turnsAligned = turnsUnchanged && entry.turns.length === summary.turnCount;
+      const resolvedRev = turnsAligned ? Math.max(baseRev, serverRev) : Math.max(baseRev, serverRev + 1);
+      const resolvedUpdatedAt = turnsAligned
+        ? Math.max(entry.updatedAt, summary.updatedAt ?? 0)
+        : Math.max(entry.updatedAt, (summary.updatedAt ?? 0) + 1);
       const nextEntry: Conversation = {
         ...entry,
         rev: resolvedRev,
-        updatedAt: Math.max(entry.updatedAt, summary.updatedAt ?? 0),
+        updatedAt: resolvedUpdatedAt,
         ...(nextLive ? { liveContext: nextLive } : {}),
       };
       updatedEntry = nextEntry;
@@ -652,7 +657,7 @@ function applyServerSummaryMeta(
       ...(nextLiveMap !== prev.liveContext ? { liveContext: nextLiveMap } : {}),
     };
   });
-  if (updatedEntry && turnsUnchanged && options?.markSyncedIfClean) {
+  if (updatedEntry && turnsUnchanged && turnsCountMatchesServer && options?.markSyncedIfClean) {
     syncedRef.set(conversationId, updatedEntry);
   }
 }
@@ -689,7 +694,8 @@ function dispatchQueuedConfig(conversationId: string): Promise<void> {
           settingsDirtyIds.delete(conversationId);
         }
         const turnsAlreadySyncedBefore =
-          Boolean(queued.initialConversation || sentInitial) || syncedRef.has(conversationId);
+          Boolean(queued.initialConversation || sentInitial) ||
+          (prePatchTurnsRef !== undefined && syncedRef.get(conversationId)?.turns === prePatchTurnsRef);
         applyServerSummaryMeta(conversationId, summary, {
           prePatchTurnsRef,
           markSyncedIfClean: isLatestEpoch && turnsAlreadySyncedBefore,
@@ -1094,7 +1100,8 @@ async function foldServerSummaries(
       configSyncInFlight.has(summary.id) ||
       pendingConfigPayloads.has(summary.id) ||
       pendingConfigTimers.has(summary.id);
-    if (live.has(summary.id) || configPending || editedAfterSend || keepLocalBody(localEntry, summary)) {
+    const compactingHere = useStore.getState().compactingId === summary.id;
+    if (live.has(summary.id) || compactingHere || configPending || editedAfterSend || keepLocalBody(localEntry, summary)) {
       const mergedLive = pickNewerLiveContext(
         localEntry.liveContext,
         summary.liveContext as LiveContextTelemetry | undefined,
@@ -2544,8 +2551,16 @@ export const useStore = create<AppState>((set, get) => ({
 
   adoptFetchedBody: (fetchedRaw, options) => {
     const fetchedClean = { ...fetchedRaw, turns: dedupeTurns(fetchedRaw.turns) };
+    if (get().compactingId === fetchedClean.id) return;
     const current = get().conversations.find((conversation) => conversation.id === fetchedClean.id);
     if (!current) return;
+    const fetchedTurnIds = new Set(fetchedClean.turns.map((turn) => turn.id));
+    const localCompactionAt = current.compaction?.createdAt ?? 0;
+    const fetchedCompactionAt = fetchedClean.compaction?.createdAt ?? 0;
+    const hasUnsyncedCompactionCard =
+      localCompactionAt >= fetchedCompactionAt &&
+      current.turns.some((turn) => turn.kind === 'compaction' && !fetchedTurnIds.has(turn.id));
+    if (hasUnsyncedCompactionCard) return;
     if (keepLocalFullBody(current, fetchedClean, Boolean(options?.preferServerLive))) return;
     const preserveLocalConfig =
       settingsDirtyIds.has(fetchedClean.id) ||
@@ -2598,17 +2613,21 @@ export const useStore = create<AppState>((set, get) => ({
     const safeTurn: Turn = { ...turn, content: typeof turn.content === 'string' ? turn.content : '' };
     const next = get().conversations.map((conversation) => {
       if (conversation.id !== conversationId) return conversation;
+      const nextRev = (conversation.rev ?? 0) + 1;
+      const nextUpdatedAt = Math.max(Date.now(), conversation.updatedAt + 1);
       if (conversation.turns.some((entry) => entry.id === safeTurn.id)) {
         return {
           ...conversation,
           turns: conversation.turns.map((entry) => (entry.id === safeTurn.id ? safeTurn : entry)),
-          updatedAt: Date.now(),
+          rev: nextRev,
+          updatedAt: nextUpdatedAt,
         };
       }
       return {
         ...conversation,
         turns: [...conversation.turns, safeTurn],
-        updatedAt: Date.now(),
+        rev: nextRev,
+        updatedAt: nextUpdatedAt,
         title:
           conversation.turns.length === 0 &&
           turn.role === 'user' &&

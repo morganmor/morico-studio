@@ -8,7 +8,7 @@ export const RAW_BODY_PATHS = new Set<string>([
 ]);
 
 
-const JSON_BODY_LIMIT = '200mb';
+const JSON_BODY_LIMIT = '500mb';
 
 
 export function guardedJsonParser() {

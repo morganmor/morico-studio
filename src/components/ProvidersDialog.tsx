@@ -63,6 +63,7 @@ const IMAGE_ADAPTER_OPTIONS = [
 
 const KIND_OPTIONS: Array<{ value: ProviderKind; label: string; hint: string }> = [
   { value: 'openai', label: 'OpenAI-compatible', hint: '/chat/completions' },
+  { value: '9router', label: '9Router / Crowd AI', hint: '/chat/completions (tolerant)' },
   { value: 'gemini', label: 'Google Gemini', hint: 'generateContent' },
   { value: 'anthropic', label: 'Anthropic', hint: '/messages' },
   { value: 'mistral', label: 'Mistral AI', hint: '/chat/completions' },
@@ -73,6 +74,10 @@ const QUICK_TEMPLATES: Array<{ label: string; draft: Partial<ProviderDraft> }> =
   {
     label: 'OpenAI-compatible',
     draft: { label: 'My provider', kind: 'openai', baseUrl: 'https://api.example.com/v1' },
+  },
+  {
+    label: '9Router / Crowd AI',
+    draft: { label: '9Router', kind: '9router', baseUrl: 'http://localhost:20128/v1' },
   },
   {
     label: 'Google Gemini',

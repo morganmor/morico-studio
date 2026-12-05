@@ -2,6 +2,7 @@
 import type { HarnessToolResult, AgentToolContext } from './shared.js';
 import { runPipeline, type PipelineCall } from '../pipeline.js';
 import { getAddonToolHandler } from '../../addons/registry.js';
+import { isSessionReadOnly } from '../harness-state.js';
 
 import { listTool } from './list.js';
 import { grepTool } from './grep.js';
@@ -59,6 +60,21 @@ export async function callAgentTool(
   ctx: AgentToolContext = {},
 ): Promise<HarnessToolResult> {
   const name = wireName.replace(/^agent__/, '');
+  if (
+    isSessionReadOnly(ctx.sessionId) &&
+    name !== 'read_file' &&
+    name !== 'harness_choice' &&
+    name !== 'harness_lockdown'
+  ) {
+    return {
+      ok: false,
+      isError: true,
+      errorCode: 'read_only_mode',
+      text:
+        `READ-ONLY MODE ACTIVE — ${wireName} was immediately blocked by live user control. ` +
+        'All tools except agent__read_file have been revoked on the server. Nothing was written, edited, deleted, or executed.',
+    };
+  }
   if (ctx.webAccess === false && isWebTool(wireName)) {
     return {
       ok: false,
