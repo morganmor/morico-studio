@@ -650,53 +650,23 @@ export function readOnlyModeInjection(): HarnessInjection {
 }
 
 export function compactionRuntimeInjection(
-  settings: Pick<ChatSettingsDTO, 'autoCompact' | 'maxContextTokens' | 'compactThresholdTokens' | 'compactThresholdRatio'>,
+  settings: Pick<ChatSettingsDTO, 'autoCompact'>,
   sessionId?: string,
-  capability?: ResolvedModelCapability,
+  _capability?: ResolvedModelCapability,
   activeCheckpointNumber = 1,
 ): HarnessInjection {
   const live = getLiveCompactionConfig(sessionId);
   const autoCompact = live ? live.autoCompact !== false : settings.autoCompact !== false;
-  const modelLimit = capability?.context ?? null;
-  const manualLimit = live
-    ? live.maxContextTokens
-    : typeof settings.maxContextTokens === 'number' && settings.maxContextTokens > 0
-      ? settings.maxContextTokens
-      : null;
-  const effectiveLimit =
-    manualLimit !== null && manualLimit > 0 && (modelLimit === null || manualLimit < modelLimit)
-      ? manualLimit
-      : modelLimit ?? manualLimit;
-  const thresholdTokens = live
-    ? live.compactThresholdTokens
-    : typeof settings.compactThresholdTokens === 'number' && settings.compactThresholdTokens > 0
-      ? settings.compactThresholdTokens
-      : null;
-  const rawRatio = live
-    ? live.compactThresholdRatio
-    : typeof settings.compactThresholdRatio === 'number' && Number.isFinite(settings.compactThresholdRatio)
-      ? settings.compactThresholdRatio
-      : 0.95;
-  const ratio = rawRatio !== null ? Math.min(0.98, Math.max(0.5, rawRatio)) : 0.95;
-  const ratioPct = Math.round(ratio * 100);
   const checkpointLabel = `${Math.max(1, Math.trunc(activeCheckpointNumber))}.0`;
-  const limitText = effectiveLimit ? `${effectiveLimit.toLocaleString('en-US')} tokens` : 'provider model context window';
-
-  const triggerText = thresholdTokens
-    ? `${thresholdTokens.toLocaleString('en-US')} active tokens`
-    : effectiveLimit
-      ? `${Math.round(effectiveLimit * ratio).toLocaleString('en-US')} tokens (${ratioPct}% of ${limitText}; mid-run server handoff at ${Math.round(effectiveLimit * Math.min(ratio, 0.85)).toLocaleString('en-US')}–${Math.round(effectiveLimit * ratio).toLocaleString('en-US')} tokens)`
-      : `${ratioPct}% of context limit (mid-run server handoff at 85%)`;
 
   const lines = [
-    `CONTEXT WINDOW & COMPACTION RUNTIME — ACTIVE CHECKPOINT ${checkpointLabel}.`,
-    `- Effective context window per checkpoint: ${limitText}.`,
+    `COMPACTION RUNTIME — ACTIVE CHECKPOINT ${checkpointLabel}.`,
     autoCompact
-      ? `- Automatic context compaction is ENABLED (trigger: ${triggerText}).`
-      : `- Automatic context compaction is currently OFF (the user can trigger manual /compact at any time).`,
+      ? '- Automatic context compaction is ENABLED.'
+      : '- Automatic context compaction is currently OFF (the user can trigger manual /compact at any time).',
     ...(autoCompact
       ? [
-          '- HOW COMPACTION WORKS HERE: You are NOT trapped in a single context window or a single output pass. This harness executes an unbounded multi-round tool loop across persistent disk files. Whenever active context approaches the trigger threshold mid-run, the server pauses cleanly (`context_compaction`), condenses ONLY the current checkpoint turns into a cumulative checkpoint summary (`1.0 -> 2.0 -> ... -> N.0`, avoiding summary-of-a-summary degradation), injects the cumulative chain, and AUTOMATICALLY RESUMES your tool execution seamlessly while every file and progress record on disk stays intact.',
+          '- HOW COMPACTION WORKS HERE: You are NOT trapped in a single context window or a single output pass. This harness executes an unbounded multi-round tool loop across persistent disk files. Whenever compaction runs mid-run, the server pauses cleanly (`context_compaction`), condenses ONLY the current checkpoint turns into a cumulative checkpoint summary (`1.0 -> 2.0 -> ... -> N.0`, avoiding summary-of-a-summary degradation), injects the cumulative chain, and AUTOMATICALLY RESUMES your tool execution seamlessly while every file and progress record on disk stays intact.',
         ]
       : [
           '- Persistent files and progress records on disk survive across turns and manual compactions (`Checkpoint 1.0 -> 2.0 -> ... -> N.0`).',

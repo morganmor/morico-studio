@@ -3,13 +3,15 @@ import { open as openFileAsync, stat as statAsync } from 'node:fs/promises';
 import path from 'node:path';
 import type { HarnessToolResult, AgentToolContext } from './shared.js';
 import { str, num, truncateOutput, resolveWithPermission, requireWorkspace, isLoopbackUrl } from './shared.js';
-import { getActiveWorkspace, isInsideRoot } from '../workspace.js';
+import { getActiveWorkspace } from '../workspace.js';
 import { toolByName } from './registry.js';
 import { requestApproval } from '../permissions.js';
 import { formatRunOutcome, runShellCommand } from '../exec.js';
 import { auditToolCall } from '../audit.js';
+import { detectDangerousCommand, isDangerousShellCommand } from './dangerousCommands.js';
 
-const GIT_ALWAYS_ASK = new Set(['clone', 'push', 'reset', 'clean', 'rebase']);
+export { detectDangerousCommand, isDangerousShellCommand };
+
 const GIT_REMOTE_SUBCOMMANDS = new Set(['clone', 'fetch', 'pull', 'push', 'ls-remote', 'submodule']);
 
 const WEB_DOWNLOAD_BINARIES = new Set([
@@ -274,43 +276,12 @@ export function sneakyWebRefusal(commandLine: string): string {
 }
 
 
-export function isDestructiveShellCommand(commandLine: string, workspaceRoot?: string): boolean {
-  const flat = commandLine.replace(/[\r\n]+/g, ' ');
-  if (
-    /\brm\b[^;|&]*(?:\s-(?:[a-z]*r[a-z]*f|[a-z]*f[a-z]*r)|--recursive\b[^;|&]*--force\b|--force\b[^;|&]*--recursive\b)/i.test(flat) ||
-    /\b(?:del|erase)\b[^;|&]*\s\/[sq]/i.test(flat) ||
-    /\b(?:rmdir|rd)\b[^;|&]*\s\/s/i.test(flat) ||
-    /\bRemove-Item\b[^;|&]*-(?:Recurse|Force)\b/i.test(flat) ||
-    /\bgit\s+clean\b[^;|&]*\s-[a-z]*f/i.test(flat) ||
-    /\bgit\s+reset\s+--hard\b/i.test(flat) ||
-    /\bgit\s+push\b[^;|&]*(?:\s--force(?:-with-lease)?\b|\s-[a-z]*f\b)/i.test(flat) ||
-    /\b(?:mkfs|diskpart|dd\s+if=|format\s+[a-z]:)\b/i.test(flat) ||
-    /\bchmod\s+-R\s+777\b/i.test(flat) ||
-    /\b(?:DROP\s+(?:TABLE|DATABASE|SCHEMA)|TRUNCATE\s+TABLE)\b/i.test(flat)
-  ) {
-    return true;
-  }
-
-  if (workspaceRoot) {
-    const tokens = tokenizeSegment(flat);
-    for (const raw of tokens) {
-      const token = stripQuotes(raw);
-      if (!token || token.startsWith('-') || /^https?:\/\//i.test(token)) continue;
-      if (/^\/[a-z]$/i.test(token)) continue; // Windows cmd switches (/c, /s, /q)
-      const looksOutsideRef =
-        /^[A-Za-z]:[\\/]/.test(token) ||
-        /^\\\\/.test(token) ||
-        /^~[\\/]/.test(token) ||
-        /\.\.[\\/]/.test(token) ||
-        /^\/(?:etc|var|usr|home|root|opt|mnt|Users|Windows|Program\s*Files)\b/i.test(token);
-      if (!looksOutsideRef) continue;
-      const candidate = token.startsWith('~/') || token.startsWith('~\\')
-        ? path.resolve(path.join(workspaceRoot, '..', token.slice(2)))
-        : path.resolve(workspaceRoot, token);
-      if (!isInsideRoot(candidate, workspaceRoot)) return true;
-    }
-  }
-  return false;
+export function isDestructiveShellCommand(
+  commandLine: string,
+  workspaceRoot?: string,
+  initialCwd?: string,
+): boolean {
+  return isDangerousShellCommand(commandLine, workspaceRoot, initialCwd);
 }
 
 export async function approveCommand(
@@ -323,7 +294,7 @@ export async function approveCommand(
   const mode = ctx.terminalMode ?? 'auto';
   if (mode === 'off') return false;
   const root = getActiveWorkspace(ctx.sessionId)?.path ?? cwdAbsolute;
-  const mustAsk = alwaysAsk || isDestructiveShellCommand(commandLine, root);
+  const mustAsk = alwaysAsk || isDangerousShellCommand(commandLine, root, cwdAbsolute);
   if (mode === 'auto' && !mustAsk) return true;
   const decision = await requestApproval(
     { tool, paths: [cwdAbsolute], root, intent: 'exec', command: commandLine },
@@ -520,14 +491,7 @@ export async function gitTool(args: Record<string, unknown>, ctx: AgentToolConte
   }
 
   const commandLine = ['git', subcommand, ...rawArgs].join(' ');
-  const destructiveGit =
-    GIT_ALWAYS_ASK.has(subcommand) ||
-    (subcommand === 'branch' && (rawArgs.includes('-D') || (rawArgs.includes('--delete') && rawArgs.includes('--force')))) ||
-    (subcommand === 'checkout' && (rawArgs.includes('--') || rawArgs.includes('-f') || rawArgs.includes('--force'))) ||
-    (subcommand === 'restore' && !rawArgs.includes('--staged')) ||
-    (subcommand === 'stash' && rawArgs.some((a) => a === 'drop' || a === 'clear'));
-
-  const approved = await approveCommand('git', commandLine, cwd.absolute, destructiveGit, ctx);
+  const approved = await approveCommand('git', commandLine, cwd.absolute, false, ctx);
   if (!approved) {
     return { ok: false, isError: true, text: `The user did not approve "git ${subcommand}".` };
   }

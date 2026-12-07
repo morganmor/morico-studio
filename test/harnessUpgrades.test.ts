@@ -37,8 +37,7 @@ test('Req 1: system prompt injects compaction-runtime awareness from Checkpoint 
   const runtimeCp1 = injectionsCp1.find((entry) => entry.id === 'compaction-runtime');
   assert.ok(runtimeCp1, 'compaction-runtime injection must be present from Checkpoint 1.0');
   assert.match(runtimeCp1.content, /ACTIVE CHECKPOINT 1\.0/);
-  assert.match(runtimeCp1.content, /128,000 tokens/);
-  assert.match(runtimeCp1.content, /115,200 tokens/);
+  assert.doesNotMatch(runtimeCp1.content, /128,000|115,200|Effective context window|trigger:/i);
   assert.match(runtimeCp1.content, /Automatic context compaction is ENABLED/);
   assert.match(runtimeCp1.content, /STRICTLY FORBIDDEN from reducing scope/);
 
@@ -59,7 +58,7 @@ test('Req 1: system prompt injects compaction-runtime awareness from Checkpoint 
   const runtimeCp2 = injectionsCp2.find((entry) => entry.id === 'compaction-runtime');
   assert.ok(runtimeCp2);
   assert.match(runtimeCp2.content, /ACTIVE CHECKPOINT 2\.0/);
-  assert.match(runtimeCp2.content, /90,000 active tokens/);
+  assert.doesNotMatch(runtimeCp2.content, /90,000|128,000|Effective context window|trigger:/i);
 
   const cpInj = buildCompactionSystemInjection({
     summary: 'Summary 1',

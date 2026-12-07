@@ -294,15 +294,6 @@ export function Composer({
   const { text: bannerText, done: bannerDone } = useTypewriterStatus(bannerFull, 10_000);
   const updateSettings = useStore((state) => state.updateSettings);
   const showNotice = useStore((state) => state.showNotice);
-  const enabledToolCount = useMemo(() => {
-    let count = 0;
-    if (settings.webAccess) count += 1;
-    if (settings.structuredOutputs) count += 1;
-    if (settings.useMcp) count += 1;
-    if (settings.fetchWeb && settings.webAccess) count += 1;
-    if (terminalMode !== 'off') count += 1;
-    return count;
-  }, [settings.webAccess, settings.structuredOutputs, settings.useMcp, settings.fetchWeb, terminalMode]);
   const agentWorkspace = useStore((state) =>
     state.agentWorkspaces.find((workspace) => workspace.id === state.activeAgentWorkspaceId),
   );
@@ -895,59 +886,6 @@ export function Composer({
               onToggle={() => updateSettings({ agentMode: !settings.agentMode })}
             />
 
-            {settings.agentMode ? (
-              <Tip
-                label={
-                  isOpenFree
-                    ? 'Harness OPENFREE — silent supervision. Click to switch to STRICT mode'
-                    : 'Harness STRICT — advisory supervision, never blocks a mutation. Click to switch to OPENFREE mode'
-                }
-              >
-                <button
-                  type="button"
-                  className={cx('ib', isOpenFree && 'on')}
-                  disabled={!activeChatId || harnessBusy}
-                  aria-pressed={isOpenFree}
-                  aria-label={isOpenFree ? 'Harness openfree — click for strict mode' : 'Harness strict — click for openfree mode'}
-                  onClick={() => void toggleHarnessPolicy()}
-                  style={{
-                    position: 'relative',
-                    ...(isOpenFree
-                      ? { color: 'rgb(var(--c-accent))', borderColor: 'rgb(var(--c-accent) / 0.45)' }
-                      : {}),
-                  }}
-                >
-                  <ShieldCheck className="ic" aria-hidden="true" />
-                </button>
-              </Tip>
-            ) : null}
-
-            {settings.agentMode ? (
-              <Tip
-                label={
-                  isReadOnlyMode
-                    ? 'READ-ONLY active — all tools except read_file are revoked live on the server. Click to restore write/edit'
-                    : 'Write/Edit active — click anytime (even mid-generation) to lock server to read_file only'
-                }
-              >
-                <button
-                  type="button"
-                  className={cx('pill', isReadOnlyMode && 'readonly')}
-                  disabled={!activeChatId || readOnlyBusy}
-                  aria-pressed={isReadOnlyMode}
-                  aria-label={isReadOnlyMode ? 'Read-only mode active — click to restore write/edit' : 'Switch to read-only mode (read_file only)'}
-                  onClick={() => void toggleReadOnlyMode()}
-                >
-                  {isReadOnlyMode ? (
-                    <Lock className="ic" aria-hidden="true" />
-                  ) : (
-                    <LockOpen className="ic" aria-hidden="true" />
-                  )}
-                  <span>{isReadOnlyMode ? 'Read-only' : 'Write'}</span>
-                </button>
-              </Tip>
-            ) : null}
-
             {}
             <div style={{ position: 'relative', display: 'flex', alignItems: 'center', gap: 6 }} data-plus-popover>
               <button
@@ -1003,6 +941,58 @@ export function Composer({
               </Popover>
             </div>
 
+            {settings.agentMode ? (
+              <Tip
+                label={
+                  isOpenFree
+                    ? 'Harness OPENFREE — silent supervision. Click to switch to STRICT mode'
+                    : 'Harness STRICT — advisory supervision, never blocks a mutation. Click to switch to OPENFREE mode'
+                }
+              >
+                <button
+                  type="button"
+                  className={cx('ib', isOpenFree && 'on')}
+                  disabled={!activeChatId || harnessBusy}
+                  aria-pressed={isOpenFree}
+                  aria-label={isOpenFree ? 'Harness openfree — click for strict mode' : 'Harness strict — click for openfree mode'}
+                  onClick={() => void toggleHarnessPolicy()}
+                  style={{
+                    position: 'relative',
+                    ...(isOpenFree
+                      ? { color: 'rgb(var(--c-accent))', borderColor: 'rgb(var(--c-accent) / 0.45)' }
+                      : {}),
+                  }}
+                >
+                  <ShieldCheck className="ic" aria-hidden="true" />
+                </button>
+              </Tip>
+            ) : null}
+
+            {settings.agentMode ? (
+              <Tip
+                label={
+                  isReadOnlyMode
+                    ? 'READ-ONLY active — all tools except read_file are revoked live on the server. Click to restore write/edit'
+                    : 'Write/Edit active — click anytime (even mid-generation) to lock server to read_file only'
+                }
+              >
+                <button
+                  type="button"
+                  className={cx('ib', isReadOnlyMode && 'readonly')}
+                  disabled={!activeChatId || readOnlyBusy}
+                  aria-pressed={isReadOnlyMode}
+                  aria-label={isReadOnlyMode ? 'Read-only mode active — click to restore write/edit' : 'Switch to read-only mode (read_file only)'}
+                  onClick={() => void toggleReadOnlyMode()}
+                >
+                  {isReadOnlyMode ? (
+                    <Lock className="ic" aria-hidden="true" />
+                  ) : (
+                    <LockOpen className="ic" aria-hidden="true" />
+                  )}
+                </button>
+              </Tip>
+            ) : null}
+
 
             {}
             <div style={{ position: 'relative' }} data-tools-popover>
@@ -1013,11 +1003,10 @@ export function Composer({
                 aria-expanded={toolsOpen}
                 aria-haspopup="true"
                 aria-label="Tools"
-                className={cx('pill', toolsOpen && 'on')}
+                className={cx('composer-flat-btn tools', toolsOpen && 'on')}
               >
                 <Plug className="ic" aria-hidden="true" />
                 <span>Tools</span>
-                {enabledToolCount > 0 ? <span className="tcount">{enabledToolCount}</span> : null}
               </button>
 
               <Popover
@@ -1088,7 +1077,7 @@ export function Composer({
                           ? 'run/git tools hidden from the agent'
                           : terminalMode === 'ask'
                             ? 'every command asks you first'
-                            : 'commands run silently · git push/clone still ask'}
+                            : 'safe commands run automatically · dangerous commands ask you first'}
                       </p>
                     <ToolRow
                       icon={ShieldCheck}
@@ -1294,7 +1283,7 @@ function ModelEffortPicker() {
         aria-expanded={panel !== null}
         aria-haspopup="menu"
         aria-label="Model and reasoning effort"
-        className={cx('pill model', panel && 'on')}
+        className={cx('composer-flat-btn model', panel && 'on')}
       >
         <span className="mn" style={{ maxWidth: 140, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: 'rgb(var(--c-ink))' }}>
           {isPhone ? ((model ?? '').split('/').pop() || 'No model') : (model || 'No model')}
