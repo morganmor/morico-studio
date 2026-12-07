@@ -1,16 +1,18 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   Check,
+  Download,
   ListTodo,
   Loader2,
   Pencil,
   Plus,
   Sparkles,
   Trash2,
+  Upload,
   X,
 } from './icons';
 
-import { createTodoApi, deleteTodoApi, fetchTodos, patchTodoApi } from '../lib/api';
+import { createTodoApi, deleteTodoApi, downloadJson, exportTodosApi, fetchTodos, importTodosApi, patchTodoApi } from '../lib/api';
 import type { Todo } from '../types';
 import { useStore } from '../store/useStore';
 import { cx } from './ui';
@@ -46,11 +48,33 @@ export function TodoPanel({ open, onClose }: TodoPanelProps) {
   const [filter, setFilter] = useState<FilterMode>('all');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const rootRef = useRef<HTMLElement>(null);
+  const importInputRef = useRef<HTMLInputElement>(null);
 
   const sessionId = conversation?.id;
   // Swept todos (end-of-turn cleanup) stay in todos.json but leave the panel.
   const allTodos = conversation?.todos ?? [];
   const todos = allTodos.filter((todo) => !todo.sweptAt);
+
+  const handleExportTodos = async () => {
+    if (!sessionId) return;
+    try {
+      const bundle = await exportTodosApi(sessionId);
+      downloadJson(`todos-${sessionId}.json`, bundle);
+    } catch (cause) {
+      showNotice('todo.updateFailed', undefined, cause instanceof Error ? { detail: cause.message } : undefined);
+    }
+  };
+
+  const handleImportTodos = async (file: File) => {
+    if (!sessionId) return;
+    try {
+      const parsed = JSON.parse(await file.text()) as unknown;
+      const next = await importTodosApi(sessionId, parsed, 'merge');
+      setConversationTodos(sessionId, next);
+    } catch (cause) {
+      showNotice('todo.addFailed', undefined, cause instanceof Error ? { detail: cause.message } : undefined);
+    }
+  };
 
   useEffect(() => {
     if (!open || !sessionId) return;
@@ -205,7 +229,7 @@ export function TodoPanel({ open, onClose }: TodoPanelProps) {
         animation: 'mIn .25s var(--ease)',
       }}
     >
-      <header style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '14px 16px 0' }}>
+      <header style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '14px 16px 0' }}>
         <ListTodo className="ic" style={{ width: 20, height: 20, color: 'rgb(var(--c-accent))' }} aria-hidden="true" />
         <div style={{ minWidth: 0, flex: 1 }}>
           <h2 style={{ margin: 0, fontSize: 15, fontWeight: 600, lineHeight: 1.2, color: 'rgb(var(--c-ink))' }}>Todos</h2>
@@ -218,6 +242,27 @@ export function TodoPanel({ open, onClose }: TodoPanelProps) {
           </div>
         </div>
         {loading ? <Loader2 className="ic spin" style={{ color: 'var(--faint)' }} aria-hidden="true" /> : null}
+        {sessionId ? (
+          <>
+            <button type="button" className="ib sm" title="Import todos.json" aria-label="Import todos" onClick={() => importInputRef.current?.click()}>
+              <Upload className="ic" aria-hidden="true" />
+            </button>
+            <button type="button" className="ib sm" title="Export todos.json" aria-label="Export todos" onClick={() => void handleExportTodos()}>
+              <Download className="ic" aria-hidden="true" />
+            </button>
+            <input
+              ref={importInputRef}
+              type="file"
+              accept="application/json,.json"
+              hidden
+              onChange={(event) => {
+                const file = event.target.files?.[0];
+                event.target.value = '';
+                if (file) void handleImportTodos(file);
+              }}
+            />
+          </>
+        ) : null}
         <button type="button" className="ib" aria-label="Close todos panel" onClick={onClose}>
           <X className="ic" aria-hidden="true" />
         </button>

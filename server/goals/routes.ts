@@ -1,7 +1,7 @@
-import { Router } from 'express';
+import { Router, type Request, type Response } from 'express';
 
 import { asyncRoute, HttpError } from '../http.js';
-import { createGoal, deleteGoal, listGoals, updateGoal } from './store.js';
+import { createGoal, deleteGoal, exportGoalsBundle, importGoals, listGoals, updateGoal } from './store.js';
 
 
 export function goalsRouter(): Router {
@@ -13,14 +13,31 @@ export function goalsRouter(): Router {
     return session;
   }
 
-  router.get('/', (req, res) => {
+  router.get('/', (req: Request, res: Response) => {
     const session = requireSession(req.query.session);
     res.json({ goals: listGoals(session) });
   });
 
+  router.get('/export', (req: Request, res: Response) => {
+    const session = requireSession(req.query.session);
+    res.json(exportGoalsBundle(session));
+  });
+
+  router.post(
+    '/import',
+    asyncRoute(async (req: Request, res: Response) => {
+      const body = req.body as { session?: unknown; payload?: unknown; goals?: unknown; mode?: unknown };
+      const session = requireSession(body?.session);
+      const mode = body?.mode === 'merge' ? 'merge' : 'replace';
+      const source = body?.payload !== undefined ? body.payload : body?.goals !== undefined ? body.goals : body;
+      const goals = importGoals(session, source, mode);
+      res.json({ ok: true, goals });
+    }),
+  );
+
   router.post(
     '/',
-    asyncRoute(async (req, res) => {
+    asyncRoute(async (req: Request, res: Response) => {
       const body = req.body as { session?: unknown; title?: unknown; plan?: unknown; todos?: unknown };
       const session = requireSession(body?.session);
       try {
@@ -33,11 +50,11 @@ export function goalsRouter(): Router {
 
   router.patch(
     '/:goalId',
-    asyncRoute(async (req, res) => {
+    asyncRoute(async (req: Request, res: Response) => {
       const body = req.body as Record<string, unknown>;
       const session = requireSession(body?.session);
       try {
-        res.json({ goal: updateGoal(session, req.params.goalId, body) });
+        res.json({ goal: updateGoal(session, String(req.params.goalId ?? ''), body) });
       } catch (error) {
         throw new HttpError(404, error instanceof Error ? error.message : 'Unknown goal.');
       }
@@ -46,9 +63,9 @@ export function goalsRouter(): Router {
 
   router.delete(
     '/:goalId',
-    (req, res) => {
+    (req: Request, res: Response) => {
       const session = requireSession(req.query.session);
-      if (!deleteGoal(session, req.params.goalId)) {
+      if (!deleteGoal(session, String(req.params.goalId ?? ''))) {
         throw new HttpError(404, 'Unknown goal.');
       }
       res.status(204).end();

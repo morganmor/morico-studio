@@ -444,9 +444,20 @@ function sanitizeCompaction(value: unknown): ConversationCompaction | undefined 
             ...(typeof entry.sourceTokens === 'number' && entry.sourceTokens > 0
               ? { sourceTokens: entry.sourceTokens }
               : {}),
+            ...(typeof entry.injected === 'boolean' ? { injected: entry.injected } : {}),
+            ...(Array.isArray(entry.excludedSections)
+              ? {
+                  excludedSections: entry.excludedSections.filter(
+                    (sec): sec is string => typeof sec === 'string' && sec.trim().length > 0,
+                  ),
+                }
+              : {}),
           },
         ];
       })
+    : undefined;
+  const excludedSections = Array.isArray(raw.excludedSections)
+    ? raw.excludedSections.filter((sec): sec is string => typeof sec === 'string' && sec.trim().length > 0)
     : undefined;
   return {
     summary,
@@ -456,6 +467,7 @@ function sanitizeCompaction(value: unknown): ConversationCompaction | undefined 
     trigger,
     createdAt: asNumber(raw.createdAt, Date.now()),
     ...(checkpoints && checkpoints.length > 0 ? { checkpoints } : {}),
+    ...(excludedSections && excludedSections.length > 0 ? { excludedSections } : {}),
   };
 }
 

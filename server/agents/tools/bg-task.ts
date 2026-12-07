@@ -7,6 +7,7 @@ import { runShellCommand, spawnBackgroundShell, type RunOutcome } from '../exec.
 import type { SandboxOptions } from '../sandbox.js';
 import { killProcessTree } from '../processTree.js';
 import { auditToolCall } from '../audit.js';
+import { beginTerminalTreeFreeze, endTerminalTreeFreeze } from '../treeIndex.js';
 import { isSneakyWebCommand, sneakyWebRefusal, commandTouchesWebScripts, approveCommand } from './terminal.js';
 
 /**
@@ -228,6 +229,7 @@ export async function runTrackedCommand(
     cwdLabel: options.cwdLabel,
     sessionId: options.sessionId,
   });
+  beginTerminalTreeFreeze();
   try {
     return await runShellCommand(commandLine, {
       cwd: options.cwd,
@@ -238,6 +240,7 @@ export async function runTrackedCommand(
     });
   } finally {
     tracker.finish();
+    endTerminalTreeFreeze();
   }
 }
 
@@ -297,7 +300,7 @@ export async function taskStartTool(args: Record<string, unknown>, ctx: AgentToo
     return { ok: false, isError: true, text: `cwd "${resolved.relative}" is not a directory.` };
   }
 
-  if (ctx.webAccess === false && commandTouchesWebScripts(rawCommand, resolved.absolute)) {
+  if (ctx.webAccess === false && (await commandTouchesWebScripts(rawCommand, resolved.absolute))) {
     return { ok: false, isError: true, errorCode: 'web_access_off', text: sneakyWebRefusal(rawCommand) };
   }
 
@@ -439,7 +442,7 @@ export function listBgTasks(
       if (!sessionId || task.sessionId === sessionId) return true;
       return includeOtherRunning && !task.exited;
     })
-    .sort((a, b) => a.startedAt - b.startedAt)
+    .sort((a, b) => b.startedAt - a.startedAt || b.id.localeCompare(a.id, undefined, { numeric: true }))
     .map((task) => ({
       id: task.id,
       kind: task.kind,

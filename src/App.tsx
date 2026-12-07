@@ -7,6 +7,7 @@ import { CheckpointRail } from './components/CheckpointRail';
 import { Composer } from './components/Composer';
 import { AddonWidgetHost } from './components/AddonWidgetHost';
 import { AddonNotificationHost } from './components/AddonNotificationHost';
+import { CompactionPanel } from './components/CompactionPanel';
 import { GoalsPanel } from './components/GoalsPanel';
 import { TodoPanel } from './components/TodoPanel';
 import { Sidebar } from './components/Sidebar';
@@ -487,7 +488,9 @@ export default function App() {
 
   const handleEditTurn = useCallback((turnId: string, content: string) => {
     const conversation = useStore.getState().activeConversation();
-    if (conversation) useStore.getState().updateTurn(conversation.id, turnId, { content });
+    if (conversation) {
+      useStore.getState().updateTurn(conversation.id, turnId, { content }, { syncNow: true });
+    }
   }, []);
   const handleBranchTurn = useCallback((turnId: string) => {
     const conversation = useStore.getState().activeConversation();
@@ -507,6 +510,18 @@ export default function App() {
   const [navOpen, setNavOpen] = useState(false);
   const [goalsOpen, setGoalsOpen] = useState(false);
   const [todosOpen, setTodosOpen] = useState(false);
+  const [compactionOpen, setCompactionOpen] = useState(false);
+
+  useEffect(() => {
+    const onOpenCompaction = () => setCompactionOpen(true);
+    const onToggleCompaction = () => setCompactionOpen((value) => !value);
+    window.addEventListener('moriko:open-compaction-panel', onOpenCompaction);
+    window.addEventListener('moriko:toggle-compaction-panel', onToggleCompaction);
+    return () => {
+      window.removeEventListener('moriko:open-compaction-panel', onOpenCompaction);
+      window.removeEventListener('moriko:toggle-compaction-panel', onToggleCompaction);
+    };
+  }, []);
 
   
   const [turnNavigation, setTurnNavigation] = useState<ThreadNavigation | null>(null);
@@ -1045,6 +1060,8 @@ export default function App() {
             onPickWorkspace={handlePickWorkspace}
             workspaceLabel={workspaceLabel}
             onOpenNav={() => setNavOpen(true)}
+            onToggleCompactionPanel={() => setCompactionOpen((value) => !value)}
+            compactionPanelOpen={compactionOpen}
             onShare={() => {
               if (!activeConversation) {
                 showNotice('share.nothing');
@@ -1124,6 +1141,8 @@ export default function App() {
                 onToggleGoals={() => setGoalsOpen((value) => !value)}
                 goalsOpen={goalsOpen}
                 onToggleTodos={() => setTodosOpen((value) => !value)}
+                onToggleCompaction={() => setCompactionOpen((value) => !value)}
+                compactionOpen={compactionOpen}
                 onSteer={handleSteer}
                 onSendReminder={handleSendReminder}
                 onNavigateFirstTurn={() => turnNavigation?.toFirstTurn()}
@@ -1246,6 +1265,15 @@ export default function App() {
       {todosOpen ? (
         <Suspense fallback={null}>
           <TodoPanel open onClose={() => setTodosOpen(false)} />
+        </Suspense>
+      ) : null}
+      {compactionOpen ? (
+        <Suspense fallback={null}>
+          <CompactionPanel
+            open
+            onClose={() => setCompactionOpen(false)}
+            onCompactNow={(focus) => void compactNow(focus)}
+          />
         </Suspense>
       ) : null}
       {pendingConfirmDelete ? (

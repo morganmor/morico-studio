@@ -1,0 +1,314 @@
+import { mkdirSync, readFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import path from 'node:path';
+
+import { atomicWriteJsonAsync } from '../atomicWrite.js';
+import { chatDirFor } from '../conversationStore.js';
+import { detachedTodosDir } from '../paths.js';
+import { cleanText, safeSession } from '../textUtil.js';
+
+export type TodoPriority = 'low' | 'medium' | 'high';
+export type TodoState = 'pending' | 'in_progress' | 'completed';
+
+export interface Todo {
+  id: string;
+  text: string;
+  state: TodoState;
+  done: boolean;
+  activeForm?: string;
+  priority: TodoPriority;
+  notes?: string;
+  createdAt: number;
+  updatedAt: number;
+  sweptAt?: number;
+}
+
+const MAX_TEXT = 300;
+const MAX_NOTES = 2_000;
+const MAX_ACTIVE_FORM = 200;
+const MAX_TODOS = 200;
+
+const store = new Map<string, Todo[]>();
+
+function todosFileFor(sessionId: string): string {
+  const chatDir = chatDirFor(sessionId);
+  if (chatDir) return path.join(chatDir, 'todos.json');
+  return path.join(detachedTodosDir, `${safeSession(sessionId)}.json`);
+}
+
+function normalizePriority(value: unknown): TodoPriority {
+  if (value === 'low' || value === 'medium' || value === 'high') return value;
+  return 'medium';
+}
+
+function isState(value: unknown): value is TodoState {
+  return value === 'pending' || value === 'in_progress' || value === 'completed';
+}
+
+function normalizeTodo(value: unknown): Todo | null {
+  const raw = value as Partial<Todo> | null;
+  if (!raw || typeof raw.id !== 'string' || typeof raw.text !== 'string') return null;
+  const state: TodoState = isState(raw.state) ? raw.state : raw.done === true ? 'completed' : 'pending';
+  const activeForm = cleanText(raw.activeForm, MAX_ACTIVE_FORM);
+  const notes = cleanText(raw.notes, MAX_NOTES);
+  const todo: Todo = {
+    id: raw.id,
+    text: raw.text,
+    state,
+    done: state === 'completed',
+    priority: normalizePriority(raw.priority),
+    createdAt: typeof raw.createdAt === 'number' ? raw.createdAt : Date.now(),
+    updatedAt: typeof raw.updatedAt === 'number' ? raw.updatedAt : Date.now(),
+  };
+  if (activeForm) todo.activeForm = activeForm;
+  if (notes) todo.notes = notes;
+  if (typeof raw.sweptAt === 'number') todo.sweptAt = raw.sweptAt;
+  return todo;
+}
+
+function loadSession(sessionId: string): Todo[] {
+  const cached = store.get(sessionId);
+  if (cached) return cached;
+  const todos: Todo[] = [];
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(todosFileFor(sessionId), 'utf8'));
+    if (Array.isArray(parsed)) {
+      for (const entry of parsed) {
+        const todo = normalizeTodo(entry);
+        if (todo) todos.push(todo);
+      }
+    }
+  } catch {
+  }
+  store.set(sessionId, todos);
+  return todos;
+}
+
+function persistSession(sessionId: string): void {
+  try {
+    const file = todosFileFor(sessionId);
+    mkdirSync(path.dirname(file), { recursive: true });
+    const snapshot = [...(store.get(sessionId) ?? [])];
+    void atomicWriteJsonAsync(file, snapshot).catch(() => undefined);
+  } catch {
+  }
+}
+
+export function exportTodosBundle(sessionId: string): {
+  kind: 'moriko-todos-export';
+  version: 1;
+  exportedAt: string;
+  sourceSessionId: string;
+  todos: Todo[];
+} {
+  return {
+    kind: 'moriko-todos-export',
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    sourceSessionId: sessionId,
+    todos: listTodos(sessionId),
+  };
+}
+
+export function importTodos(
+  sessionId: string,
+  payload: unknown,
+  mode: 'replace' | 'merge' = 'replace',
+): Todo[] {
+  const rawList = Array.isArray(payload)
+    ? payload
+    : payload && typeof payload === 'object' && Array.isArray((payload as { todos?: unknown }).todos)
+      ? ((payload as { todos: unknown[] }).todos)
+      : [];
+  const incoming: Todo[] = [];
+  for (const item of rawList) {
+    const normalized = normalizeTodo({
+      ...(item && typeof item === 'object' ? (item as Record<string, unknown>) : {}),
+      id:
+        item && typeof item === 'object' && typeof (item as { id?: unknown }).id === 'string' && (item as { id: string }).id
+          ? (item as { id: string }).id
+          : randomUUID().slice(0, 8),
+    });
+    if (normalized) incoming.push(normalized);
+  }
+  const existing = mode === 'merge' ? loadSession(sessionId) : [];
+  const byId = new Map<string, Todo>();
+  for (const t of existing) byId.set(t.id, t);
+  for (const t of incoming) byId.set(t.id, t);
+  const merged = [...byId.values()].slice(0, MAX_TODOS);
+  store.set(sessionId, merged);
+  persistSession(sessionId);
+  return listTodos(sessionId);
+}
+
+const PRIORITY_ORDER: Record<TodoPriority, number> = { high: 0, medium: 1, low: 2 };
+const STATE_ORDER: Record<TodoState, number> = { in_progress: 0, pending: 1, completed: 2 };
+
+export function listTodos(sessionId: string): Todo[] {
+  const todos = [...loadSession(sessionId)];
+  todos.sort((a, b) => {
+    const sd = STATE_ORDER[a.state] - STATE_ORDER[b.state];
+    if (sd !== 0) return sd;
+    const pd = PRIORITY_ORDER[a.priority] - PRIORITY_ORDER[b.priority];
+    if (pd !== 0) return pd;
+    return a.createdAt - b.createdAt;
+  });
+  return todos;
+}
+
+export function createTodo(
+  sessionId: string,
+  input: { text?: unknown; priority?: unknown; notes?: unknown; activeForm?: unknown },
+): Todo {
+  const todos = loadSession(sessionId);
+  if (todos.length >= MAX_TODOS) {
+    throw new Error(`This session already has ${MAX_TODOS} todos — finish or delete some first.`);
+  }
+  const text = cleanText(input.text, MAX_TEXT);
+  if (!text) throw new Error('A todo needs non-empty "text".');
+  const now = Date.now();
+  const todo: Todo = {
+    id: randomUUID().slice(0, 8),
+    text,
+    // Todos begin life as the active work item: no pending → in_progress round-trip.
+    state: 'in_progress',
+    done: false,
+    priority: normalizePriority(input.priority),
+    createdAt: now,
+    updatedAt: now,
+  };
+  const activeForm = cleanText(input.activeForm, MAX_ACTIVE_FORM) || text;
+  if (activeForm) todo.activeForm = activeForm;
+  const notes = cleanText(input.notes, MAX_NOTES);
+  if (notes) todo.notes = notes;
+  store.set(sessionId, [...todos, todo]);
+  persistSession(sessionId);
+  return todo;
+}
+
+export interface TodoPatch {
+  text?: unknown;
+  state?: unknown;
+  done?: unknown;
+  activeForm?: unknown;
+  priority?: unknown;
+  notes?: unknown;
+}
+
+
+export function targetStateOf(todo: Todo, patch: TodoPatch): TodoState {
+  if (isState(patch.state)) return patch.state;
+  if (typeof patch.state === 'string' && patch.state.trim()) {
+    const raw = patch.state.trim().toLowerCase();
+    if (isState(raw)) return raw;
+    throw new Error('state must be "pending", "in_progress" or "completed".');
+  }
+  if (typeof patch.done === 'boolean') return patch.done ? 'completed' : 'pending';
+  return todo.state;
+}
+
+
+// Any state may move directly to any other state: pending → completed and
+// in_progress → completed are both one call, and several todos may be
+// in_progress at once (they are work items, not a single-focus lock).
+
+export function updateTodo(sessionId: string, todoId: string, patch: TodoPatch): Todo {
+  const todos = loadSession(sessionId);
+  const todo = todos.find((entry) => entry.id === todoId);
+  if (!todo) throw new Error(`Unknown todo id: ${todoId}`);
+
+  if (patch.text !== undefined) {
+    const text = cleanText(patch.text, MAX_TEXT);
+    if (!text) throw new Error('Todo text cannot be empty.');
+    todo.text = text;
+  }
+  if (patch.priority !== undefined) todo.priority = normalizePriority(patch.priority);
+  if (patch.notes !== undefined) {
+    const notes = cleanText(patch.notes, MAX_NOTES);
+    todo.notes = notes || undefined;
+  }
+
+  const next = targetStateOf(todo, patch);
+  const activeForm = cleanText(patch.activeForm, MAX_ACTIVE_FORM);
+
+  if (next !== todo.state) {
+    if (next === 'in_progress') {
+      todo.activeForm = activeForm || todo.text;
+    } else if (next === 'pending') {
+      if (activeForm) todo.activeForm = activeForm;
+      else delete todo.activeForm;
+    } else {
+      delete todo.activeForm;
+    }
+    todo.state = next;
+    todo.done = next === 'completed';
+  } else if (activeForm && next === 'in_progress') {
+    todo.activeForm = activeForm;
+  }
+
+  todo.updatedAt = Date.now();
+  persistSession(sessionId);
+  return todo;
+}
+
+
+export function sweepTodos(sessionId: string): { todos: Todo[]; swept: number } {
+  const todos = loadSession(sessionId);
+  if (todos.length === 0 || todos.some((todo) => todo.state !== 'completed')) {
+    return { todos: listTodos(sessionId), swept: 0 };
+  }
+  const now = Date.now();
+  for (const todo of todos) {
+    if (!todo.sweptAt) {
+      todo.sweptAt = now;
+      todo.updatedAt = now;
+    }
+  }
+  persistSession(sessionId);
+  return { todos: listTodos(sessionId), swept: todos.length };
+}
+
+// End-of-turn cleanup hook: completed todos never survive the turn that
+// finished them, so no todo_delete round-trip is ever needed.
+export function purgeCompletedTodos(sessionId: string): { todos: Todo[]; removed: number } {
+  const todos = loadSession(sessionId);
+  const remaining = todos.filter((todo) => todo.state !== 'completed');
+  const removed = todos.length - remaining.length;
+  if (removed > 0) {
+    store.set(sessionId, remaining);
+    persistSession(sessionId);
+  }
+  return { todos: listTodos(sessionId), removed };
+}
+
+export function deleteTodo(sessionId: string, todoId: string): boolean {
+  const todos = loadSession(sessionId);
+  const next = todos.filter((todo) => todo.id !== todoId);
+  if (next.length === todos.length) return false;
+  store.set(sessionId, next);
+  persistSession(sessionId);
+  return true;
+}
+
+const STATE_LABEL: Record<TodoState, string> = {
+  pending: ' ',
+  in_progress: '~',
+  completed: 'x',
+};
+
+
+export function renderTodosForContext(todos: Todo[]): string {
+  if (todos.length === 0) return '(no standalone todos)';
+  const open = todos.filter((todo) => todo.state !== 'completed');
+  const done = todos.filter((todo) => todo.state === 'completed');
+  const render = (todo: Todo) => {
+    const marker = STATE_LABEL[todo.state];
+    const live = todo.state === 'in_progress' && todo.activeForm ? ' — doing: ' + todo.activeForm : '';
+    const line = '- [' + marker + '] (' + todo.id + ') [' + todo.priority + '] ' + todo.text + live;
+    return todo.notes ? `${line}\n  notes: ${todo.notes}` : line;
+  };
+  const parts: string[] = [];
+  if (open.length) parts.push('Open:', ...open.map(render));
+  if (done.length) parts.push('Done:', ...done.map(render));
+  return parts.join('\n');
+}

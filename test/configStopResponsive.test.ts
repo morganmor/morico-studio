@@ -94,9 +94,11 @@ test('patchConversationConfig persists trust + updatedAt monotonically and coale
   ) as { folders: Record<string, string> };
   const folder = folderMap.folders['conv-cfg-burst'];
   assert.ok(folder);
-  const diskFile = path.join(pathsMod.conversationDir, folder, 'chat-data.json');
-  assert.ok(existsSync(diskFile));
-  const disk = JSON.parse(readFileSync(diskFile, 'utf8')) as {
+  const diskDataFile = path.join(pathsMod.conversationDir, folder, 'chat-data.json');
+  const diskHeaderFile = path.join(pathsMod.conversationDir, folder, 'chat-header.json');
+  assert.ok(existsSync(diskDataFile));
+  assert.ok(existsSync(diskHeaderFile));
+  const disk = JSON.parse(readFileSync(diskHeaderFile, 'utf8')) as {
     rev: number;
     updatedAt: number;
     settings: { systemInstruction: string };

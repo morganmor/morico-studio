@@ -1,12 +1,12 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync } from 'node:fs';
+import { open as openFileAsync } from 'node:fs/promises';
 import path from 'node:path';
 
-import { atomicWriteJson } from '../atomicWrite.js';
+import { atomicWriteJson, atomicWriteJsonAsync } from '../atomicWrite.js';
 import { jobsDir } from '../paths.js';
 import type { ToolImage } from './tools/index.js';
-
 
 
 const JOBS_DIR = jobsDir;
@@ -14,9 +14,6 @@ const JOBS_DIR = jobsDir;
 const MAX_RUNS_PER_SESSION = 10;
 
 const MAX_TOTAL_RUNS = 500;
-
-const MAX_STORED_TEXT_CHARS = 64_000;
-
 export type RunStatus = 'running' | 'completed' | 'errored' | 'aborted' | 'crashed';
 
 export interface CallRecord {
@@ -151,20 +148,138 @@ function currentRun(): RunContext | null {
   return runContext.getStore() ?? null;
 }
 
-class JobStore {
-  
-  private readonly records = new Map<string, JobRecord>();
+interface RunJournalCursor {
+  closeOffset: number;
+  callCount: number;
+}
 
+function serializeCanonicalJobRecord(record: JobRecord): string {
+  const ordered = {
+    id: record.id,
+    sessionId: record.sessionId,
+    providerId: record.providerId,
+    model: record.model,
+    agentMode: record.agentMode,
+    webAccess: record.webAccess,
+    status: record.status,
+    startedAt: record.startedAt,
+    endedAt: record.endedAt,
+    replaySeq: record.replaySeq,
+    calls: record.calls,
+  };
+  return `${JSON.stringify(ordered)}\n`;
+}
+
+class JobStore {
+  private readonly records = new Map<string, JobRecord>();
+  private readonly tailCursors = new Map<string, RunJournalCursor>();
+  private readonly appendQueues = new Map<string, Promise<void>>();
 
   private persist(record: JobRecord): void {
     try {
-      atomicWriteJson(recordFile(record.id), record);
+      const file = recordFile(record.id);
+      const ordered = {
+        id: record.id,
+        sessionId: record.sessionId,
+        providerId: record.providerId,
+        model: record.model,
+        agentMode: record.agentMode,
+        webAccess: record.webAccess,
+        status: record.status,
+        startedAt: record.startedAt,
+        endedAt: record.endedAt,
+        replaySeq: record.replaySeq,
+        calls: record.calls,
+      };
+      atomicWriteJson(file, ordered);
+      try {
+        const st = statSync(file);
+        if (st.size >= 3) {
+          this.tailCursors.set(record.id, {
+            closeOffset: st.size - 3,
+            callCount: record.calls.length,
+          });
+        }
+      } catch {
+      }
     } catch (error) {
       console.error('[journal] persist failed:', error);
     }
   }
 
-  
+  private persistFinalAsync(record: JobRecord): void {
+    const file = recordFile(record.id);
+    const snapshot = {
+      id: record.id,
+      sessionId: record.sessionId,
+      providerId: record.providerId,
+      model: record.model,
+      agentMode: record.agentMode,
+      webAccess: record.webAccess,
+      status: record.status,
+      startedAt: record.startedAt,
+      endedAt: record.endedAt,
+      replaySeq: record.replaySeq,
+      calls: [...record.calls],
+    };
+    const prev = this.appendQueues.get(record.id) ?? Promise.resolve();
+    const next = prev
+      .catch(() => undefined)
+      .then(async () => {
+        await atomicWriteJsonAsync(file, snapshot);
+      })
+      .finally(() => {
+        this.tailCursors.delete(record.id);
+        if (this.appendQueues.get(record.id) === next) {
+          this.appendQueues.delete(record.id);
+        }
+      });
+    this.appendQueues.set(record.id, next);
+  }
+
+  private appendCallIncremental(record: JobRecord, stored: CallRecord): void {
+    const file = recordFile(record.id);
+    const prev = this.appendQueues.get(record.id) ?? Promise.resolve();
+    const next = prev
+      .catch(() => undefined)
+      .then(async () => {
+        const cursor = this.tailCursors.get(record.id);
+        if (!cursor) {
+          const body = serializeCanonicalJobRecord(record);
+          await atomicWriteJsonAsync(file, JSON.parse(body));
+          try {
+            const st = statSync(file);
+            if (st.size >= 3) {
+              this.tailCursors.set(record.id, {
+                closeOffset: st.size - 3,
+                callCount: record.calls.length,
+              });
+            }
+          } catch {
+          }
+          return;
+        }
+        const prefix = cursor.callCount === 0 ? '' : ',';
+        const suffix = `${prefix}${JSON.stringify(stored)}]}\n`;
+        const buf = Buffer.from(suffix, 'utf8');
+        const fh = await openFileAsync(file, 'r+');
+        try {
+          await fh.write(buf, 0, buf.length, cursor.closeOffset);
+          await fh.truncate(cursor.closeOffset + buf.length);
+          this.tailCursors.set(record.id, {
+            closeOffset: cursor.closeOffset + buf.length - 3,
+            callCount: cursor.callCount + 1,
+          });
+        } finally {
+          await fh.close();
+        }
+      })
+      .catch(() => {
+        this.tailCursors.delete(record.id);
+      });
+    this.appendQueues.set(record.id, next);
+  }
+
   load(runId: string): JobRecord | null {
     const cached = this.records.get(runId);
     if (cached) return cached;
@@ -180,8 +295,6 @@ class JobStore {
     }
   }
 
-
-  
   start(input: {
     runId: string;
     sessionId: string | undefined;
@@ -209,25 +322,22 @@ class JobStore {
     this.sweep(input.sessionId);
   }
 
-  
   end(runId: string, outcome: 'completed' | 'error' | 'aborted'): void {
     const record = this.records.get(runIdSafe(runId));
     if (!record) return;
     record.status = outcome === 'error' ? 'errored' : outcome;
     record.endedAt = Date.now();
-    this.persist(record);
+    this.persistFinalAsync(record);
     this.records.delete(record.id);
   }
 
-
-  
   lookupReplay(wireName: string, argsKey: string): CallRecord | null {
     const ctx = currentRun();
     if (!ctx || !ctx.replay || !ctx.replayRunId) return null;
     if (!wireName.startsWith('agent__')) return null;
     return ctx.replay.get(hashKey(idempotencyKey(ctx.replayRunId, wireName, argsKey))) ?? null;
   }
-  
+
   recordCall(call: {
     callId: string | undefined;
     wireName: string;
@@ -247,16 +357,15 @@ class JobStore {
       argsKey: normalizeArgsKey(call.rawArgs),
       status: 'executed',
       ok: call.ok,
-      text: call.text.length > MAX_STORED_TEXT_CHARS ? call.text.slice(0, MAX_STORED_TEXT_CHARS) : call.text,
+      text: call.text,
       ...(call.diff ? { diff: call.diff } : {}),
       ...(call.images?.length ? { images: call.images } : {}),
       durationMs: call.durationMs,
     };
     record.calls.push(stored);
-    this.persist(record);
+    this.appendCallIncremental(record, stored);
     return stored.callId;
   }
-
 
   
   sweepCrashed(): RunSummary[] {

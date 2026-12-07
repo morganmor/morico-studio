@@ -1,6 +1,7 @@
 
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { resolveApiPort, resolveWebPort } from '../../dev.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -11,18 +12,27 @@ export interface ListeningPort {
 }
 
 
-const KNOWN: Record<number, string> = {
-  5588: 'Moriko web (Vite)',
-  5178: 'Moriko web (Vite, legacy)',
-  8791: 'Moriko proxy (legacy)',
-  8826: 'Moriko proxy (internal)',
-};
+export const PREFERRED_PORT = resolveWebPort();
 
+function getKnownPorts(): Record<number, string> {
+  const webPort = resolveWebPort();
+  const apiPort = resolveApiPort();
+  return {
+    5178: 'Moriko web (Vite, legacy)',
+    8791: 'Moriko proxy (legacy)',
+    8826: 'Moriko proxy (internal)',
+    [apiPort]: 'Moriko proxy (internal)',
+    [webPort]: 'Moriko web (Vite)',
+  };
+}
 
-const EXCLUDED = new Set([8826, 8791]);
-
-
-export const PREFERRED_PORT = 5588;
+function getExcludedPorts(): Set<number> {
+  const webPort = resolveWebPort();
+  const apiPort = resolveApiPort();
+  const excluded = new Set<number>([apiPort, 8791]);
+  excluded.delete(webPort);
+  return excluded;
+}
 
 async function listRaw(): Promise<{ port: number; pid?: number }[]> {
   const out: { port: number; pid?: number }[] = [];
@@ -54,20 +64,23 @@ async function listRaw(): Promise<{ port: number; pid?: number }[]> {
 
 export async function listListeningPorts(): Promise<ListeningPort[]> {
   const raw = await listRaw();
+  const known = getKnownPorts();
+  const excluded = getExcludedPorts();
+  const preferredPort = resolveWebPort();
   const byPort = new Map<number, ListeningPort>();
   for (const entry of raw) {
-    if (EXCLUDED.has(entry.port)) continue;
+    if (excluded.has(entry.port)) continue;
     if (byPort.has(entry.port)) continue;
     byPort.set(entry.port, {
       port: entry.port,
-      label: KNOWN[entry.port],
+      label: known[entry.port],
       pid: entry.pid,
     });
   }
   const list = [...byPort.values()];
   list.sort((a, b) => {
-    const ap = a.port === PREFERRED_PORT ? 0 : 1;
-    const bp = b.port === PREFERRED_PORT ? 0 : 1;
+    const ap = a.port === preferredPort ? 0 : 1;
+    const bp = b.port === preferredPort ? 0 : 1;
     return ap - bp || a.port - b.port;
   });
   return list;

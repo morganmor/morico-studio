@@ -1,13 +1,10 @@
-import { mkdirSync, readFileSync } from 'node:fs';
+import { closeSync, existsSync, ftruncateSync, mkdirSync, openSync, readFileSync, writeSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 
-import { atomicWriteJson } from '../atomicWrite.js';
 import { chatDirFor } from '../conversationStore.js';
 import { detachedTodosDir } from '../paths.js';
 import { cleanText, safeSession } from '../textUtil.js';
-
-
 
 export type TodoPriority = 'low' | 'medium' | 'high';
 export type TodoState = 'pending' | 'in_progress' | 'completed';
@@ -15,19 +12,27 @@ export type TodoState = 'pending' | 'in_progress' | 'completed';
 export interface Todo {
   id: string;
   text: string;
-  
   state: TodoState;
-  
   done: boolean;
-  
   activeForm?: string;
   priority: TodoPriority;
-  
   notes?: string;
   createdAt: number;
   updatedAt: number;
-  
   sweptAt?: number;
+}
+
+interface IncrementalSlot {
+  id: string;
+  json: string;
+  startOffset: number;
+  byteLength: number;
+}
+
+interface IncrementalFileLayout {
+  filePath: string;
+  slots: IncrementalSlot[];
+  closeOffset: number;
 }
 
 const MAX_TEXT = 300;
@@ -35,16 +40,14 @@ const MAX_NOTES = 2_000;
 const MAX_ACTIVE_FORM = 200;
 const MAX_TODOS = 200;
 
-
 const store = new Map<string, Todo[]>();
-
+const layouts = new Map<string, IncrementalFileLayout>();
 
 function todosFileFor(sessionId: string): string {
   const chatDir = chatDirFor(sessionId);
   if (chatDir) return path.join(chatDir, 'todos.json');
   return path.join(detachedTodosDir, `${safeSession(sessionId)}.json`);
 }
-
 
 function normalizePriority(value: unknown): TodoPriority {
   if (value === 'low' || value === 'medium' || value === 'high') return value;
@@ -54,7 +57,6 @@ function normalizePriority(value: unknown): TodoPriority {
 function isState(value: unknown): value is TodoState {
   return value === 'pending' || value === 'in_progress' || value === 'completed';
 }
-
 
 function normalizeTodo(value: unknown): Todo | null {
   const raw = value as Partial<Todo> | null;
@@ -77,17 +79,41 @@ function normalizeTodo(value: unknown): Todo | null {
   return todo;
 }
 
+function buildLayout(filePath: string, items: Todo[]): { layout: IncrementalFileLayout; encodedItems: string[] } {
+  const slots: IncrementalSlot[] = [];
+  const encodedItems: string[] = [];
+  let offset = 1; // right after opening '['
+  for (let i = 0; i < items.length; i += 1) {
+    if (i > 0) offset += 1; // comma
+    const json = JSON.stringify(items[i]);
+    const byteLength = Buffer.byteLength(json, 'utf8');
+    slots.push({ id: items[i].id, json, startOffset: offset, byteLength });
+    encodedItems.push(json);
+    offset += byteLength;
+  }
+  return {
+    layout: { filePath, slots, closeOffset: offset },
+    encodedItems,
+  };
+}
+
 function loadSession(sessionId: string): Todo[] {
   const cached = store.get(sessionId);
   if (cached) return cached;
   const todos: Todo[] = [];
+  const file = todosFileFor(sessionId);
   try {
-    const parsed: unknown = JSON.parse(readFileSync(todosFileFor(sessionId), 'utf8'));
+    const rawText = readFileSync(file, 'utf8');
+    const parsed: unknown = JSON.parse(rawText);
     if (Array.isArray(parsed)) {
       for (const entry of parsed) {
         const todo = normalizeTodo(entry);
         if (todo) todos.push(todo);
       }
+    }
+    const { layout, encodedItems } = buildLayout(file, todos);
+    if (rawText === `[${encodedItems.join(',')}]\n`) {
+      layouts.set(sessionId, layout);
     }
   } catch {
   }
@@ -99,9 +125,112 @@ function persistSession(sessionId: string): void {
   try {
     const file = todosFileFor(sessionId);
     mkdirSync(path.dirname(file), { recursive: true });
-    atomicWriteJson(file, store.get(sessionId) ?? []);
+    const current = store.get(sessionId) ?? [];
+    const prevLayout = layouts.get(sessionId);
+    const { layout: nextLayout, encodedItems } = buildLayout(file, current);
+
+    if (!prevLayout || prevLayout.filePath !== file || !existsSync(file)) {
+      const buf = Buffer.from(`[${encodedItems.join(',')}]\n`, 'utf8');
+      const fd = openSync(file, 'w');
+      try {
+        writeSync(fd, buf, 0, buf.length, 0);
+      } finally {
+        closeSync(fd);
+      }
+      layouts.set(sessionId, nextLayout);
+      return;
+    }
+
+    const prevSlots = prevLayout.slots;
+    const minLen = Math.min(prevSlots.length, nextLayout.slots.length);
+    let firstDiff = 0;
+    while (
+      firstDiff < minLen &&
+      prevSlots[firstDiff].json === nextLayout.slots[firstDiff].json &&
+      prevSlots[firstDiff].startOffset === nextLayout.slots[firstDiff].startOffset
+    ) {
+      firstDiff += 1;
+    }
+
+    if (firstDiff === prevSlots.length && firstDiff === nextLayout.slots.length) {
+      return;
+    }
+
+    let writeOffset: number;
+    let payloadStr: string;
+    if (firstDiff === nextLayout.slots.length) {
+      // Pure tail truncation (items from firstDiff..end were removed)
+      writeOffset = firstDiff === 0 ? 1 : prevSlots[firstDiff - 1].startOffset + prevSlots[firstDiff - 1].byteLength;
+      payloadStr = ']\n';
+    } else if (firstDiff === prevSlots.length) {
+      // Pure tail append (items from firstDiff..end were added)
+      writeOffset = prevLayout.closeOffset;
+      const prefixComma = firstDiff > 0 ? ',' : '';
+      payloadStr = `${prefixComma}${encodedItems.slice(firstDiff).join(',')}]\n`;
+    } else {
+      // Partial suffix update starting at firstDiff's exact byte offset
+      writeOffset = prevSlots[firstDiff].startOffset;
+      payloadStr = `${encodedItems.slice(firstDiff).join(',')}]\n`;
+    }
+
+    const buf = Buffer.from(payloadStr, 'utf8');
+    const fd = openSync(file, 'r+');
+    try {
+      writeSync(fd, buf, 0, buf.length, writeOffset);
+      ftruncateSync(fd, writeOffset + buf.length);
+    } finally {
+      closeSync(fd);
+    }
+    layouts.set(sessionId, nextLayout);
   } catch {
   }
+}
+
+export function exportTodosBundle(sessionId: string): {
+  kind: 'moriko-todos-export';
+  version: 1;
+  exportedAt: string;
+  sourceSessionId: string;
+  todos: Todo[];
+} {
+  return {
+    kind: 'moriko-todos-export',
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    sourceSessionId: sessionId,
+    todos: listTodos(sessionId),
+  };
+}
+
+export function importTodos(
+  sessionId: string,
+  payload: unknown,
+  mode: 'replace' | 'merge' = 'replace',
+): Todo[] {
+  const rawList = Array.isArray(payload)
+    ? payload
+    : payload && typeof payload === 'object' && Array.isArray((payload as { todos?: unknown }).todos)
+      ? ((payload as { todos: unknown[] }).todos)
+      : [];
+  const incoming: Todo[] = [];
+  for (const item of rawList) {
+    const normalized = normalizeTodo({
+      ...(item && typeof item === 'object' ? (item as Record<string, unknown>) : {}),
+      id:
+        item && typeof item === 'object' && typeof (item as { id?: unknown }).id === 'string' && (item as { id: string }).id
+          ? (item as { id: string }).id
+          : randomUUID().slice(0, 8),
+    });
+    if (normalized) incoming.push(normalized);
+  }
+  const existing = mode === 'merge' ? loadSession(sessionId) : [];
+  const byId = new Map<string, Todo>();
+  for (const t of existing) byId.set(t.id, t);
+  for (const t of incoming) byId.set(t.id, t);
+  const merged = [...byId.values()].slice(0, MAX_TODOS);
+  store.set(sessionId, merged);
+  persistSession(sessionId);
+  return listTodos(sessionId);
 }
 
 const PRIORITY_ORDER: Record<TodoPriority, number> = { high: 0, medium: 1, low: 2 };
@@ -133,7 +262,6 @@ export function createTodo(
   const todo: Todo = {
     id: randomUUID().slice(0, 8),
     text,
-    // Todos begin life as the active work item: no pending → in_progress round-trip.
     state: 'in_progress',
     done: false,
     priority: normalizePriority(input.priority),
@@ -158,7 +286,6 @@ export interface TodoPatch {
   notes?: unknown;
 }
 
-
 export function targetStateOf(todo: Todo, patch: TodoPatch): TodoState {
   if (isState(patch.state)) return patch.state;
   if (typeof patch.state === 'string' && patch.state.trim()) {
@@ -169,11 +296,6 @@ export function targetStateOf(todo: Todo, patch: TodoPatch): TodoState {
   if (typeof patch.done === 'boolean') return patch.done ? 'completed' : 'pending';
   return todo.state;
 }
-
-
-// Any state may move directly to any other state: pending → completed and
-// in_progress → completed are both one call, and several todos may be
-// in_progress at once (they are work items, not a single-focus lock).
 
 export function updateTodo(sessionId: string, todoId: string, patch: TodoPatch): Todo {
   const todos = loadSession(sessionId);
@@ -214,7 +336,6 @@ export function updateTodo(sessionId: string, todoId: string, patch: TodoPatch):
   return todo;
 }
 
-
 export function sweepTodos(sessionId: string): { todos: Todo[]; swept: number } {
   const todos = loadSession(sessionId);
   if (todos.length === 0 || todos.some((todo) => todo.state !== 'completed')) {
@@ -231,8 +352,6 @@ export function sweepTodos(sessionId: string): { todos: Todo[]; swept: number } 
   return { todos: listTodos(sessionId), swept: todos.length };
 }
 
-// End-of-turn cleanup hook: completed todos never survive the turn that
-// finished them, so no todo_delete round-trip is ever needed.
 export function purgeCompletedTodos(sessionId: string): { todos: Todo[]; removed: number } {
   const todos = loadSession(sessionId);
   const remaining = todos.filter((todo) => todo.state !== 'completed');
@@ -258,7 +377,6 @@ const STATE_LABEL: Record<TodoState, string> = {
   in_progress: '~',
   completed: 'x',
 };
-
 
 export function renderTodosForContext(todos: Todo[]): string {
   if (todos.length === 0) return '(no standalone todos)';

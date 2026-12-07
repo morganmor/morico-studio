@@ -92,6 +92,7 @@ import { getStorageLocation, setStorageLocation } from './storageLocation.js';
 import {
   applyTurnPatches,
   emptyTrash,
+  flushConversationWrites,
   getStoredConversation,
   listStoredConversationSummaries,
   listTrash,
@@ -168,6 +169,7 @@ import { resolveCredentials as resolveSharedCredentials } from './credentials.js
 import { startSweepTimer, touchSession } from './sessionLease.js';
 import { getVisionConfig, setVisionConfig, type VisionConfig } from './visionConfig.js';
 import { getActiveWorkspace } from './agents/workspace.js';
+import { resolveApiOrigin, resolveApiPort } from '../dev.js';
 import {
   imageSessionsFile,
   imagesDir,
@@ -179,7 +181,7 @@ import {
 
 migrateLegacyLayout();
 
-const PORT = Number(process.env.PORT ?? 8826);
+const PORT = resolveApiPort();
 
 const app = express();
 
@@ -2331,6 +2333,13 @@ app.patch(
           ? mergedSettings.maxContextTokens
           : null,
     });
+    const isCompactionOnlyToggle =
+      (body.hasCompaction === true || 'compaction' in body) &&
+      !body.settings &&
+      !('trust' in body) &&
+      typeof body.providerId !== 'string' &&
+      typeof body.model !== 'string' &&
+      !('liveContext' in body);
     const shouldRecompute =
       !('liveContext' in body) &&
       (body.hasCompaction === true ||
@@ -2344,7 +2353,7 @@ app.patch(
           replaceStoredLiveContext(
             conversationId,
             computed as unknown as Record<string, unknown>,
-            true,
+            !isCompactionOnlyToggle,
           );
           return computed;
         })
@@ -2459,19 +2468,62 @@ app.post(
   }),
 );
 
+app.get(
+  '/api/conversations/:id/compaction/export',
+  asyncRoute(async (req, res) => {
+    const conversationId = typeof req.params.id === 'string' ? req.params.id.trim() : '';
+    if (!conversationId) throw new HttpError(400, 'conversationId is required.');
+    const { exportConversationCompaction } = await import('./conversationStore.js');
+    const bundle = exportConversationCompaction(conversationId);
+    if (!bundle) throw new HttpError(404, `Conversation "${conversationId}" not found.`);
+    res.json(bundle);
+  }),
+);
+
+app.post(
+  '/api/conversations/:id/compaction/import',
+  asyncRoute(async (req, res) => {
+    const conversationId = typeof req.params.id === 'string' ? req.params.id.trim() : '';
+    if (!conversationId) throw new HttpError(400, 'conversationId is required.');
+    const body = (req.body ?? {}) as { payload?: unknown; compaction?: unknown; mode?: unknown };
+    const mode = body.mode === 'merge' ? 'merge' : 'replace';
+    const source = body.payload !== undefined ? body.payload : body.compaction !== undefined ? body.compaction : body;
+    const { importConversationCompaction } = await import('./conversationStore.js');
+    const updated = importConversationCompaction(conversationId, source, mode);
+    if (!updated) throw new HttpError(400, 'Invalid compaction payload or conversation not found.');
+    const computed = await computeServerLiveContext(updated);
+    const liveContext =
+      replaceStoredLiveContext(
+        conversationId,
+        computed as unknown as Record<string, unknown>,
+        true,
+      ) ?? computed;
+    res.json({
+      ok: true,
+      compaction: updated.compaction ?? null,
+      liveContext,
+      summary: summarizeConversation(updated),
+    });
+  }),
+);
 
 app.post(
   '/api/conversations/sync',
   asyncRoute(async (req, res) => {
     const body = (req.body ?? {}) as { upsert?: unknown; removeIds?: unknown; turnPatches?: unknown };
-    const merged = await syncStoredConversations(
+    await syncStoredConversations(
       Array.isArray(body.upsert) ? body.upsert : [],
       Array.isArray(body.removeIds) ? body.removeIds : [],
     );
     const patches = Array.isArray(body.turnPatches) ? body.turnPatches : [];
+    const hasTurnDeletion = patches.some(
+      (patch) => typeof patch === 'object' && patch !== null && (patch as { turn?: unknown }).turn === null,
+    );
     if (patches.length > 0) applyTurnPatches(patches);
-    // preview/rev/turnCount reflect the live in-flight state.
-    const summaries = patches.length > 0 ? listStoredConversationSummaries() : merged.map(summarizeConversation);
+    if (hasTurnDeletion) {
+      await flushConversationWrites();
+    }
+    const summaries = listStoredConversationSummaries();
     res.json({ ok: true, conversations: summaries });
   }),
 );
@@ -2569,7 +2621,7 @@ const httpServer = app.listen(PORT, () => {
   const crashed = jobStore.sweepCrashed();
   const resurrected = rehydrateRuns();
 
-  console.log(`\n  Moriko Studio proxy → http://127.0.0.1:${PORT}`);
+  console.log(`\n  Moriko Studio proxy → ${resolveApiOrigin()}`);
   console.log(`  Providers ready:    ${configured.join(', ') || 'none (add keys to .env)'}`);
   console.log(`  App data (~/.moriko-studio): ${morikoHomeDisplay()}`);
   console.log(`  MCP servers:        ${listServers().filter((server) => server.enabled).length} enabled`);

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, ChevronRight, Loader2 } from './icons';
 
 import { fetchAgentTasks, stopAgentTask, type AgentTaskDto } from '../lib/api';
@@ -21,17 +21,29 @@ export function ProcessPanel({
   const [expanded, setExpanded] = useState<string | null>(null);
   const [stopping, setStopping] = useState<string | null>(null);
   const showNotice = useStore((state) => state.showNotice);
+  const wasOpenRef = useRef(false);
 
   const refresh = useCallback(async () => {
     try {
-      setTasks(await fetchAgentTasks(sessionId));
+      const next = await fetchAgentTasks(sessionId);
+      next.sort(
+        (a, b) =>
+          b.startedAt - a.startedAt || b.id.localeCompare(a.id, undefined, { numeric: true }),
+      );
+      setTasks(next);
     } catch {
     }
   }, [sessionId]);
 
   useEffect(() => {
-    if (!open) return;
-    setExpanded(null);
+    if (!open) {
+      wasOpenRef.current = false;
+      return;
+    }
+    if (!wasOpenRef.current) {
+      wasOpenRef.current = true;
+      setExpanded(null);
+    }
     void refresh();
     const timer = window.setInterval(() => void refresh(), 2000);
     return () => window.clearInterval(timer);
@@ -52,8 +64,14 @@ export function ProcessPanel({
     }
   };
 
-  const currentTasks = tasks.filter((task) => task.inCurrentSession);
-  const otherTasks = tasks.filter((task) => !task.inCurrentSession);
+  const currentTasks = useMemo(
+    () => tasks.filter((task) => task.inCurrentSession),
+    [tasks],
+  );
+  const otherTasks = useMemo(
+    () => tasks.filter((task) => !task.inCurrentSession),
+    [tasks],
+  );
   const runningCount = tasks.filter((task) => task.running).length;
   const otherRunningCount = otherTasks.filter((task) => task.running).length;
 

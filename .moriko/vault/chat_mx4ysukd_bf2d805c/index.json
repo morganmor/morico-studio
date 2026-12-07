@@ -6,5 +6,869 @@
     "operation": "edit_file",
     "size": 23592,
     "createdAt": 1796509485298
+  },
+  {
+    "id": "mxazjy0i-cd5f5bfc",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\server\\atomicWrite.ts",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxazjy0i-cd5f5bfc__atomicWrite.ts",
+    "operation": "edit_lines",
+    "size": 2930,
+    "createdAt": 1796509806068
+  },
+  {
+    "id": "mxazk4xt-287a836a",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\server\\agents\\treeIndex.ts",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxazk4xt-287a836a__treeIndex.ts",
+    "operation": "edit_lines",
+    "size": 23614,
+    "createdAt": 1796509815043
+  },
+  {
+    "id": "mxazkars-12e37a18",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\server\\agents\\treeIndex.ts",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxazkars-12e37a18__treeIndex.ts",
+    "operation": "edit_lines",
+    "size": 23592,
+    "createdAt": 1796509822601
+  },
+  {
+    "id": "mxazkgjl-a29c855e",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\server\\agents\\tools\\terminal.ts",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxazkgjl-a29c855e__terminal.ts",
+    "operation": "edit_lines",
+    "size": 20921,
+    "createdAt": 1796509830082
+  },
+  {
+    "id": "mxazkp3q-1796692a",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\server\\agents\\tools\\terminal.ts",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxazkp3q-1796692a__terminal.ts",
+    "operation": "edit_lines",
+    "size": 20924,
+    "createdAt": 1796509841176
+  },
+  {
+    "id": "mxazkp6b-e9514cc4",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\server\\agents\\tools\\terminal.ts",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxazkp6b-e9514cc4__terminal.ts",
+    "operation": "pre-restore",
+    "size": 21927,
+    "createdAt": 1796509841268
+  },
+  {
+    "id": "mxazktxs-fc4a6ec3",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\server\\agents\\journal.ts",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxazktxs-fc4a6ec3__journal.ts",
+    "operation": "edit_lines",
+    "size": 11050,
+    "createdAt": 1796509847442
+  },
+  {
+    "id": "mxazl1qz-b0c416d8",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\server\\agents\\journal.ts",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxazl1qz-b0c416d8__journal.ts",
+    "operation": "edit_lines",
+    "size": 11139,
+    "createdAt": 1796509857565
+  },
+  {
+    "id": "mxazl1sc-d0157c87",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\server\\agents\\journal.ts",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxazl1sc-d0157c87__journal.ts",
+    "operation": "pre-restore",
+    "size": 14979,
+    "createdAt": 1796509857615
+  },
+  {
+    "id": "mxazlaa4-11db484c",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\store\\useStore.ts",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxazlaa4-11db484c__useStore.ts",
+    "operation": "edit_lines",
+    "size": 110615,
+    "createdAt": 1796509868622
+  },
+  {
+    "id": "mxazq8na-4b6c5519",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\server\\agents\\tools\\terminal.ts",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxazq8na-4b6c5519__terminal.ts",
+    "operation": "edit_lines",
+    "size": 20924,
+    "createdAt": 1796510099783
+  },
+  {
+    "id": "mxazqe48-271a7e5a",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\server\\agents\\journal.ts",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxazqe48-271a7e5a__journal.ts",
+    "operation": "edit_lines",
+    "size": 11139,
+    "createdAt": 1796510106873
+  },
+  {
+    "id": "mxazqkal-f6e298bc",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\server\\jsonTailStore.ts",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxazqkal-f6e298bc__jsonTailStore.ts",
+    "operation": "edit_lines",
+    "size": 7336,
+    "createdAt": 1796510114879
+  },
+  {
+    "id": "mxazxymf-49b70e5e",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\server\\agents\\journal.ts",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxazxymf-49b70e5e__journal.ts",
+    "operation": "edit_lines",
+    "size": 14963,
+    "createdAt": 1796510460040
+  },
+  {
+    "id": "mxazy4ix-2732ee3d",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\server\\jsonTailStore.ts",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxazy4ix-2732ee3d__jsonTailStore.ts",
+    "operation": "edit_lines",
+    "size": 13260,
+    "createdAt": 1796510467690
+  },
+  {
+    "id": "mxazya5l-2f173c3f",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\server\\conversationStore.ts",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxazya5l-2f173c3f__conversationStore.ts",
+    "operation": "edit_lines",
+    "size": 43731,
+    "createdAt": 1796510474987
+  },
+  {
+    "id": "mxazyo1s-a5351b26",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\server\\turnMirror.ts",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxazyo1s-a5351b26__turnMirror.ts",
+    "operation": "edit_lines",
+    "size": 14601,
+    "createdAt": 1796510492993
+  },
+  {
+    "id": "mxazyt1i-cf76ce89",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\server\\todos\\store.ts",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxazyt1i-cf76ce89__store.ts",
+    "operation": "edit_lines",
+    "size": 9176,
+    "createdAt": 1796510499463
+  },
+  {
+    "id": "mxazyx29-5243374b",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\server\\todos\\routes.ts",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxazyx29-5243374b__routes.ts",
+    "operation": "edit_lines",
+    "size": 2156,
+    "createdAt": 1796510504675
+  },
+  {
+    "id": "mxazz0u2-3ccd9cd7",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\server\\goals\\store.ts",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxazz0u2-3ccd9cd7__store.ts",
+    "operation": "edit_lines",
+    "size": 10482,
+    "createdAt": 1796510509563
+  },
+  {
+    "id": "mxazz4dw-a362555d",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\server\\goals\\routes.ts",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxazz4dw-a362555d__routes.ts",
+    "operation": "edit_lines",
+    "size": 1800,
+    "createdAt": 1796510514166
+  },
+  {
+    "id": "mxb0mhpu-d0ee79a3",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\server\\todos\\routes.ts",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxb0mhpu-d0ee79a3__routes.ts",
+    "operation": "edit_lines",
+    "size": 2713,
+    "createdAt": 1796511604531
+  },
+  {
+    "id": "mxb0mmei-d78577f6",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\server\\goals\\routes.ts",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxb0mmei-d78577f6__routes.ts",
+    "operation": "edit_lines",
+    "size": 2504,
+    "createdAt": 1796511610605
+  },
+  {
+    "id": "mxb0ms2g-ac6c88cd",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\server\\index.ts",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxb0ms2g-ac6c88cd__index.ts",
+    "operation": "edit_lines",
+    "size": 94116,
+    "createdAt": 1796511617945
+  },
+  {
+    "id": "mxb0mziz-29e1f2a4",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\lib\\api.ts",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxb0mziz-29e1f2a4__api.ts",
+    "operation": "edit_lines",
+    "size": 68396,
+    "createdAt": 1796511627612
+  },
+  {
+    "id": "mxb0n8m4-9ea10397",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\components\\TodoPanel.tsx",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxb0n8m4-9ea10397__TodoPanel.tsx",
+    "operation": "edit_lines",
+    "size": 16671,
+    "createdAt": 1796511639389
+  },
+  {
+    "id": "mxb0n8nr-12059795",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\components\\TodoPanel.tsx",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxb0n8nr-12059795__TodoPanel.tsx",
+    "operation": "pre-restore",
+    "size": 17508,
+    "createdAt": 1796511639449
+  },
+  {
+    "id": "mxb0neir-b783ee34",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\components\\TodoPanel.tsx",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxb0neir-b783ee34__TodoPanel.tsx",
+    "operation": "edit_lines",
+    "size": 16671,
+    "createdAt": 1796511647044
+  },
+  {
+    "id": "mxb0nel2-9954d393",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\components\\TodoPanel.tsx",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxb0nel2-9954d393__TodoPanel.tsx",
+    "operation": "pre-restore",
+    "size": 17533,
+    "createdAt": 1796511647141
+  },
+  {
+    "id": "mxb0nig8-7e865f8d",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\components\\GoalsPanel.tsx",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxb0nig8-7e865f8d__GoalsPanel.tsx",
+    "operation": "edit_lines",
+    "size": 21627,
+    "createdAt": 1796511652138
+  },
+  {
+    "id": "mxb0nii7-ab089226",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\components\\GoalsPanel.tsx",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxb0nii7-ab089226__GoalsPanel.tsx",
+    "operation": "pre-restore",
+    "size": 22472,
+    "createdAt": 1796511652227
+  },
+  {
+    "id": "mxb0nm6j-398f6e8e",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\components\\GoalsPanel.tsx",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxb0nm6j-398f6e8e__GoalsPanel.tsx",
+    "operation": "edit_lines",
+    "size": 21627,
+    "createdAt": 1796511656972
+  },
+  {
+    "id": "mxb0nm7y-e4e5db97",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\components\\GoalsPanel.tsx",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxb0nm7y-e4e5db97__GoalsPanel.tsx",
+    "operation": "pre-restore",
+    "size": 22528,
+    "createdAt": 1796511657024
+  },
+  {
+    "id": "mxb0nqd0-5df6e231",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\components\\SettingsPanel.tsx",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxb0nqd0-5df6e231__SettingsPanel.tsx",
+    "operation": "edit_lines",
+    "size": 91808,
+    "createdAt": 1796511662391
+  },
+  {
+    "id": "mxb0sliy-65be1e19",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\components\\TodoPanel.tsx",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxb0sliy-65be1e19__TodoPanel.tsx",
+    "operation": "edit_lines",
+    "size": 16671,
+    "createdAt": 1796511889403
+  },
+  {
+    "id": "mxb0sqeb-fd67f9a0",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\components\\GoalsPanel.tsx",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxb0sqeb-fd67f9a0__GoalsPanel.tsx",
+    "operation": "edit_lines",
+    "size": 21627,
+    "createdAt": 1796511895716
+  },
+  {
+    "id": "mxb11083-67118e02",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\server\\agents\\tools\\bg-task.ts",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxb11083-67118e02__bg-task.ts",
+    "operation": "edit_lines",
+    "size": 15492,
+    "createdAt": 1796512281702
+  },
+  {
+    "id": "mxb1117o-8508df69",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\server\\agents\\tools\\typecheck.ts",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxb1117o-8508df69__typecheck.ts",
+    "operation": "edit_lines",
+    "size": 5321,
+    "createdAt": 1796512282983
+  },
+  {
+    "id": "mxb1k94r-402c9c83",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\server\\turnMirror.ts",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxb1k94r-402c9c83__turnMirror.ts",
+    "operation": "edit_lines",
+    "size": 15185,
+    "createdAt": 1796513179709
+  },
+  {
+    "id": "mxb1kiut-cade4c75",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\server\\conversationStore.ts",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxb1kiut-cade4c75__conversationStore.ts",
+    "operation": "edit_lines",
+    "size": 65457,
+    "createdAt": 1796513192310
+  },
+  {
+    "id": "mxb1l3wm-d4756272",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\test\\configStopResponsive.test.ts",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxb1l3wm-d4756272__configStopResponsive.test.ts",
+    "operation": "edit_lines",
+    "size": 5315,
+    "createdAt": 1796513219592
+  },
+  {
+    "id": "mxb1xpik-d52a2a56",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\server\\conversationStore.ts",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxb1xpik-d52a2a56__conversationStore.ts",
+    "operation": "edit_lines",
+    "size": 64339,
+    "createdAt": 1796513807470
+  },
+  {
+    "id": "mxb1y0g9-2206a21a",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\test\\jsonTailStore.test.ts",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxb1y0g9-2206a21a__jsonTailStore.test.ts",
+    "operation": "edit_lines",
+    "size": 7820,
+    "createdAt": 1796513821645
+  },
+  {
+    "id": "mxb30k06-cd7d9226",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\server\\todos\\store.ts",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxb30k06-cd7d9226__store.ts",
+    "operation": "edit_lines",
+    "size": 10769,
+    "createdAt": 1796515619911
+  },
+  {
+    "id": "mxb30pl5-bfc85095",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\server\\goals\\store.ts",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxb30pl5-bfc85095__store.ts",
+    "operation": "edit_lines",
+    "size": 14114,
+    "createdAt": 1796515627147
+  },
+  {
+    "id": "mxbfd6if-6870ebc3",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\server\\agents\\treeIndex.ts",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbfd6if-6870ebc3__treeIndex.ts",
+    "operation": "edit_file",
+    "size": 24085,
+    "createdAt": 1796536364356
+  },
+  {
+    "id": "mxbfdj8r-a1c0d908",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\server\\agents\\treeIndex.ts",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbfdj8r-a1c0d908__treeIndex.ts",
+    "operation": "edit_file",
+    "size": 24868,
+    "createdAt": 1796536380845
+  },
+  {
+    "id": "mxbfdp81-4596bd58",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\server\\agents\\tools\\bg-task.ts",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbfdp81-4596bd58__bg-task.ts",
+    "operation": "edit_file",
+    "size": 15500,
+    "createdAt": 1796536388595
+  },
+  {
+    "id": "mxbfdvdh-deaa8752",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\server\\agents\\tools\\bg-task.ts",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbfdvdh-deaa8752__bg-task.ts",
+    "operation": "edit_file",
+    "size": 15583,
+    "createdAt": 1796536396567
+  },
+  {
+    "id": "mxbfe3c1-71634baa",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\store\\useStore.ts",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbfe3c1-71634baa__useStore.ts",
+    "operation": "edit_file",
+    "size": 110889,
+    "createdAt": 1796536406884
+  },
+  {
+    "id": "mxbfjqz3-d41017c9",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\components\\Thread.tsx",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbfjqz3-d41017c9__Thread.tsx",
+    "operation": "edit_file",
+    "size": 155274,
+    "createdAt": 1796536670801
+  },
+  {
+    "id": "mxbfjxt8-7b66a12e",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\components\\Thread.tsx",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbfjxt8-7b66a12e__Thread.tsx",
+    "operation": "edit_file",
+    "size": 156806,
+    "createdAt": 1796536679662
+  },
+  {
+    "id": "mxbfk31p-31f68cd4",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\components\\Thread.tsx",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbfk31p-31f68cd4__Thread.tsx",
+    "operation": "edit_file",
+    "size": 156285,
+    "createdAt": 1796536686448
+  },
+  {
+    "id": "mxbfk957-4d28199c",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\components\\Thread.tsx",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbfk957-4d28199c__Thread.tsx",
+    "operation": "edit_file",
+    "size": 155781,
+    "createdAt": 1796536694350
+  },
+  {
+    "id": "mxbfkg1v-d5b5b9db",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\components\\Thread.tsx",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbfkg1v-d5b5b9db__Thread.tsx",
+    "operation": "edit_file",
+    "size": 155298,
+    "createdAt": 1796536703302
+  },
+  {
+    "id": "mxbfkmjy-d8671704",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\components\\Thread.tsx",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbfkmjy-d8671704__Thread.tsx",
+    "operation": "edit_file",
+    "size": 155293,
+    "createdAt": 1796536711729
+  },
+  {
+    "id": "mxbfkmvb-73d8bd41",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\components\\Thread.tsx",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbfkmvb-73d8bd41__Thread.tsx",
+    "operation": "pre-restore",
+    "size": 155430,
+    "createdAt": 1796536712139
+  },
+  {
+    "id": "mxbfksqa-977dc080",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\components\\Thread.tsx",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbfksqa-977dc080__Thread.tsx",
+    "operation": "edit_file",
+    "size": 155293,
+    "createdAt": 1796536719732
+  },
+  {
+    "id": "mxbfkyv5-de4a9842",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\components\\Thread.tsx",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbfkyv5-de4a9842__Thread.tsx",
+    "operation": "edit_file",
+    "size": 155378,
+    "createdAt": 1796536727683
+  },
+  {
+    "id": "mxbfl3wl-144996e8",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\components\\Thread.tsx",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbfl3wl-144996e8__Thread.tsx",
+    "operation": "edit_file",
+    "size": 155372,
+    "createdAt": 1796536734258
+  },
+  {
+    "id": "mxbfl472-15e99bcd",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\components\\Thread.tsx",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbfl472-15e99bcd__Thread.tsx",
+    "operation": "pre-restore",
+    "size": 155374,
+    "createdAt": 1796536734592
+  },
+  {
+    "id": "mxbfla0j-014c4f9f",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\components\\Composer.tsx",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbfla0j-014c4f9f__Composer.tsx",
+    "operation": "edit_file",
+    "size": 70016,
+    "createdAt": 1796536742134
+  },
+  {
+    "id": "mxbfp3pd-ae35e36b",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\components\\Thread.tsx",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbfp3pd-ae35e36b__Thread.tsx",
+    "operation": "multi_edit",
+    "size": 155372,
+    "createdAt": 1796536920579
+  },
+  {
+    "id": "mxbmq5no-e8da506f",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\shared\\contextPlan.ts",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbmq5no-e8da506f__contextPlan.ts",
+    "operation": "edit_file",
+    "size": 22799,
+    "createdAt": 1796548727079
+  },
+  {
+    "id": "mxbn8ejg-570dd54a",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\shared\\contextPlan.ts",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbn8ejg-570dd54a__contextPlan.ts",
+    "operation": "edit_file",
+    "size": 27924,
+    "createdAt": 1796549578399
+  },
+  {
+    "id": "mxbn8ldg-399ca6e5",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\shared\\compactionChain.ts",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbn8ldg-399ca6e5__compactionChain.ts",
+    "operation": "edit_file",
+    "size": 5211,
+    "createdAt": 1796549587254
+  },
+  {
+    "id": "mxbn8pvo-4a69cbfe",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\types.ts",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbn8pvo-4a69cbfe__types.ts",
+    "operation": "edit_file",
+    "size": 20045,
+    "createdAt": 1796549593101
+  },
+  {
+    "id": "mxbn8v4l-e3b064d5",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\lib\\importExport.ts",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbn8v4l-e3b064d5__importExport.ts",
+    "operation": "edit_file",
+    "size": 23703,
+    "createdAt": 1796549599895
+  },
+  {
+    "id": "mxbn964p-dc598e23",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\server\\conversationStore.ts",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbn964p-dc598e23__conversationStore.ts",
+    "operation": "edit_file",
+    "size": 65217,
+    "createdAt": 1796549614155
+  },
+  {
+    "id": "mxbnely8-4f586d00",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\store\\useStore.ts",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbnely8-4f586d00__useStore.ts",
+    "operation": "edit_file",
+    "size": 111405,
+    "createdAt": 1796549867937
+  },
+  {
+    "id": "mxbneo4e-5a7109b1",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\lib\\compaction.ts",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbneo4e-5a7109b1__compaction.ts",
+    "operation": "edit_file",
+    "size": 30639,
+    "createdAt": 1796549870752
+  },
+  {
+    "id": "mxbneq8o-4f857525",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\server\\conversationStore.ts",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbneq8o-4f857525__conversationStore.ts",
+    "operation": "edit_file",
+    "size": 65246,
+    "createdAt": 1796549873499
+  },
+  {
+    "id": "mxbnh05d-5918c58e",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\lib\\compaction.ts",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbnh05d-5918c58e__compaction.ts",
+    "operation": "edit_file",
+    "size": 30736,
+    "createdAt": 1796549979656
+  },
+  {
+    "id": "mxbnh292-ab19e858",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\components\\TopBar.tsx",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbnh292-ab19e858__TopBar.tsx",
+    "operation": "edit_file",
+    "size": 22907,
+    "createdAt": 1796549982376
+  },
+  {
+    "id": "mxbnh724-609ad1c4",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\components\\Composer.tsx",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbnh724-609ad1c4__Composer.tsx",
+    "operation": "edit_file",
+    "size": 70686,
+    "createdAt": 1796549988606
+  },
+  {
+    "id": "mxbnhcfp-d03997c4",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\components\\SettingsPanel.tsx",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbnhcfp-d03997c4__SettingsPanel.tsx",
+    "operation": "edit_file",
+    "size": 93820,
+    "createdAt": 1796549995575
+  },
+  {
+    "id": "mxbnhclz-10e1ee15",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\components\\SettingsPanel.tsx",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbnhclz-10e1ee15__SettingsPanel.tsx",
+    "operation": "pre-restore",
+    "size": 94474,
+    "createdAt": 1796549995800
+  },
+  {
+    "id": "mxbnhgth-7dc650a2",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\components\\SettingsPanel.tsx",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbnhgth-7dc650a2__SettingsPanel.tsx",
+    "operation": "edit_file",
+    "size": 93820,
+    "createdAt": 1796550001255
+  },
+  {
+    "id": "mxbnhgxy-19793c7b",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\components\\SettingsPanel.tsx",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbnhgxy-19793c7b__SettingsPanel.tsx",
+    "operation": "pre-restore",
+    "size": 93833,
+    "createdAt": 1796550001417
+  },
+  {
+    "id": "mxbnj3f8-48483f2e",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\lib\\compaction.ts",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbnj3f8-48483f2e__compaction.ts",
+    "operation": "edit_file",
+    "size": 31313,
+    "createdAt": 1796550077207
+  },
+  {
+    "id": "mxbnj79i-42e82d9d",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\lib\\compaction.ts",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbnj79i-42e82d9d__compaction.ts",
+    "operation": "edit_file",
+    "size": 31753,
+    "createdAt": 1796550082185
+  },
+  {
+    "id": "mxbnj9zb-fd72dbde",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\lib\\compaction.ts",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbnj9zb-fd72dbde__compaction.ts",
+    "operation": "edit_file",
+    "size": 31829,
+    "createdAt": 1796550085704
+  },
+  {
+    "id": "mxbnjcda-aeb530fc",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\components\\TopBar.tsx",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbnjcda-aeb530fc__TopBar.tsx",
+    "operation": "edit_file",
+    "size": 23089,
+    "createdAt": 1796550088801
+  },
+  {
+    "id": "mxbnjfpy-ea59c9f8",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\components\\TopBar.tsx",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbnjfpy-ea59c9f8__TopBar.tsx",
+    "operation": "edit_file",
+    "size": 23516,
+    "createdAt": 1796550093147
+  },
+  {
+    "id": "mxbnmf5l-db0142d6",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\components\\Composer.tsx",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbnmf5l-db0142d6__Composer.tsx",
+    "operation": "edit_file",
+    "size": 70698,
+    "createdAt": 1796550232379
+  },
+  {
+    "id": "mxbnmk6w-dc9f2adc",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\components\\Composer.tsx",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbnmk6w-dc9f2adc__Composer.tsx",
+    "operation": "edit_file",
+    "size": 70756,
+    "createdAt": 1796550238905
+  },
+  {
+    "id": "mxbnmnwo-fc283c65",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\components\\Composer.tsx",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbnmnwo-fc283c65__Composer.tsx",
+    "operation": "edit_file",
+    "size": 70821,
+    "createdAt": 1796550243722
+  },
+  {
+    "id": "mxbnmr6h-2a682e7b",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\components\\Composer.tsx",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbnmr6h-2a682e7b__Composer.tsx",
+    "operation": "edit_file",
+    "size": 70871,
+    "createdAt": 1796550247963
+  },
+  {
+    "id": "mxbnmujr-26b2c713",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\components\\Composer.tsx",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbnmujr-26b2c713__Composer.tsx",
+    "operation": "edit_file",
+    "size": 71429,
+    "createdAt": 1796550252329
+  },
+  {
+    "id": "mxbo24yp-7671da90",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\components\\Composer.tsx",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbo24yp-7671da90__Composer.tsx",
+    "operation": "edit_file",
+    "size": 72047,
+    "createdAt": 1796550965667
+  },
+  {
+    "id": "mxbo28a0-55560269",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\components\\Composer.tsx",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbo28a0-55560269__Composer.tsx",
+    "operation": "edit_file",
+    "size": 73716,
+    "createdAt": 1796550969962
+  },
+  {
+    "id": "mxbo2du2-4e3176e5",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\components\\SettingsPanel.tsx",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbo2du2-4e3176e5__SettingsPanel.tsx",
+    "operation": "edit_file",
+    "size": 93820,
+    "createdAt": 1796550977164
+  },
+  {
+    "id": "mxbo2ikp-9453f856",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\App.tsx",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbo2ikp-9453f856__App.tsx",
+    "operation": "edit_file",
+    "size": 53444,
+    "createdAt": 1796550983307
+  },
+  {
+    "id": "mxbo4nwj-2ecd46d6",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\components\\Composer.tsx",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbo4nwj-2ecd46d6__Composer.tsx",
+    "operation": "edit_file",
+    "size": 73688,
+    "createdAt": 1796551083525
+  },
+  {
+    "id": "mxbo4swf-5475ba46",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\App.tsx",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbo4swf-5475ba46__App.tsx",
+    "operation": "edit_file",
+    "size": 53509,
+    "createdAt": 1796551090001
+  },
+  {
+    "id": "mxbo4xvi-3bb52d20",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\App.tsx",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbo4xvi-3bb52d20__App.tsx",
+    "operation": "edit_file",
+    "size": 54110,
+    "createdAt": 1796551096448
+  },
+  {
+    "id": "mxbo50pr-2b520c5f",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\App.tsx",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbo50pr-2b520c5f__App.tsx",
+    "operation": "edit_file",
+    "size": 54242,
+    "createdAt": 1796551100128
+  },
+  {
+    "id": "mxbo53ol-1d988dba",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\App.tsx",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbo53ol-1d988dba__App.tsx",
+    "operation": "edit_file",
+    "size": 54372,
+    "createdAt": 1796551103975
+  },
+  {
+    "id": "mxbojlja-0f9c2311",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\components\\Thread.tsx",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbojlja-0f9c2311__Thread.tsx",
+    "operation": "multi_edit",
+    "size": 155511,
+    "createdAt": 1796551780296
+  },
+  {
+    "id": "mxbojzrt-d333107c",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\test\\compactionChain.test.ts",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbojzrt-d333107c__compactionChain.test.ts",
+    "operation": "edit_file",
+    "size": 4334,
+    "createdAt": 1796551798747
+  },
+  {
+    "id": "mxbok4ye-659858b1",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\test\\compactionChain.test.ts",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbok4ye-659858b1__compactionChain.test.ts",
+    "operation": "edit_file",
+    "size": 4393,
+    "createdAt": 1796551805464
+  },
+  {
+    "id": "mxbpdlw5-d00ffa3a",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\components\\Thread.tsx",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbpdlw5-d00ffa3a__Thread.tsx",
+    "operation": "edit_file",
+    "size": 159251,
+    "createdAt": 1796553180441
+  },
+  {
+    "id": "mxbpdz8o-af501469",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\components\\Composer.tsx",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbpdz8o-af501469__Composer.tsx",
+    "operation": "edit_file",
+    "size": 73777,
+    "createdAt": 1796553197739
+  },
+  {
+    "id": "mxbpe7h6-4e48d679",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\components\\SettingsPanel.tsx",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbpe7h6-4e48d679__SettingsPanel.tsx",
+    "operation": "edit_file",
+    "size": 94542,
+    "createdAt": 1796553208412
+  },
+  {
+    "id": "mxbpect0-3c0bf5af",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\components\\TopBar.tsx",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbpect0-3c0bf5af__TopBar.tsx",
+    "operation": "edit_file",
+    "size": 24931,
+    "createdAt": 1796553215320
+  },
+  {
+    "id": "mxbpegjq-55c8ab1b",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\components\\CompactionPanel.tsx",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbpegjq-55c8ab1b__CompactionPanel.tsx",
+    "operation": "edit_lines",
+    "size": 64159,
+    "createdAt": 1796553220168
+  },
+  {
+    "id": "mxbpegni-7e8afadc",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\components\\CompactionPanel.tsx",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbpegni-7e8afadc__CompactionPanel.tsx",
+    "operation": "pre-restore",
+    "size": 53525,
+    "createdAt": 1796553220305
+  },
+  {
+    "id": "mxbpk36c-d7aee365",
+    "originalPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\src\\components\\CompactionPanel.tsx",
+    "storedPath": "C:\\Users\\MuhamadRizky\\Desktop\\Workspace\\morico-studio-source\\.moriko\\vault\\chat_mx4ysukd_bf2d805c\\mxbpk36c-d7aee365__CompactionPanel.tsx",
+    "operation": "edit_lines",
+    "size": 64159,
+    "createdAt": 1796553482774
   }
 ]

@@ -2067,9 +2067,57 @@ function ContextSection({
             <span style={{ display: 'block', marginTop: 2, fontSize: 10.5, lineHeight: 1.375, color: 'var(--faint)' }}>
               Off = the session's own model summarizes. On = this model does (usually cheaper). If
               it fails, the session model takes over automatically.
-            </span>
+              </span>
           </label>
         </>
+      ) : null}
+
+      {activeConversation ? (
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, padding: '8px 4px 2px' }}>
+          <button
+            type="button"
+            className="btn ghost sm"
+            style={{ flex: 1, justifyContent: 'center', fontSize: 11.5 }}
+            onClick={async () => {
+              try {
+                const { downloadJson, exportCompactionApi } = await import('../lib/api');
+                const bundle = await exportCompactionApi(activeConversation.id);
+                downloadJson(`compaction-${activeConversation.id}.json`, bundle);
+              } catch {
+              }
+            }}
+          >
+            Export compaction.json
+          </button>
+          <label
+            className="btn ghost sm"
+            style={{ flex: 1, justifyContent: 'center', fontSize: 11.5, cursor: 'pointer', margin: 0 }}
+          >
+            Import compaction.json
+            <input
+              type="file"
+              accept="application/json,.json"
+              hidden
+              onChange={async (event) => {
+                const file = event.target.files?.[0];
+                event.target.value = '';
+                if (!file || !activeConversation) return;
+                try {
+                  const parsed = JSON.parse(await file.text()) as unknown;
+                  const { importCompactionApi } = await import('../lib/api');
+                  const res = await importCompactionApi(activeConversation.id, parsed, 'replace');
+                  if (res.compaction) {
+                    useStore.getState().patchConversation(activeConversation.id, { compaction: res.compaction });
+                  }
+                  if (res.liveContext) {
+                    useStore.getState().setLiveContext(activeConversation.id, res.liveContext, true);
+                  }
+                } catch {
+                }
+              }}
+            />
+          </label>
+        </div>
       ) : null}
 
       <p style={{ padding: '0 4px', fontSize: 10.5, lineHeight: 1.375, color: 'var(--faint)' }}>

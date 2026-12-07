@@ -1,13 +1,10 @@
-import { existsSync, mkdirSync, readFileSync, renameSync } from 'node:fs';
+import { closeSync, existsSync, ftruncateSync, mkdirSync, openSync, readFileSync, renameSync, writeSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 
-import { atomicWriteJson } from '../atomicWrite.js';
 import { chatDirFor } from '../conversationStore.js';
 import { appDataDir, detachedGoalsDir } from '../paths.js';
 import { cleanText, safeSession } from '../textUtil.js';
-
-
 
 export type GoalStatus = 'running' | 'paused' | 'done';
 
@@ -15,11 +12,8 @@ export interface GoalTodo {
   id: string;
   text: string;
   done: boolean;
-  
   subtasks?: GoalSubtask[];
-  
   priority?: 'low' | 'medium' | 'high';
-  
   notes?: string;
 }
 
@@ -32,18 +26,27 @@ export interface GoalSubtask {
 export interface Goal {
   id: string;
   title: string;
-  
   plan: string;
   status: GoalStatus;
   todos: GoalTodo[];
   createdAt: number;
   updatedAt: number;
-  
   loopCount: number;
-  
   maxRounds?: number;
-  
   injectEveryTodos?: number;
+}
+
+interface IncrementalSlot {
+  id: string;
+  json: string;
+  startOffset: number;
+  byteLength: number;
+}
+
+interface IncrementalFileLayout {
+  filePath: string;
+  slots: IncrementalSlot[];
+  closeOffset: number;
 }
 
 const MAX_TITLE = 200;
@@ -52,14 +55,11 @@ const MAX_TODO_TEXT = 300;
 const MAX_TODOS = 100;
 const MAX_GOALS_PER_SESSION = 20;
 
-
 const LEGACY_GOALS_FILE = path.join(appDataDir, 'goals.json');
 
-
 const store = new Map<string, Goal[]>();
+const layouts = new Map<string, IncrementalFileLayout>();
 let legacySplit = false;
-
-
 
 function goalsFileFor(sessionId: string): string {
   const chatDir = chatDirFor(sessionId);
@@ -78,6 +78,23 @@ function isGoal(value: unknown): value is Goal {
   );
 }
 
+function buildLayout(filePath: string, items: Goal[]): { layout: IncrementalFileLayout; encodedItems: string[] } {
+  const slots: IncrementalSlot[] = [];
+  const encodedItems: string[] = [];
+  let offset = 1; // right after opening '['
+  for (let i = 0; i < items.length; i += 1) {
+    if (i > 0) offset += 1; // comma
+    const json = JSON.stringify(items[i]);
+    const byteLength = Buffer.byteLength(json, 'utf8');
+    slots.push({ id: items[i].id, json, startOffset: offset, byteLength });
+    encodedItems.push(json);
+    offset += byteLength;
+  }
+  return {
+    layout: { filePath, slots, closeOffset: offset },
+    encodedItems,
+  };
+}
 
 function splitLegacyGoals(): void {
   if (legacySplit) return;
@@ -102,10 +119,16 @@ function loadSession(sessionId: string): Goal[] {
   const cached = store.get(sessionId);
   if (cached) return cached;
   const goals: Goal[] = [];
+  const file = goalsFileFor(sessionId);
   try {
-    const parsed: unknown = JSON.parse(readFileSync(goalsFileFor(sessionId), 'utf8'));
+    const rawText = readFileSync(file, 'utf8');
+    const parsed: unknown = JSON.parse(rawText);
     if (Array.isArray(parsed)) {
       for (const goal of parsed) if (isGoal(goal)) goals.push(goal);
+    }
+    const { layout, encodedItems } = buildLayout(file, goals);
+    if (rawText === `[${encodedItems.join(',')}]\n`) {
+      layouts.set(sessionId, layout);
     }
   } catch {
   }
@@ -113,16 +136,154 @@ function loadSession(sessionId: string): Goal[] {
   return goals;
 }
 
-
 function persistSession(sessionId: string): void {
   try {
     const file = goalsFileFor(sessionId);
     mkdirSync(path.dirname(file), { recursive: true });
-    atomicWriteJson(file, store.get(sessionId) ?? []);
+    const current = store.get(sessionId) ?? [];
+    const prevLayout = layouts.get(sessionId);
+    const { layout: nextLayout, encodedItems } = buildLayout(file, current);
+
+    if (!prevLayout || prevLayout.filePath !== file || !existsSync(file)) {
+      const buf = Buffer.from(`[${encodedItems.join(',')}]\n`, 'utf8');
+      const fd = openSync(file, 'w');
+      try {
+        writeSync(fd, buf, 0, buf.length, 0);
+      } finally {
+        closeSync(fd);
+      }
+      layouts.set(sessionId, nextLayout);
+      return;
+    }
+
+    const prevSlots = prevLayout.slots;
+    const minLen = Math.min(prevSlots.length, nextLayout.slots.length);
+    let firstDiff = 0;
+    while (
+      firstDiff < minLen &&
+      prevSlots[firstDiff].json === nextLayout.slots[firstDiff].json &&
+      prevSlots[firstDiff].startOffset === nextLayout.slots[firstDiff].startOffset
+    ) {
+      firstDiff += 1;
+    }
+
+    if (firstDiff === prevSlots.length && firstDiff === nextLayout.slots.length) {
+      return;
+    }
+
+    let writeOffset: number;
+    let payloadStr: string;
+    if (firstDiff === nextLayout.slots.length) {
+      writeOffset = firstDiff === 0 ? 1 : prevSlots[firstDiff - 1].startOffset + prevSlots[firstDiff - 1].byteLength;
+      payloadStr = ']\n';
+    } else if (firstDiff === prevSlots.length) {
+      writeOffset = prevLayout.closeOffset;
+      const prefixComma = firstDiff > 0 ? ',' : '';
+      payloadStr = `${prefixComma}${encodedItems.slice(firstDiff).join(',')}]\n`;
+    } else {
+      writeOffset = prevSlots[firstDiff].startOffset;
+      payloadStr = `${encodedItems.slice(firstDiff).join(',')}]\n`;
+    }
+
+    const buf = Buffer.from(payloadStr, 'utf8');
+    const fd = openSync(file, 'r+');
+    try {
+      writeSync(fd, buf, 0, buf.length, writeOffset);
+      ftruncateSync(fd, writeOffset + buf.length);
+    } finally {
+      closeSync(fd);
+    }
+    layouts.set(sessionId, nextLayout);
   } catch {
   }
 }
 
+export function exportGoalsBundle(sessionId: string): {
+  kind: 'moriko-goals-export';
+  version: 1;
+  exportedAt: string;
+  sourceSessionId: string;
+  goals: Goal[];
+} {
+  return {
+    kind: 'moriko-goals-export',
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    sourceSessionId: sessionId,
+    goals: listGoals(sessionId),
+  };
+}
+
+export function importGoals(
+  sessionId: string,
+  payload: unknown,
+  mode: 'replace' | 'merge' = 'replace',
+): Goal[] {
+  const rawList = Array.isArray(payload)
+    ? payload
+    : payload && typeof payload === 'object' && Array.isArray((payload as { goals?: unknown }).goals)
+      ? ((payload as { goals: unknown[] }).goals)
+      : [];
+  const incoming: Goal[] = [];
+  for (const item of rawList) {
+    if (!item || typeof item !== 'object') continue;
+    const raw = item as Partial<Goal>;
+    const title = cleanText(raw.title, MAX_TITLE);
+    if (!title) continue;
+    const status: GoalStatus =
+      raw.status === 'running' || raw.status === 'paused' || raw.status === 'done'
+        ? raw.status
+        : 'paused';
+    const todos: GoalTodo[] = (Array.isArray(raw.todos) ? raw.todos : [])
+      .slice(0, MAX_TODOS)
+      .flatMap((t) => {
+        if (!t || typeof t !== 'object') return [];
+        const rt = t as Partial<GoalTodo>;
+        const text = cleanText(rt.text, MAX_TODO_TEXT);
+        if (!text) return [];
+        const subtasks: GoalSubtask[] = (Array.isArray(rt.subtasks) ? rt.subtasks : []).flatMap((s) => {
+          if (!s || typeof s !== 'object') return [];
+          const rs = s as Partial<GoalSubtask>;
+          const stext = cleanText(rs.text, MAX_TODO_TEXT);
+          if (!stext) return [];
+          return [{
+            id: typeof rs.id === 'string' && rs.id ? rs.id : randomUUID().slice(0, 8),
+            text: stext,
+            done: Boolean(rs.done),
+          }];
+        });
+        return [{
+          id: typeof rt.id === 'string' && rt.id ? rt.id : randomUUID().slice(0, 8),
+          text,
+          done: Boolean(rt.done),
+          ...(rt.priority === 'low' || rt.priority === 'medium' || rt.priority === 'high' ? { priority: rt.priority } : {}),
+          ...(typeof rt.notes === 'string' && rt.notes.trim() ? { notes: cleanText(rt.notes, MAX_TODO_TEXT) } : {}),
+          ...(subtasks.length > 0 ? { subtasks } : {}),
+        }];
+      });
+    const now = Date.now();
+    incoming.push({
+      id: typeof raw.id === 'string' && raw.id ? raw.id : randomUUID(),
+      title,
+      plan: cleanText(raw.plan, MAX_PLAN),
+      status,
+      todos,
+      createdAt: typeof raw.createdAt === 'number' ? raw.createdAt : now,
+      updatedAt: typeof raw.updatedAt === 'number' ? raw.updatedAt : now,
+      loopCount: typeof raw.loopCount === 'number' && Number.isFinite(raw.loopCount) ? Math.max(0, Math.trunc(raw.loopCount)) : 0,
+      ...(typeof raw.maxRounds === 'number' && Number.isFinite(raw.maxRounds) ? { maxRounds: Math.max(0, Math.trunc(raw.maxRounds)) } : {}),
+      ...(typeof raw.injectEveryTodos === 'number' && Number.isFinite(raw.injectEveryTodos) ? { injectEveryTodos: Math.max(1, Math.trunc(raw.injectEveryTodos)) } : {}),
+    });
+  }
+  const existing = mode === 'merge' ? loadSession(sessionId) : [];
+  const byId = new Map<string, Goal>();
+  for (const g of existing) byId.set(g.id, g);
+  for (const g of incoming) byId.set(g.id, g);
+  const merged = [...byId.values()].slice(0, MAX_GOALS_PER_SESSION);
+  store.set(sessionId, merged);
+  persistSession(sessionId);
+  return listGoals(sessionId);
+}
 
 export function listGoals(sessionId: string): Goal[] {
   return [...loadSession(sessionId)];
@@ -132,7 +293,6 @@ function normalizePriority(value: unknown): 'low' | 'medium' | 'high' | undefine
   if (value === 'low' || value === 'medium' || value === 'high') return value;
   return undefined;
 }
-
 
 function normalizeTodoInput(entry: unknown): GoalTodo | null {
   if (typeof entry === 'string') {
@@ -186,18 +346,12 @@ export interface GoalPatch {
   title?: unknown;
   plan?: unknown;
   status?: unknown;
-  
   todos?: unknown;
-  
   setTodoMeta?: unknown;
-  
   addSubtask?: unknown;
-  
   setSubtask?: unknown;
   loopCount?: unknown;
-  
   maxRounds?: unknown;
-  
   injectEveryTodos?: unknown;
 }
 
@@ -290,7 +444,6 @@ export function deleteGoal(sessionId: string, goalId: string): boolean {
   persistSession(sessionId);
   return true;
 }
-
 
 export function renderGoalsForContext(goals: Goal[]): string {
   return goals

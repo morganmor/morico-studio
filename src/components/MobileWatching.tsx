@@ -1,5 +1,6 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { devConfig } from '../../dev';
 import { Check, Copy, Loader2 } from './icons';
 import { DIcon } from './designIcons';
 import { Tip, cx } from './ui';
@@ -33,7 +34,9 @@ export function MobileWatching() {
       const next = await fetchWatchStatus();
       setStatus(next);
       setTarget((prev) => prev || next.hostTarget);
-      setPort((prev) => prev || String(next.tunnel.port ?? next.ports[0]?.port ?? 5588));
+      const fallbackWebPort =
+        typeof __MORIKO_WEB_PORT__ === 'number' ? __MORIKO_WEB_PORT__ : devConfig.webPort;
+      setPort((prev) => prev || String(next.tunnel.port ?? next.ports[0]?.port ?? fallbackWebPort));
     } catch {
     }
   }, []);

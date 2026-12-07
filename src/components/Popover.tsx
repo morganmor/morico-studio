@@ -68,6 +68,7 @@ export function Popover({
         el.style.top = '';
         return;
       }
+      const prevScrollTop = el.scrollTop;
       el.style.maxHeight = 'none';
       const box = anchor.getBoundingClientRect();
       const w = el.offsetWidth;
@@ -94,6 +95,7 @@ export function Popover({
       }
       x = Math.max(EDGE, Math.min(x, window.innerWidth - w - EDGE));
       el.style.maxHeight = `${maxH}px`;
+      if (prevScrollTop > 0) el.scrollTop = prevScrollTop;
       el.style.left = `${x}px`;
       el.style.top = `${y}px`;
       el.style.transformOrigin = `${up ? 'bottom' : 'top'} ${placement === 'bottom-end' ? 'right' : 'left'}`;
@@ -102,6 +104,13 @@ export function Popover({
     place();
     const onScroll = (event: Event) => {
       if (event.target instanceof Node && ref.current?.contains(event.target)) return;
+      if (
+        event.target instanceof Element &&
+        anchorRef.current &&
+        !event.target.contains(anchorRef.current)
+      ) {
+        return;
+      }
       place();
     };
     window.addEventListener('resize', place);

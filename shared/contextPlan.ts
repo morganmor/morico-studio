@@ -96,6 +96,10 @@ export interface PlanCompactionCheckpoint {
   summaryTokens?: number;
   trigger?: string;
   createdAt: number;
+  /** When false, this checkpoint summary is excluded from context injection while its coveredTurnIds stay compacted. Defaults to true. */
+  injected?: boolean;
+  /** Optional Markdown section titles excluded from context injection for this specific checkpoint. */
+  excludedSections?: string[];
 }
 
 export interface PlanCompaction {
@@ -105,7 +109,29 @@ export interface PlanCompaction {
   trigger?: string;
   createdAt: number;
   checkpoints?: PlanCompactionCheckpoint[];
+  /** Optional Markdown section titles excluded from context injection across all checkpoints in this conversation. */
+  excludedSections?: string[];
 }
+
+export interface CompactionSummarySection {
+  heading: string;
+  normalizedHeading: string;
+  body: string;
+  fullBlock: string;
+  tokens: number;
+}
+
+export const COMPACTION_STANDARD_SECTIONS = [
+  'Primary Request and Intent',
+  'Key Technical Concepts',
+  'Files and Code',
+  'Errors and Fixes',
+  'Pending Jobs',
+  'Goals & Todos',
+  'Current Work',
+  'Next Step',
+  'Critical Context',
+] as const;
 
 export interface PlanConversation {
   turns: PlanTurn[];
@@ -114,6 +140,101 @@ export interface PlanConversation {
 
 export function attachmentRefWireUrl(hash: string, mime: string): string {
   return `moriko-ref://${mime}/${hash}`;
+}
+
+export function normalizeCompactionSectionHeading(heading: string): string {
+  return heading.replace(/^#+\s*/, '').trim().toLowerCase();
+}
+
+export function parseCompactionSummarySections(summary: string): {
+  preamble: string;
+  sections: CompactionSummarySection[];
+} {
+  const lines = (summary ?? '').split(/\r?\n/);
+  const preambleLines: string[] = [];
+  const rawSections: Array<{ heading: string; bodyLines: string[]; rawLines: string[] }> = [];
+  let current: { heading: string; bodyLines: string[]; rawLines: string[] } | null = null;
+
+  for (const line of lines) {
+    const match = /^##+\s+(.+?)\s*$/.exec(line);
+    if (match) {
+      if (current) rawSections.push(current);
+      current = {
+        heading: match[1].trim(),
+        bodyLines: [],
+        rawLines: [line],
+      };
+    } else if (current) {
+      current.bodyLines.push(line);
+      current.rawLines.push(line);
+    } else {
+      preambleLines.push(line);
+    }
+  }
+  if (current) rawSections.push(current);
+
+  const sections: CompactionSummarySection[] = rawSections.map((sec) => {
+    const fullBlock = sec.rawLines.join('\n').trim();
+    return {
+      heading: sec.heading,
+      normalizedHeading: normalizeCompactionSectionHeading(sec.heading),
+      body: sec.bodyLines.join('\n').trim(),
+      fullBlock,
+      tokens: estimateTokens(fullBlock),
+    };
+  });
+
+  return {
+    preamble: preambleLines.join('\n').trim(),
+    sections,
+  };
+}
+
+export function mergeExcludedSectionLists(
+  globalExcluded?: readonly string[],
+  localExcluded?: readonly string[],
+): string[] {
+  if ((!globalExcluded || globalExcluded.length === 0) && (!localExcluded || localExcluded.length === 0)) {
+    return [];
+  }
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of [...(globalExcluded ?? []), ...(localExcluded ?? [])]) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    const norm = normalizeCompactionSectionHeading(trimmed);
+    if (!norm || seen.has(norm)) continue;
+    seen.add(norm);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+export function filterSummaryByExcludedSections(
+  summary: string,
+  excludedSections?: readonly string[],
+): string {
+  const trimmed = (summary ?? '').trim();
+  if (!trimmed || !excludedSections || excludedSections.length === 0) return trimmed;
+  const excludedSet = new Set(
+    excludedSections.map((entry) => normalizeCompactionSectionHeading(entry)).filter(Boolean),
+  );
+  if (excludedSet.size === 0) return trimmed;
+  const parsed = parseCompactionSummarySections(trimmed);
+  if (parsed.sections.length === 0) return trimmed;
+  const blocks: string[] = [];
+  if (parsed.preamble) blocks.push(parsed.preamble);
+  for (const section of parsed.sections) {
+    if (excludedSet.has(section.normalizedHeading)) continue;
+    if (section.fullBlock) blocks.push(section.fullBlock);
+  }
+  return blocks.join('\n\n').trim();
+}
+
+export function isCompactionCheckpointInjected(
+  checkpoint: Pick<PlanCompactionCheckpoint, 'injected'> | undefined | null,
+): boolean {
+  return Boolean(checkpoint) && checkpoint?.injected !== false;
 }
 
 export function getCompactionCheckpoints<T extends PlanCompactionCheckpoint>(
@@ -134,6 +255,12 @@ export function getCompactionCheckpoints<T extends PlanCompactionCheckpoint>(
       createdAt: compaction.createdAt,
     } as T,
   ];
+}
+
+export function getInjectedCompactionCheckpoints<T extends PlanCompactionCheckpoint>(
+  compaction: { summary?: string; coveredTurnIds?: string[]; trigger?: string; createdAt: number; checkpoints?: T[] } | undefined,
+): T[] {
+  return getCompactionCheckpoints(compaction).filter((cp) => isCompactionCheckpointInjected(cp));
 }
 
 export function allCoveredTurnIds(compaction: PlanCompaction | undefined): string[] {
@@ -158,7 +285,26 @@ export function allCoveredTurnIds(compaction: PlanCompaction | undefined): strin
   return out;
 }
 
-export function formatCumulativeSummary(checkpoints: readonly PlanCompactionCheckpoint[]): string {
+export function formatCumulativeSummary(
+  checkpoints: readonly PlanCompactionCheckpoint[],
+  globalExcludedSections?: readonly string[],
+): string {
+  const active = checkpoints
+    .filter((cp) => isCompactionCheckpointInjected(cp))
+    .map((cp) => ({
+      cp,
+      text: filterSummaryByExcludedSections(
+        cp.summary,
+        mergeExcludedSectionLists(globalExcludedSections, cp.excludedSections),
+      ),
+    }))
+    .filter((entry) => entry.text.length > 0);
+  if (active.length === 0) return '';
+  if (active.length === 1 && checkpoints.length === 1) return active[0].text;
+  return active.map(({ cp, text }) => `[Checkpoint ${cp.index}.0]\n${text}`).join('\n\n---\n\n');
+}
+
+export function formatAllCheckpointsSummary(checkpoints: readonly PlanCompactionCheckpoint[]): string {
   if (checkpoints.length === 0) return '';
   if (checkpoints.length === 1) return checkpoints[0].summary;
   return checkpoints.map((cp) => `[Checkpoint ${cp.index}.0]\n${cp.summary}`).join('\n\n---\n\n');
@@ -630,7 +776,9 @@ export function contextPlan<M extends PlanWireMessage = PlanWireMessage>(
   const covered = new Set(coveredList);
   const messages: M[] = [];
   const tags: Array<string | null> = [];
-  const compactionSummary = checkpoints.length > 0 ? formatCumulativeSummary(checkpoints) : null;
+  const formattedSummary =
+    checkpoints.length > 0 ? formatCumulativeSummary(checkpoints, compaction?.excludedSections) : '';
+  const compactionSummary = formattedSummary ? formattedSummary : null;
 
   const turns = conversation.turns ?? [];
   for (let index = 0; index < turns.length; index += 1) {
@@ -678,7 +826,7 @@ export function contextPlan<M extends PlanWireMessage = PlanWireMessage>(
     messages,
     tags,
     coveredTurnIds: coveredList,
-    hasSummary: checkpoints.length > 0,
+    hasSummary: Boolean(compactionSummary),
     compactionSummary,
   };
 }

@@ -1,9 +1,13 @@
+import 'dotenv/config';
 import { createLogger, defineConfig } from 'vite';
 import { resolve } from 'node:path';
 import { homedir } from 'node:os';
 import react from '@vitejs/plugin-react';
+import { devConfig, resolveApiPort, resolveProxyTarget, resolveWebPort } from './dev.ts';
 
-const proxyTarget = process.env.PROXY_TARGET ?? 'http://127.0.0.1:8826';
+const apiPort = resolveApiPort();
+const webPort = resolveWebPort();
+const proxyTarget = resolveProxyTarget();
 const MORIKO_HOME = process.env.MORIKO_HOME ?? resolve(homedir(), '.moriko-studio');
 const ADDONS_DIR = resolve(MORIKO_HOME, 'addons');
 const VITE_CACHE_DIR = resolve(homedir(), 'node_modules', '.vite-cache');
@@ -26,9 +30,13 @@ export default defineConfig({
   customLogger: viteLogger,
   plugins: [react()],
   cacheDir: VITE_CACHE_DIR,
+  define: {
+    __MORIKO_API_PORT__: JSON.stringify(apiPort),
+    __MORIKO_WEB_PORT__: JSON.stringify(webPort),
+  },
   server: {
-    port: 5588,
-    strictPort: false,
+    port: webPort,
+    strictPort: devConfig.strictWebPort,
     hmr: {
       overlay: false,
     },

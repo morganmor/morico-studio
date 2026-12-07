@@ -595,7 +595,7 @@ const midRunCompactingInFlight = new Set<string>();
 const midRunCompactedThisRun = new Set<string>();
 
 
-const userStoppedRuns = new Set<string>();
+const regeneratingInFlight = new Set<string>();
 
 
 const runSettled = new Set<string>();
@@ -755,7 +755,7 @@ async function resumeAfterInRunCompaction(
       return;
     }
 
-    if (!compacted || userStoppedRuns.has(conversationId)) return;
+    if (!compacted || stoppedStreams.has(conversationId)) return;
 
     await awaitConfigSync(conversationId);
     await flushServerSync();
@@ -831,7 +831,7 @@ async function settleMidRunCompaction(conversationId: string): Promise<void> {
     }
 
     if (!compacted) return;
-    if (userStoppedRuns.has(conversationId)) return;
+    if (stoppedStreams.has(conversationId)) return;
     if (afterState.genRunning[conversationId]) return;
     if (!(await serverRunGone(conversationId))) {
       afterState
@@ -1053,7 +1053,6 @@ export function useChatController() {
   const stopConversationRun = useCallback((id: string) => {
     const streamId = activeStreamIds.get(id) ?? storage.loadStreamIds()[id]?.streamId ?? null;
     stoppedStreams.set(id, streamId);
-    userStoppedRuns.add(id);
     useStore.getState().markRunStopped(id);
     activeStreamIds.delete(id);
     storage.clearStreamId(id);
@@ -1213,19 +1212,15 @@ export function useChatController() {
         conversationId = newConversation({ providerId, model });
       }
 
-      if (continueOnly && userStoppedRuns.has(conversationId)) {
-        return;
-      }
-
       const preflightController = new AbortController();
       preflightAbortControllers.set(conversationId, preflightController);
       try {
         await useStore.getState().hydrateConversation(conversationId);
-        if (preflightController.signal.aborted || (continueOnly && userStoppedRuns.has(conversationId))) {
+        if (preflightController.signal.aborted) {
           return;
         }
         await flushConfigSync(conversationId);
-        if (preflightController.signal.aborted || (continueOnly && userStoppedRuns.has(conversationId))) {
+        if (preflightController.signal.aborted) {
           return;
         }
       } finally {
@@ -1254,7 +1249,7 @@ export function useChatController() {
             storage.clearStreamId(conversationId);
           }
         } catch {  }
-        if (preflightController.signal.aborted || (continueOnly && userStoppedRuns.has(conversationId))) {
+        if (preflightController.signal.aborted) {
           return;
         }
         if (useStore.getState().genRunning[conversationId]) {
@@ -1286,12 +1281,15 @@ export function useChatController() {
 
       const controller = new AbortController();
       abortsRef.current.set(conversationId, controller);
+      if (!resume) {
+        stoppedStreams.delete(conversationId);
+        useStore.getState().clearRunStopped(conversationId);
+      }
       useStore.getState().setGenRunning(conversationId, true);
       const runStartEpoch = useStore.getState().genStartedAt[conversationId] ?? Date.now();
       ensureLivePolling();
       resetReattachBookkeeping(conversationId);
       if (!continueOnly && !resume) {
-        userStoppedRuns.delete(conversationId);
         midRunCompactedThisRun.delete(conversationId);
         pendingMidRunCompaction.delete(conversationId);
       }
@@ -2579,7 +2577,7 @@ export function useChatController() {
         runSettled.delete(conversationId);
       }
 
-      if (pendingFreezeContinue && !userStoppedRuns.has(conversationId) && !controller.signal.aborted) {
+      if (pendingFreezeContinue && !stoppedStreams.has(conversationId) && !controller.signal.aborted) {
         void send('', conversationId, undefined, { continueOnly: true });
       }
     },
@@ -2767,7 +2765,7 @@ export function useChatController() {
   const resumeAfterReconnect = useCallback(
     (conversationId: string) => {
       // A user Stop is never a connection loss: do not resurrect the run.
-      if (userStoppedRuns.has(conversationId)) {
+      if (stoppedStreams.has(conversationId) || !useStore.getState().genRunning[conversationId]) {
         autoRetryPending.current.delete(conversationId);
         useStore.getState().setGenRunning(conversationId, false);
         return;
@@ -2839,7 +2837,7 @@ export function useChatController() {
   const regenerate = useCallback(() => {
     const state = useStore.getState();
     const conversation = state.activeConversation();
-    if (!conversation || state.genRunning[conversation.id]) return;
+    if (!conversation || state.genRunning[conversation.id] || regeneratingInFlight.has(conversation.id)) return;
 
     const lastUserIndex = [...conversation.turns]
       .map((turn, index) => ({ turn, index }))
@@ -2853,10 +2851,17 @@ export function useChatController() {
       .filter((turn) => turn.role === 'assistant' || isGhostTurn(turn))
       .map((turn) => turn.id);
     if (droppedIds.length === 0) return;
-    state.dropTurns(conversation.id, droppedIds);
-    storage.saveContextId(conversation.id, uid());
 
-    void send('', conversation.id, undefined, { continueOnly: true });
+    regeneratingInFlight.add(conversation.id);
+    void (async () => {
+      try {
+        await state.dropTurns(conversation.id, droppedIds);
+        storage.saveContextId(conversation.id, uid());
+        await send('', conversation.id, undefined, { continueOnly: true });
+      } finally {
+        regeneratingInFlight.delete(conversation.id);
+      }
+    })();
   }, [send]);
 
   
@@ -2865,16 +2870,25 @@ export function useChatController() {
       const state = useStore.getState();
       const conversation = state.activeConversation();
       if (!conversation) return;
-      if (state.genRunning[conversation.id]) {
+      if (state.genRunning[conversation.id] || regeneratingInFlight.has(conversation.id)) {
         showNotice('send.alreadyGenerating');
         return;
       }
       const index = conversation.turns.findIndex((turn) => turn.id === turnId);
       if (index < 0) return;
       const droppedIds = conversation.turns.slice(index + 1).map((turn) => turn.id);
-      if (droppedIds.length > 0) state.dropTurns(conversation.id, droppedIds);
-      storage.saveContextId(conversation.id, uid());
-      void send('', conversation.id, undefined, { continueOnly: true });
+      regeneratingInFlight.add(conversation.id);
+      void (async () => {
+        try {
+          if (droppedIds.length > 0) {
+            await state.dropTurns(conversation.id, droppedIds);
+          }
+          storage.saveContextId(conversation.id, uid());
+          await send('', conversation.id, undefined, { continueOnly: true });
+        } finally {
+          regeneratingInFlight.delete(conversation.id);
+        }
+      })();
     },
     [send, showNotice],
   );
@@ -2884,17 +2898,38 @@ export function useChatController() {
     const state = useStore.getState();
     const conversation = state.activeConversation();
     if (!conversation) return;
-    if (state.genRunning[conversation.id]) {
+    if (state.genRunning[conversation.id] || regeneratingInFlight.has(conversation.id)) {
       showNotice('send.alreadyGenerating');
       return;
     }
     let lastIndex = conversation.turns.length - 1;
-    while (lastIndex >= 0 && isGhostTurn(conversation.turns[lastIndex])) lastIndex -= 1;
+    while (
+      lastIndex >= 0 &&
+      (isGhostTurn(conversation.turns[lastIndex]) ||
+        conversation.turns[lastIndex].kind === 'compaction' ||
+        conversation.turns[lastIndex].kind === 'restore' ||
+        conversation.turns[lastIndex].kind === 'harness-event' ||
+        conversation.turns[lastIndex].kind === 'goal-loop')
+    ) {
+      lastIndex -= 1;
+    }
     const lastTurn = conversation.turns[lastIndex];
-    const resumingFailure =
+    const resumableReasons = new Set([
+      'tool_errors',
+      'user_stop',
+      'length',
+      'max_tokens',
+      'MAX_TOKENS',
+      'stalled',
+      'context_budget',
+      'aborted',
+      'interrupted',
+    ]);
+    const resumingAssistant =
       lastTurn?.role === 'assistant' &&
-      (Boolean(lastTurn.error) || lastTurn.finishReason === 'tool_errors');
-    if (!lastTurn || (lastTurn.role !== 'user' && !resumingFailure)) {
+      (Boolean(lastTurn.error) ||
+        (typeof lastTurn.finishReason === 'string' && resumableReasons.has(lastTurn.finishReason)));
+    if (!lastTurn || (lastTurn.role !== 'user' && !resumingAssistant)) {
       showNotice('continue.needsUserTurn');
       return;
     }

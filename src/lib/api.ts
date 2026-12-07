@@ -1,3 +1,4 @@
+import { devConfig } from '../../dev';
 import type {
   AgentPermissionRequest,
   AskAnswer,
@@ -195,7 +196,6 @@ export async function deleteTodoApi(sessionId: string, todoId: string): Promise<
   if (!response.ok) await parseError(response);
 }
 
-
 export async function sweepTodosApi(sessionId: string): Promise<Todo[]> {
   const response = await fetch('/api/todos/sweep', {
     method: 'POST',
@@ -207,6 +207,111 @@ export async function sweepTodosApi(sessionId: string): Promise<Todo[]> {
   return payload.todos ?? [];
 }
 
+export async function exportTodosApi(sessionId: string): Promise<{
+  kind: 'moriko-todos-export';
+  version: 1;
+  exportedAt: string;
+  sourceSessionId: string;
+  todos: Todo[];
+}> {
+  const response = await fetch(`/api/todos/export?session=${encodeURIComponent(sessionId)}`);
+  if (!response.ok) await parseError(response);
+  return (await response.json()) as {
+    kind: 'moriko-todos-export';
+    version: 1;
+    exportedAt: string;
+    sourceSessionId: string;
+    todos: Todo[];
+  };
+}
+
+export async function importTodosApi(
+  sessionId: string,
+  payload: unknown,
+  mode: 'replace' | 'merge' = 'replace',
+): Promise<Todo[]> {
+  const response = await fetch('/api/todos/import', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ session: sessionId, payload, mode }),
+  });
+  if (!response.ok) await parseError(response);
+  const data = (await response.json()) as { todos?: Todo[] };
+  return data.todos ?? [];
+}
+
+export async function exportGoalsApi(sessionId: string): Promise<{
+  kind: 'moriko-goals-export';
+  version: 1;
+  exportedAt: string;
+  sourceSessionId: string;
+  goals: Goal[];
+}> {
+  const response = await fetch(`/api/goals/export?session=${encodeURIComponent(sessionId)}`);
+  if (!response.ok) await parseError(response);
+  return (await response.json()) as {
+    kind: 'moriko-goals-export';
+    version: 1;
+    exportedAt: string;
+    sourceSessionId: string;
+    goals: Goal[];
+  };
+}
+
+export async function importGoalsApi(
+  sessionId: string,
+  payload: unknown,
+  mode: 'replace' | 'merge' = 'replace',
+): Promise<Goal[]> {
+  const response = await fetch('/api/goals/import', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ session: sessionId, payload, mode }),
+  });
+  if (!response.ok) await parseError(response);
+  const data = (await response.json()) as { goals?: Goal[] };
+  return data.goals ?? [];
+}
+
+export async function exportCompactionApi(conversationId: string): Promise<{
+  kind: 'moriko-compaction-export';
+  version: 1;
+  exportedAt: string;
+  sourceConversationId: string;
+  compaction: import('../types').ConversationCompaction | null;
+}> {
+  const response = await fetch(`/api/conversations/${encodeURIComponent(conversationId)}/compaction/export`);
+  if (!response.ok) await parseError(response);
+  return (await response.json()) as {
+    kind: 'moriko-compaction-export';
+    version: 1;
+    exportedAt: string;
+    sourceConversationId: string;
+    compaction: import('../types').ConversationCompaction | null;
+  };
+}
+
+export async function importCompactionApi(
+  conversationId: string,
+  payload: unknown,
+  mode: 'replace' | 'merge' = 'replace',
+): Promise<{
+  compaction: import('../types').ConversationCompaction | null;
+  liveContext?: LiveContextTelemetry;
+  summary?: ConversationSummary;
+}> {
+  const response = await fetch(`/api/conversations/${encodeURIComponent(conversationId)}/compaction/import`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ payload, mode }),
+  });
+  if (!response.ok) await parseError(response);
+  return (await response.json()) as {
+    compaction: import('../types').ConversationCompaction | null;
+    liveContext?: LiveContextTelemetry;
+    summary?: ConversationSummary;
+  };
+}
 export async function cancelReminderApi(sessionId: string, reminderId: string): Promise<void> {
   const response = await fetch(
     `/api/reminders/${encodeURIComponent(reminderId)}?session=${encodeURIComponent(sessionId)}`,
@@ -1856,8 +1961,9 @@ export async function* streamChat(options: ChatStreamOptions): AsyncGenerator<St
     if (options.signal?.aborted || (error instanceof Error && error.name === 'AbortError')) {
       throw error;
     }
+    const apiPort = typeof __MORIKO_API_PORT__ === 'number' ? __MORIKO_API_PORT__ : devConfig.apiPort;
     throw new ApiError(
-      'Cannot reach the local Moriko proxy (port 8791). Start the server — `npm start` — and try again.',
+      `Cannot reach the local Moriko proxy (port ${apiPort}). Start the server — \`npm start\` — and try again.`,
       503,
     );
   }

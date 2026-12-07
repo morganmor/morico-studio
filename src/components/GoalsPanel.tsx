@@ -4,6 +4,7 @@ import {
   Check,
   ChevronDown,
   CircleSlash,
+  Download,
   Flag,
   ListTodo,
   Loader2,
@@ -12,10 +13,11 @@ import {
   Pause,
   Target,
   Trash2,
+  Upload,
   X,
 } from './icons';
 
-import { cancelReminderApi, deleteGoalApi, patchGoal } from '../lib/api';
+import { cancelReminderApi, deleteGoalApi, downloadJson, exportGoalsApi, importGoalsApi, patchGoal } from '../lib/api';
 import type { Goal, Reminder } from '../types';
 import { useStore } from '../store/useStore';
 import { Tip, cx } from './ui';
@@ -43,10 +45,32 @@ export function GoalsPanel({ open, onClose }: GoalsPanelProps) {
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const rootRef = useRef<HTMLElement>(null);
+  const importInputRef = useRef<HTMLInputElement>(null);
 
   const sessionId = conversation?.id;
   const goals = conversation?.goals ?? [];
   const [reminders, setReminders] = useState<Reminder[]>([]);
+
+  const handleExportGoals = async () => {
+    if (!sessionId) return;
+    try {
+      const bundle = await exportGoalsApi(sessionId);
+      downloadJson(`goals-plan-${sessionId}.json`, bundle);
+    } catch (cause) {
+      showNotice('goal.updateFailed', undefined, cause instanceof Error ? { detail: cause.message } : undefined);
+    }
+  };
+
+  const handleImportGoals = async (file: File) => {
+    if (!sessionId) return;
+    try {
+      const parsed = JSON.parse(await file.text()) as unknown;
+      const next = await importGoalsApi(sessionId, parsed, 'merge');
+      setConversationGoals(sessionId, next);
+    } catch (cause) {
+      showNotice('goal.updateFailed', undefined, cause instanceof Error ? { detail: cause.message } : undefined);
+    }
+  };
 
   useEffect(() => {
     if (!open || !sessionId) return;
@@ -154,10 +178,31 @@ export function GoalsPanel({ open, onClose }: GoalsPanelProps) {
         animation: 'mIn .25s var(--ease)',
       }}
     >
-      <header style={{ display: 'flex', alignItems: 'center', gap: 10, borderBottom: '1px solid var(--line)', padding: '12px 16px' }}>
+      <header style={{ display: 'flex', alignItems: 'center', gap: 8, borderBottom: '1px solid var(--line)', padding: '12px 16px' }}>
         <Target className="ic" style={{ color: 'rgb(var(--c-accent))' }} aria-hidden="true" />
         <h2 style={{ margin: 0, minWidth: 0, flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 14, fontWeight: 600, color: 'rgb(var(--c-ink))' }}>Goals &amp; plans</h2>
         {loading ? <Loader2 className="ic spin" style={{ color: 'var(--faint)' }} aria-hidden="true" /> : null}
+        {sessionId ? (
+          <>
+            <button type="button" className="ib sm" title="Import goals-plan.json" aria-label="Import goals" onClick={() => importInputRef.current?.click()}>
+              <Upload className="ic" aria-hidden="true" />
+            </button>
+            <button type="button" className="ib sm" title="Export goals-plan.json" aria-label="Export goals" onClick={() => void handleExportGoals()}>
+              <Download className="ic" aria-hidden="true" />
+            </button>
+            <input
+              ref={importInputRef}
+              type="file"
+              accept="application/json,.json"
+              hidden
+              onChange={(event) => {
+                const file = event.target.files?.[0];
+                event.target.value = '';
+                if (file) void handleImportGoals(file);
+              }}
+            />
+          </>
+        ) : null}
         <button type="button" className="ib" aria-label="Close goals panel" onClick={onClose}>
           <X className="ic" aria-hidden="true" />
         </button>

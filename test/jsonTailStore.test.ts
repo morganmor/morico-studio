@@ -110,16 +110,16 @@ test('turnMirror holds NVMe disk flush while tool_call is in-flight and appends 
   mirror.apply({ type: 'tool_call', toolCallId: 'c1', serverName: 'Workspace', toolName: 'read_file', args: '{"path":"a.ts"}' });
   await new Promise((resolve) => setTimeout(resolve, 40));
   await storeMod.flushConversationWrites();
-  assert.equal(storeMod.getTailCursorStats(convId).hasCursor, false, 'disk write must wait while tool_call is in-flight');
+  assert.equal(storeMod.getTailCursorStats(convId).segmentCount, 0, 'disk write must wait while tool_call is in-flight');
+  assert.equal(storeMod.getTailCursorStats(convId).tailAppends, beforeStats.tailAppends, 'no tail append may fire while tool_call is in-flight');
 
-  // Complete tool #1 -> batch #1 establishes the tail cursor.
+  // Complete tool #1 -> batch #1 appends directly via tail-seek without a second full rewrite.
   mirror.apply({ type: 'tool_result', toolCallId: 'c1', serverName: 'Workspace', toolName: 'read_file', ok: true, summary: 'done 1' });
   await storeMod.flushConversationWrites();
   const afterBatch1 = storeMod.getTailCursorStats(convId);
   assert.equal(afterBatch1.hasCursor, true);
   assert.equal(afterBatch1.segmentCount, 1);
-  assert.equal(afterBatch1.fullWrites, beforeStats.fullWrites + 1);
-
+  assert.equal(afterBatch1.fullWrites, beforeStats.fullWrites);
   // Accumulate tools #2..#3 inside the window, keep #4 in-flight across the window boundary,
   // then complete #4 -> ALL THREE (#2..#4) MUST append in ONE tail-seek write without a full rewrite!
   for (let i = 2; i <= 3; i += 1) {

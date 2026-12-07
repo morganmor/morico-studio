@@ -746,6 +746,8 @@ export interface CompactionCheckpoint {
   createdAt: number;
   summaryTokens?: number;
   sourceTokens?: number;
+  injected?: boolean;
+  excludedSections?: string[];
 }
 
 export interface ConversationCompaction {
@@ -754,6 +756,7 @@ export interface ConversationCompaction {
   trigger: 'manual' | 'threshold' | 'context-limit';
   createdAt: number;
   checkpoints?: CompactionCheckpoint[];
+  excludedSections?: string[];
 }
 
 export interface Conversation {

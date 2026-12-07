@@ -86,7 +86,7 @@ interface WorkspaceTree {
   lastPersistAt: number;
 }
 
-const DEBOUNCE_MS = 300;
+const DEBOUNCE_MS = 60_000;
 export const TREE_DEPTH_CAP = 8;
 export const TREE_NODE_CAP = 20_000;
 const PERSIST_MIN_INTERVAL_MS = 2000;
@@ -102,6 +102,35 @@ const BUILTIN_IGNORED_NAMES = new Set(['.DS_Store', 'Thumbs.db', 'desktop.ini'])
 
 
 const trees = new Map<string, WorkspaceTree>();
+let activeTerminalRuns = 0;
+
+export function beginTerminalTreeFreeze(): void {
+  activeTerminalRuns += 1;
+  for (const tree of trees.values()) {
+    if (tree.debounceTimer) {
+      clearTimeout(tree.debounceTimer);
+      tree.debounceTimer = null;
+    }
+  }
+}
+
+export function endTerminalTreeFreeze(): void {
+  activeTerminalRuns = Math.max(0, activeTerminalRuns - 1);
+  if (activeTerminalRuns > 0) return;
+  for (const tree of trees.values()) {
+    if (tree.debounceTimer) {
+      clearTimeout(tree.debounceTimer);
+      tree.debounceTimer = null;
+    }
+    if (tree.pendingPaths.size > 0) {
+      try {
+        applyDebounced(tree);
+      } catch (error) {
+        console.error('[treeIndex] post-terminal sync failed:', error);
+      }
+    }
+  }
+}
 
 
 function defaultRules(): IgnoreRules {
@@ -256,21 +285,19 @@ function snapshotFile(workspaceId: string): string {
 }
 
 function persistTree(tree: WorkspaceTree): void {
-  try {
-    const snapshot: TreeSnapshot = {
-      version: 1,
-      workspaceId: tree.workspaceId,
-      workspacePath: tree.workspacePath,
-      builtAt: tree.builtAt,
-      rules: tree.rules,
-      stats: tree.stats,
-      root: tree.root,
-    };
-    atomicWriteJson(snapshotFile(tree.workspaceId), snapshot);
-    tree.lastPersistAt = Date.now();
-  } catch (error) {
+  const snapshot: TreeSnapshot = {
+    version: 1,
+    workspaceId: tree.workspaceId,
+    workspacePath: tree.workspacePath,
+    builtAt: tree.builtAt,
+    rules: tree.rules,
+    stats: tree.stats,
+    root: tree.root,
+  };
+  tree.lastPersistAt = Date.now();
+  void atomicWriteJsonAsync(snapshotFile(tree.workspaceId), snapshot).catch((error) => {
     console.error('[treeIndex] snapshot persist failed:', error);
-  }
+  });
 }
 
 function loadSnapshot(workspaceId: string): TreeSnapshot | null {
@@ -378,10 +405,25 @@ function insertDirNode(root: TreeNode, relPath: string, rootAbs: string): void {
 }
 
 
+function isRelPathIgnored(relPath: string, rules: IgnoreRules): boolean {
+  const segments = relPath.split('/');
+  for (let i = 0; i < segments.length - 1; i += 1) {
+    const seg = segments[i];
+    if (!seg || BUILTIN_IGNORED_NAMES.has(seg) || isIgnoredDir(seg, rules)) {
+      return true;
+    }
+  }
+  const leaf = segments[segments.length - 1] ?? '';
+  if (!leaf || BUILTIN_IGNORED_NAMES.has(leaf)) return true;
+  return false;
+}
+
 function classifyPath(tree: WorkspaceTree, absPath: string): TreeChangeEvent | null {
   const relPath = toRelPath(tree.workspacePath, absPath);
   if (!relPath) return null;
+  if (isRelPathIgnored(relPath, tree.rules)) return null;
   const name = path.basename(relPath);
+  if (isIgnoredDir(name, tree.rules) || isIgnoredFile(relPath, name, tree.rules)) return null;
   const topLevel = !relPath.includes('/');
 
   let stats: ReturnType<typeof safeStat> = null;
@@ -400,13 +442,12 @@ function classifyPath(tree: WorkspaceTree, absPath: string): TreeChangeEvent | n
   }
 
   if (isDir) {
-    if (isIgnoredDir(name, tree.rules) && topLevel) return null;
+    if (isIgnoredDir(name, tree.rules)) return null;
     const existing = findNode(tree.root, relPath);
     if (existing?.kind === 'dir') return null;
     return { workspaceId: tree.workspaceId, version: tree.version, op: 'add', relPath, kind: 'dir' };
   }
 
-  if (BUILTIN_IGNORED_NAMES.has(name) || isIgnoredFile(relPath, name, tree.rules)) return null;
   const existing = findNode(tree.root, relPath);
   if (existing?.kind === 'file') {
     if (existing.mtimeMs === stats.mtimeMs && existing.size === stats.size) return null;
@@ -417,6 +458,7 @@ function classifyPath(tree: WorkspaceTree, absPath: string): TreeChangeEvent | n
 }
 
 function applyDebounced(tree: WorkspaceTree): void {
+  if (activeTerminalRuns > 0) return;
   const batch = [...tree.pendingPaths];
   tree.pendingPaths.clear();
   if (batch.length === 0) return;
@@ -427,9 +469,6 @@ function applyDebounced(tree: WorkspaceTree): void {
     if (event) events.push(event);
   }
   if (events.length === 0) return;
-
-  tree.version += 1;
-  for (const event of events) event.version = tree.version;
 
   let needsRebuild = false;
   for (const event of events) {
@@ -455,6 +494,14 @@ function applyDebounced(tree: WorkspaceTree): void {
     }
   }
 
+  if (needsRebuild) {
+    void refreshTree(tree.workspaceId);
+    return;
+  }
+
+  tree.version += 1;
+  for (const event of events) event.version = tree.version;
+
   tree.stats = computeStats(tree.root);
   tree.builtAt = Date.now();
 
@@ -464,19 +511,27 @@ function applyDebounced(tree: WorkspaceTree): void {
     }
   }
 
+  const outbound: TreeChangeEvent[] =
+    events.length === 1
+      ? events
+      : [
+          {
+            workspaceId: tree.workspaceId,
+            version: tree.version,
+            op: 'rebuild',
+            relPath: '',
+            kind: 'dir',
+          },
+        ];
+
   for (const listener of tree.listeners) {
-    for (const event of events) {
+    for (const event of outbound) {
       try {
         listener(event);
       } catch (error) {
         console.error('[treeIndex] listener failed:', error);
       }
     }
-  }
-
-  if (needsRebuild) {
-    void refreshTree(tree.workspaceId);
-    return;
   }
 
   if (Date.now() - tree.lastPersistAt > PERSIST_MIN_INTERVAL_MS) persistTree(tree);
@@ -516,6 +571,7 @@ function startWatcher(tree: WorkspaceTree): void {
 }
 
 function scheduleApply(tree: WorkspaceTree): void {
+  if (activeTerminalRuns > 0) return;
   if (tree.debounceTimer) return;
   tree.debounceTimer = setTimeout(() => {
     tree.debounceTimer = null;

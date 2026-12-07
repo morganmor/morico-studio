@@ -1,7 +1,7 @@
-import { Router } from 'express';
+import { Router, type Request, type Response } from 'express';
 
 import { asyncRoute, HttpError } from '../http.js';
-import { createTodo, deleteTodo, listTodos, sweepTodos, updateTodo } from './store.js';
+import { createTodo, deleteTodo, exportTodosBundle, importTodos, listTodos, sweepTodos, updateTodo } from './store.js';
 
 
 export function todosRouter(): Router {
@@ -13,14 +13,31 @@ export function todosRouter(): Router {
     return session;
   }
 
-  router.get('/', (req, res) => {
+  router.get('/', (req: Request, res: Response) => {
     const session = requireSession(req.query.session);
     res.json({ todos: listTodos(session) });
   });
 
+  router.get('/export', (req: Request, res: Response) => {
+    const session = requireSession(req.query.session);
+    res.json(exportTodosBundle(session));
+  });
+
+  router.post(
+    '/import',
+    asyncRoute(async (req: Request, res: Response) => {
+      const body = req.body as { session?: unknown; payload?: unknown; todos?: unknown; mode?: unknown };
+      const session = requireSession(body?.session);
+      const mode = body?.mode === 'merge' ? 'merge' : 'replace';
+      const source = body?.payload !== undefined ? body.payload : body?.todos !== undefined ? body.todos : body;
+      const todos = importTodos(session, source, mode);
+      res.json({ ok: true, todos });
+    }),
+  );
+
   router.post(
     '/',
-    asyncRoute(async (req, res) => {
+    asyncRoute(async (req: Request, res: Response) => {
       const body = req.body as { session?: unknown; text?: unknown; priority?: unknown; notes?: unknown };
       const session = requireSession(body?.session);
       try {
@@ -33,11 +50,11 @@ export function todosRouter(): Router {
 
   router.patch(
     '/:todoId',
-    asyncRoute(async (req, res) => {
+    asyncRoute(async (req: Request, res: Response) => {
       const body = req.body as Record<string, unknown>;
       const session = requireSession(body?.session);
       try {
-        res.json({ todo: updateTodo(session, req.params.todoId, body) });
+        res.json({ todo: updateTodo(session, String(req.params.todoId ?? ''), body) });
       } catch (error) {
         throw new HttpError(404, error instanceof Error ? error.message : 'Unknown todo.');
       }
@@ -46,20 +63,18 @@ export function todosRouter(): Router {
 
   router.delete(
     '/:todoId',
-    (req, res) => {
+    (req: Request, res: Response) => {
       const session = requireSession(req.query.session);
-      if (!deleteTodo(session, req.params.todoId)) {
+      if (!deleteTodo(session, String(req.params.todoId ?? ''))) {
         throw new HttpError(404, 'Unknown todo.');
       }
       res.status(204).end();
     },
   );
 
-  // End-of-turn sweep: stamps every completed todo (all-done turns only) with
-  // sweptAt — the panel hides them, todos.json keeps the data.
   router.post(
     '/sweep',
-    (req, res) => {
+    (req: Request, res: Response) => {
       const session = requireSession(req.body?.session);
       const result = sweepTodos(session);
       res.json(result);

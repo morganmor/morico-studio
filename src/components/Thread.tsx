@@ -1,6 +1,5 @@
 import {
   memo,
-  startTransition,
   useCallback,
   useEffect,
   useId,
@@ -59,7 +58,15 @@ import { formatToolArgsForDisplay, formatToolDisplayName } from '../lib/toolDisp
 import { getToolSegmentMeta, resolveToolDisplayTarget } from '../lib/toolSegmentMeta';
 import { formatByteSize } from '../lib/uiHelpers';
 import { isGhostTurn, nextSegmentId, reasoningDisclosureOpen } from '../lib/turns';
-import { unemittedTurnSteers } from '../lib/compaction';
+import {
+  buildCompactionSystemInjection,
+  COMPACTION_INJECTION_ID,
+} from '../../shared/compactionChain';
+import {
+  getCompactionCheckpoints,
+  isCompactionCheckpointInjected,
+  unemittedTurnSteers,
+} from '../lib/compaction';
 import { flushUiStateBeacon, storage } from '../lib/storage';
 
 
@@ -469,15 +476,14 @@ export const Thread = memo(function Thread({ turns, streaming, bottomPad = 144, 
   }, []);
 
   const deferredTurns = turns;
-  const showPendingCompactionCard =
-    compactingLive &&
-    !deferredTurns.some((turn) => turn.kind === 'compaction' && !turn.compactionMeta);
-  const streamSignature = `${threadStreamSignature(deferredTurns)}${showPendingCompactionCard ? '|cp-live' : ''}`;
-  const { endRef, navigateTo, jumpToTurnStart, jumpToTurnEnd, reanchorToEdge, teleportTo, pinnedRef } = useStickToBottom(streamSignature);
-
-  
   const hiddenCount = Math.max(0, deferredTurns.length - windowSize);
   const visibleTurns = hiddenCount > 0 ? deferredTurns.slice(hiddenCount) : deferredTurns;
+
+  const showPendingCompactionCard =
+    compactingLive &&
+    !visibleTurns.some((turn) => turn.kind === 'compaction' && !turn.compactionMeta);
+  const streamSignature = `${threadStreamSignature(visibleTurns)}${showPendingCompactionCard ? '|cp-live' : ''}`;
+  const { endRef, navigateTo, jumpToTurnStart, jumpToTurnEnd, reanchorToEdge, teleportTo, pinnedRef } = useStickToBottom(streamSignature);
 
   
   const previousFirstTurn = useCallback(() => {
@@ -528,7 +534,7 @@ export const Thread = memo(function Thread({ turns, streaming, bottomPad = 144, 
   const settleRafRef = useRef(0);
   const settleStableRef = useRef(0);
   const settleDeadlineRef = useRef(0);
-  const SETTLE_MAX_MS = 8_000;
+  const SETTLE_MAX_MS = 1_500;
   const stopSettling = useCallback(() => {
     if (settleRafRef.current) cancelAnimationFrame(settleRafRef.current);
     settleRafRef.current = 0;
@@ -562,7 +568,7 @@ export const Thread = memo(function Thread({ turns, streaming, bottomPad = 144, 
       if (Math.abs(drift) > 2) {
         scroller.scrollTop += drift;
         settleStableRef.current = 0;
-      } else if ((settleStableRef.current += 1) >= 30) {
+      } else if ((settleStableRef.current += 1) >= 4) {
         settleRafRef.current = 0;
         anchorPhaseRef.current = 'idle';
         return;
@@ -686,23 +692,22 @@ export const Thread = memo(function Thread({ turns, streaming, bottomPad = 144, 
       anchorPhaseRef.current = 'idle';
       return;
     }
+    if (deferredTurns.length === 0) return;
+    const inCurrentWindow = visibleTurns.some((turn) => turn.id === anchor.turnId);
+    if (!inCurrentWindow) {
+      // Never auto-expand the 40-turn initial window for an older saved anchor.
+      anchorRef.current = null;
+      anchorPhaseRef.current = 'idle';
+      return;
+    }
     const scroller = resolveThreadScroller(endRef.current);
     if (!scroller) return;
     const row = scroller.querySelector<HTMLElement>(
       `[data-turnid="${CSS.escape(anchor.turnId)}"]`,
     );
     if (!row) {
-      if (deferredTurns.length === 0) return;
-      if (windowSize < deferredTurns.length) {
-        const sisa = deferredTurns.length - windowSize;
-        startTransition(() =>
-          setWindowSize((size) =>
-            Math.min(deferredTurns.length, size + Math.max(WINDOW_CHUNK, Math.ceil(sisa / 4))),
-          ),
-        );
-      } else {
-        anchorPhaseRef.current = 'idle';
-      }
+      anchorRef.current = null;
+      anchorPhaseRef.current = 'idle';
       return;
     }
     anchorPhaseRef.current = 'settling';
@@ -712,7 +717,7 @@ export const Thread = memo(function Thread({ turns, streaming, bottomPad = 144, 
       row.getBoundingClientRect().top - scroller.getBoundingClientRect().top - anchor.offset;
     teleportTo(scroller.scrollTop + delta);
     startSettling();
-  }, [deferredTurns, windowSize, endRef, teleportTo, startSettling]);
+  }, [deferredTurns.length, visibleTurns, windowSize, endRef, teleportTo, startSettling]);
 
   const turnNumbers = useMemo(() => {
     const numbers: number[] = [];
@@ -740,7 +745,16 @@ export const Thread = memo(function Thread({ turns, streaming, bottomPad = 144, 
   });
 
   let effectiveLastIndex = deferredTurns.length - 1;
-  while (effectiveLastIndex >= 0 && isGhostTurn(deferredTurns[effectiveLastIndex])) effectiveLastIndex -= 1;
+  while (
+    effectiveLastIndex >= 0 &&
+    (isGhostTurn(deferredTurns[effectiveLastIndex]) ||
+      deferredTurns[effectiveLastIndex].kind === 'compaction' ||
+      deferredTurns[effectiveLastIndex].kind === 'restore' ||
+      deferredTurns[effectiveLastIndex].kind === 'harness-event' ||
+      deferredTurns[effectiveLastIndex].kind === 'goal-loop')
+  ) {
+    effectiveLastIndex -= 1;
+  }
 
   return (
     <div
@@ -1029,6 +1043,58 @@ function formatProcessingMs(ms: number): string {
   return `${pad(hours)}.${pad(minutes)}.${pad(seconds)}`;
 }
 
+const LiveProcessingTimer = memo(function LiveProcessingTimer({
+  withIcon = false,
+}: {
+  withIcon?: boolean;
+}) {
+  const runStartedAt = useStore((state) =>
+    state.activeId ? state.genStartedAt[state.activeId] : undefined,
+  );
+  const [liveElapsedMs, setLiveElapsedMs] = useState(() =>
+    runStartedAt !== undefined ? Math.max(0, Date.now() - runStartedAt) : 0,
+  );
+  useEffect(() => {
+    if (runStartedAt === undefined) {
+      setLiveElapsedMs(0);
+      return;
+    }
+    const tick = () => setLiveElapsedMs(Math.max(0, Date.now() - runStartedAt));
+    tick();
+    const timer = window.setInterval(tick, 1000);
+    return () => window.clearInterval(timer);
+  }, [runStartedAt]);
+
+  return (
+    <Tip label="Processing time (live)">
+      <span
+        className={withIcon ? 'meta' : undefined}
+        style={
+          withIcon
+            ? {
+                marginLeft: 4,
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 6,
+                fontSize: 14,
+                fontVariantNumeric: 'tabular-nums',
+                color: 'var(--faint)',
+              }
+            : {
+                marginLeft: 4,
+                fontSize: 14,
+                fontVariantNumeric: 'tabular-nums',
+                color: 'var(--faint)',
+              }
+        }
+      >
+        {withIcon ? <Clock3 className="ic" aria-hidden="true" /> : null}
+        {formatProcessingMs(liveElapsedMs)}
+      </span>
+    </Tip>
+  );
+});
+
 const MessageRow = memo(function MessageRow({
   turn,
   isLast,
@@ -1080,19 +1146,7 @@ const MessageRow = memo(function MessageRow({
     return pendingPermissions[0] ?? null;
   }, [isLast, streaming, turn.segments, pendingPermissions]);
   
-  const runStartedAt = useStore((state) => (state.activeId ? state.genStartedAt[state.activeId] : undefined));
   const runActive = streaming && isLast;
-  const [liveElapsedMs, setLiveElapsedMs] = useState(0);
-  useEffect(() => {
-    if (!runActive || runStartedAt === undefined) {
-      setLiveElapsedMs(0);
-      return;
-    }
-    const tick = () => setLiveElapsedMs(Math.max(0, Date.now() - runStartedAt));
-    tick();
-    const timer = window.setInterval(tick, 1000);
-    return () => window.clearInterval(timer);
-  }, [runActive, runStartedAt]);
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState('');
 
@@ -1102,7 +1156,14 @@ const MessageRow = memo(function MessageRow({
         <CompactionCard
           turn={turn}
           live={compactingLive && !turn.compactionMeta}
-          onDelete={() => onDeleteTurn(turn.id)}
+          onDelete={() => {
+            const activeConversationId = useStore.getState().activeId;
+            if (!activeConversationId) return;
+            void useStore.getState().deleteCompactionCheckpoint(activeConversationId, {
+              turnId: turn.id,
+              checkpointIndex: turn.compactionMeta?.checkpointIndex,
+            });
+          }}
         />
       </div>
     );
@@ -1435,6 +1496,72 @@ const MessageRow = memo(function MessageRow({
   const showCaret =
     isLast && streaming && !turn.content && !turn.reasoning && !turn.segments?.length;
 
+  const turnRunning = isLast && streaming;
+  const pillLayout = useMemo(() => {
+    if (!segmentsView.some((segment) => segment.type === 'tool' || segment.type === 'reasoning')) {
+      return null;
+    }
+    const rows: PillRowish[] = [];
+    let finalText: Extract<TurnSegment, { type: 'text' }> | null = null;
+    segmentsView.forEach((segment) => {
+      if (segment.type === 'text') {
+        if (!segment.text) return;
+        if (turnRunning) {
+          rows.push({ kind: 'interm', segment });
+          return;
+        }
+        if (finalText) rows.push({ kind: 'interm', segment: finalText });
+        finalText = segment;
+        return;
+      }
+      if (finalText) rows.push({ kind: 'interm', segment: finalText });
+      finalText = null;
+      if (segment.type === 'steer') {
+        rows.push({ kind: 'steer', segment });
+      } else if (segment.type === 'compaction') {
+        rows.push({ kind: 'compaction', segment });
+      } else {
+        rows.push({ kind: 'activity', segment });
+      }
+    });
+
+    const finalTextOut = finalText as Extract<TurnSegment, { type: 'text' }> | null;
+    const hoistedVisualSegment = (() => {
+      if (turnRunning) return null;
+      for (let i = segmentsView.length - 1; i >= 0; i--) {
+        const segment = segmentsView[i];
+        if (segment.type === 'tool' && segment.visual) return segment;
+        if (segment.type === 'text' || segment.type === 'reasoning') continue;
+        return null;
+      }
+      return null;
+    })();
+    const hoistedVisual = hoistedVisualSegment?.visual ?? null;
+    const hoistedImageUrls = (() => {
+      const urls: string[] = [];
+      for (const segment of segmentsView) {
+        if (segment.type !== 'tool') continue;
+        for (const url of localImageUrls(segment)) {
+          if (!urls.includes(url)) urls.push(url);
+        }
+      }
+      return urls.slice(0, 4);
+    })();
+    const lastVisualSegmentById = buildLastVisualSegmentMap(segmentsView);
+    const supersededVisualSegments = new Set<TurnSegment>();
+    for (const segment of segmentsView) {
+      if (isSupersededVisual(segment, lastVisualSegmentById)) supersededVisualSegments.add(segment);
+    }
+    return {
+      rows,
+      finalTextOut,
+      hoistedVisualSegment,
+      hoistedVisual,
+      hoistedImageUrls,
+      supersededVisualSegments,
+    };
+  }, [segmentsView, turnRunning]);
+
   return (
     <div className={cx('msg', runActive && 'live', isEffectivelyLast && 'last')} style={{ display: 'flex', gap: 12, position: 'relative' }}>
       {}
@@ -1450,103 +1577,37 @@ const MessageRow = memo(function MessageRow({
       ) : null}
 
       {}
-      {segmentsView.some((segment) => segment.type === 'tool' || segment.type === 'reasoning') ? (
-        (() => {
-          type PillRow =
-            | { kind: 'activity'; segment: Extract<TurnSegment, { type: 'tool' | 'reasoning' }> }
-            | { kind: 'interm'; segment: Extract<TurnSegment, { type: 'text' }> }
-            | { kind: 'steer'; segment: Extract<TurnSegment, { type: 'steer' }> }
-            | { kind: 'compaction'; segment: Extract<TurnSegment, { type: 'compaction' }> };
-
-          const turnRunning = isLast && streaming;
-          const rows: PillRow[] = [];
-          let finalText: Extract<TurnSegment, { type: 'text' }> | null = null;
-          segmentsView.forEach((segment) => {
-            if (segment.type === 'text') {
-              if (!segment.text) return;
-              if (turnRunning) {
-                rows.push({ kind: 'interm', segment });
-                return;
-              }
-              if (finalText) rows.push({ kind: 'interm', segment: finalText });
-              finalText = segment;
-              return;
-            }
-            if (finalText) rows.push({ kind: 'interm', segment: finalText });
-            finalText = null;
-            if (segment.type === 'steer') {
-              rows.push({ kind: 'steer', segment });
-            } else if (segment.type === 'compaction') {
-              rows.push({ kind: 'compaction', segment });
-            } else {
-              rows.push({ kind: 'activity', segment });
-            }
-          });
-
-          const finalTextOut = finalText as Extract<TurnSegment, { type: 'text' }> | null;
-
-          const hoistedVisualSegment = (() => {
-            if (turnRunning) return null;
-            for (let i = segmentsView.length - 1; i >= 0; i--) {
-              const segment = segmentsView[i];
-              if (segment.type === 'tool' && segment.visual) return segment;
-              if (segment.type === 'text' || segment.type === 'reasoning') continue;
-              return null;
-            }
-            return null;
-          })();
-          const hoistedVisual = hoistedVisualSegment?.visual ?? null;
-          
-          const hoistedImageUrls = (() => {
-            const urls: string[] = [];
-            for (const segment of segmentsView) {
-              if (segment.type !== 'tool') continue;
-              for (const url of localImageUrls(segment)) {
-                if (!urls.includes(url)) urls.push(url);
-              }
-            }
-            return urls.slice(0, 4);
-          })();
-          
-          const lastVisualSegmentById = buildLastVisualSegmentMap(segmentsView);
-          const supersededVisualSegments = new Set<TurnSegment>();
-          for (const segment of segmentsView) {
-            if (isSupersededVisual(segment, lastVisualSegmentById)) supersededVisualSegments.add(segment);
-          }
-
-          return (
-            <>
-              {rows.length > 0 || (isLast && streaming && (turn.building !== undefined || turn.inFlightTool !== undefined)) ? (
-                <RunPill
-                  activity={rows}
-                  running={isLast && streaming}
-                  turnId={turn.id}
-                  reasoningKeepOpen={keepReasoningOpen}
-                  processingMs={turn.processingMs}
-                  building={turn.building}
-                  inFlightTool={isLast && streaming ? turn.inFlightTool : undefined}
-                  stopped={turn.finishReason === 'user_stop' || turn.finishReason === 'aborted'}
-                  waitingPermission={waitingPermission}
-                  onClearReasoning={onClearReasoning}
-                  onFullscreenVisual={onFullscreenVisual}
-                  suppressVisual={hoistedVisualSegment}
-                  supersededVisualSegments={supersededVisualSegments}
-                />
-              ) : null}
-              {hoistedVisual ? (
-                <div className="w-full">
-                  <VisualCard visual={hoistedVisual} onFullscreen={onFullscreenVisual} />
-                </div>
-              ) : null}
-              {hoistedImageUrls.length > 0 ? <GeneratedImageStrip urls={hoistedImageUrls} /> : null}
-              {finalTextOut ? (
-                <div className="w-full">
-                  <StreamText text={finalTextOut.text} live={false} />
-                </div>
-              ) : null}
-            </>
-          );
-        })()
+      {pillLayout ? (
+        <>
+          {pillLayout.rows.length > 0 || (isLast && streaming && (turn.building !== undefined || turn.inFlightTool !== undefined)) ? (
+            <RunPill
+              activity={pillLayout.rows}
+              running={isLast && streaming}
+              turnId={turn.id}
+              reasoningKeepOpen={keepReasoningOpen}
+              processingMs={turn.processingMs}
+              building={turn.building}
+              inFlightTool={isLast && streaming ? turn.inFlightTool : undefined}
+              stopped={turn.finishReason === 'user_stop' || turn.finishReason === 'aborted'}
+              waitingPermission={waitingPermission}
+              onClearReasoning={onClearReasoning}
+              onFullscreenVisual={onFullscreenVisual}
+              suppressVisual={pillLayout.hoistedVisualSegment}
+              supersededVisualSegments={pillLayout.supersededVisualSegments}
+            />
+          ) : null}
+          {pillLayout.hoistedVisual ? (
+            <div className="w-full">
+              <VisualCard visual={pillLayout.hoistedVisual} onFullscreen={onFullscreenVisual} />
+            </div>
+          ) : null}
+          {pillLayout.hoistedImageUrls.length > 0 ? <GeneratedImageStrip urls={pillLayout.hoistedImageUrls} /> : null}
+          {pillLayout.finalTextOut ? (
+            <div className="w-full">
+              <StreamText text={pillLayout.finalTextOut.text} live={false} />
+            </div>
+          ) : null}
+        </>
       ) : segmentsView.length ? (
         (() => {
           const lastVisualSegmentById = buildLastVisualSegmentMap(segmentsView);
@@ -1617,13 +1678,13 @@ const MessageRow = memo(function MessageRow({
             <p style={{ margin: 0, fontSize: 13, lineHeight: 1.375, color: 'var(--muted)' }}>{FINISH_NOTES[turn.finishReason]}</p>
             {}
             {}
-            {turn.finishReason === 'tool_errors' && !turn.error && isEffectivelyLast && !streaming ? (
+            {!turn.error && isEffectivelyLast && !streaming ? (
               <button
                 type="button"
                 onClick={onContinue}
                 className="btn sm"
                 style={{ marginLeft: 8, flexShrink: 0, fontSize: 12 }}
-                aria-label="Continue after the failed tools"
+                aria-label="Continue generation"
               >
                 <CornerDownLeft className="ic" aria-hidden="true" />
                 Continue
@@ -1634,21 +1695,7 @@ const MessageRow = memo(function MessageRow({
       ) : null}
 
       {}
-      {(() => {
-        const live = streaming && isLast && runActive;
-        if (!live) return null;
-        return (
-          <Tip label="Processing time (live)">
-          <span
-            className="meta"
-            style={{ marginLeft: 4, display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 14, fontVariantNumeric: 'tabular-nums', color: 'var(--faint)' }}
-          >
-            <Clock3 className="ic" aria-hidden="true" />
-            {formatProcessingMs(liveElapsedMs)}
-          </span>
-          </Tip>
-        );
-      })()}
+      {streaming && isLast && runActive ? <LiveProcessingTimer withIcon /> : null}
 
       {turn.error ? (
         <div className="card" style={{ width: '100%', padding: '12px 16px', borderColor: 'rgb(var(--c-danger) / 0.4)', background: 'rgb(var(--c-danger) / 0.05)' }}>
@@ -1753,15 +1800,16 @@ const MessageRow = memo(function MessageRow({
           ) : null}
           {(() => {
             const live = streaming && isLast && runActive;
+            if (live) return <LiveProcessingTimer />;
             const settled = typeof turn.processingMs === 'number' && turn.processingMs >= 0;
-            if (!live && !settled) return null;
+            if (!settled) return null;
             return (
-              <Tip label={live ? 'Processing time (live)' : 'Total processing time for this response'}>
-              <span
-                style={{ marginLeft: 4, fontSize: 14, fontVariantNumeric: 'tabular-nums', color: 'var(--faint)' }}
-              >
-                {formatProcessingMs(live ? liveElapsedMs : (turn.processingMs ?? 0))}
-              </span>
+              <Tip label="Total processing time for this response">
+                <span
+                  style={{ marginLeft: 4, fontSize: 14, fontVariantNumeric: 'tabular-nums', color: 'var(--faint)' }}
+                >
+                  {formatProcessingMs(turn.processingMs ?? 0)}
+                </span>
               </Tip>
             );
           })()}
@@ -1907,6 +1955,34 @@ function InjectionGroupCard({ injections }: { injections: TurnInjection[] }) {
   const [open, setOpen] = useState(false);
   const [allRows, setAllRows] = useState<Record<string, boolean>>({});
   const [contentMounted, setContentMounted] = useState(false);
+  const activeCompaction = useStore((state) => state.activeConversation()?.compaction);
+  const liveCompactionInjection = useMemo(
+    () => buildCompactionSystemInjection(activeCompaction),
+    [activeCompaction],
+  );
+  const compactionCps = useMemo(() => getCompactionCheckpoints(activeCompaction), [activeCompaction]);
+  const effectiveInjections = useMemo<TurnInjection[]>(() => {
+    if (compactionCps.length === 0) return injections;
+    const hasCpRow = injections.some((entry) => entry.id === COMPACTION_INJECTION_ID);
+    if (!hasCpRow) return injections;
+    return injections.map((entry) => {
+      if (entry.id !== COMPACTION_INJECTION_ID) return entry;
+      if (liveCompactionInjection) {
+        return {
+          id: entry.id,
+          title: liveCompactionInjection.title,
+          content: liveCompactionInjection.content,
+        };
+      }
+      return {
+        id: entry.id,
+        title: `Context injection · Compaction summaries (0/${compactionCps.length} active — excluded from context)`,
+        content:
+          'All checkpoint summaries are currently excluded from context injection via the Compaction Summaries panel (0 tokens injected).',
+      };
+    });
+  }, [injections, compactionCps.length, liveCompactionInjection]);
+
   if (open && !contentMounted) setContentMounted(true);
   useEffect(() => {
     if (open) return;
@@ -1914,13 +1990,13 @@ function InjectionGroupCard({ injections }: { injections: TurnInjection[] }) {
     return () => window.clearTimeout(timer);
   }, [open]);
 
-  const systemPrompts = injections.filter((injection) => /system prompt/i.test(injection.title)).length;
-  const contextInjections = injections.length - systemPrompts;
-  const everyRowOpen = injections.length > 0 && injections.every((injection) => allRows[injection.id]);
+  const systemPrompts = effectiveInjections.filter((injection) => /system prompt/i.test(injection.title)).length;
+  const contextInjections = effectiveInjections.length - systemPrompts;
+  const everyRowOpen = effectiveInjections.length > 0 && effectiveInjections.every((injection) => allRows[injection.id]);
 
   const toggleAll = () => {
     const next = !everyRowOpen;
-    setAllRows(Object.fromEntries(injections.map((injection) => [injection.id, next])));
+    setAllRows(Object.fromEntries(effectiveInjections.map((injection) => [injection.id, next])));
   };
 
   return (
@@ -1959,7 +2035,7 @@ function InjectionGroupCard({ injections }: { injections: TurnInjection[] }) {
               style={{ maxHeight: 320, overflowY: 'auto', borderTop: '1px solid var(--line)' }}
             >
               {}
-              {injections.length > 1 ? (
+              {effectiveInjections.length > 1 ? (
                 <div style={{ display: 'flex', justifyContent: 'flex-end', padding: '4px 12px', borderBottom: '1px solid var(--line)' }}>
                   <button
                     type="button"
@@ -1971,7 +2047,7 @@ function InjectionGroupCard({ injections }: { injections: TurnInjection[] }) {
                 </div>
               ) : null}
 
-              {injections.map((injection, index) => {
+              {effectiveInjections.map((injection, index) => {
                 const rowOpen = allRows[injection.id] ?? false;
                 const RowIcon = injectionIcon(injection.title);
                 return (
@@ -2889,7 +2965,21 @@ function PxSpin() {
 }
 
 
-function RunPill({
+const RotatingActivityWord = memo(function RotatingActivityWord({
+  running,
+}: {
+  running: boolean;
+}) {
+  const [wordIndex, setWordIndex] = useState(0);
+  useEffect(() => {
+    if (!running) return;
+    const timer = window.setInterval(() => setWordIndex((value) => value + 1), 2000);
+    return () => window.clearInterval(timer);
+  }, [running]);
+  return <>{ACTIVITY_WORDS[wordIndex % ACTIVITY_WORDS.length]}</>;
+});
+
+const RunPill = memo(function RunPill({
   activity,
   running,
   turnId,
@@ -2931,18 +3021,9 @@ function RunPill({
   useEffect(() => {
     if (running) setOpen(true);
   }, [running]);
-  const [wordIndex, setWordIndex] = useState(0);
   const [contentMounted, setContentMounted] = useState(running);
   
   const { scrollRef, onScroll, scrollToBottom } = usePanelFollowScroll(open);
-
-  useEffect(() => {
-    if (!running) return;
-    const timer = window.setInterval(() => setWordIndex((value) => value + 1), 2000);
-    return () => window.clearInterval(timer);
-  }, [running]);
-
-  const word = ACTIVITY_WORDS[wordIndex % ACTIVITY_WORDS.length];
   
   const buildingNow = running && building !== undefined && building.tools.length > 0 ? building : null;
   const pendingTools: Array<{ index?: number; name: string; bytes: number; target?: string }> = (() => {
@@ -2979,11 +3060,11 @@ function RunPill({
   })();
   const errCount = toolRows.filter((row) => row.segment.ok === false).length;
   const pendingHead = !currentTool && pendingTools.length > 0 ? pendingTools[pendingTools.length - 1] : null;
-  const headWord = currentTool
+  const headWord: React.ReactNode = currentTool
     ? (RUN_TOOL_VERB[currentTool.toolName] ?? formatToolDisplayName(currentTool.toolName))
     : pendingHead
       ? 'Calling'
-      : (inFlightTool && running ? 'Calling' : word);
+      : (inFlightTool && running ? 'Calling' : <RotatingActivityWord running={running} />);
   const headTarget = currentTool
     ? getToolSegmentMeta(currentTool).runTarget
     : pendingHead
@@ -2996,9 +3077,9 @@ function RunPill({
   const durLabel = typeof processingMs === 'number' && processingMs >= 0
     ? `${(processingMs / 1000).toFixed(1)}s`
     : null;
-  const doneLabel = !running && callCount > 0
+  const doneLabel: React.ReactNode = !running && callCount > 0
     ? `${stopped ? 'Stopped after' : 'Worked for'}${durLabel ? ` ${durLabel}` : ''}${errCount ? ` · ${errCount} error${errCount === 1 ? '' : 's'} recovered` : ''}`
-    : word;
+    : ACTIVITY_WORDS[0];
   
   const compactCount = activity.filter((row) => row.kind === 'compaction').length;
   const compactMarker = compactCount > 0
@@ -3214,7 +3295,7 @@ function RunPill({
                 </>
               )
             ) : (
-              <b>{`${doneLabel}${compactMarker}`}</b>
+              <b>{doneLabel}{compactMarker}</b>
             )}
           </span>
 
@@ -3458,7 +3539,7 @@ function RunPill({
       </div>
     </div>
   );
-}
+});
 
 
 
@@ -3787,6 +3868,7 @@ function CompactionCard({ turn, live, onDelete }: { turn: Turn; live: boolean; o
   const meta = turn.compactionMeta;
   const sections = useCompactionSections(turn.content);
   const bodyId = useId();
+  const activeCompaction = useStore((state) => state.activeConversation()?.compaction);
   const cpIdx = meta?.checkpointIndex;
   const nextCp = meta?.nextCheckpoint ?? (cpIdx !== undefined ? cpIdx + 1 : undefined);
   const title = live
@@ -3794,8 +3876,13 @@ function CompactionCard({ turn, live, onDelete }: { turn: Turn; live: boolean; o
     : cpIdx !== undefined && nextCp !== undefined
       ? `Checkpoint ${cpIdx}.0 → ${nextCp}.0`
       : 'Compaction checkpoint';
+  const matchingCp = useMemo(() => {
+    if (cpIdx === undefined) return undefined;
+    return getCompactionCheckpoints(activeCompaction).find((cp) => cp.index === cpIdx);
+  }, [activeCompaction, cpIdx]);
+  const isInjected = matchingCp ? isCompactionCheckpointInjected(matchingCp) : true;
   const sub = cpIdx !== undefined && nextCp !== undefined
-    ? `Summary ${cpIdx} · injected into Checkpoint ${nextCp}.0`
+    ? `Summary ${cpIdx} · ${isInjected ? `injected into Checkpoint ${nextCp}.0` : 'excluded from context injection'}`
     : 'Summary of previous context';
 
   return (

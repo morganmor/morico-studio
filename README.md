@@ -77,13 +77,18 @@ and when you are offline it keeps the current snapshot and starts anyway.
 ---
 
 ### Configuration
-**You can change proxy port at :**
-- vite.config.ts — Line  6: const proxyTarget = process.env.PROXY_TARGET ?? 'http://127.0.0.1:8826'
-- server/index.ts — Line  123: const PORT = Number(process.env.PORT ?? 8826)
+Edit [`dev.ts`](./dev.ts) in the project root to change ports without touching `server/index.ts` or `vite.config.ts`:
 
-**For webdev port :**
+```ts
+export const devConfig = {
+  apiPort: 8826,       // Express API / proxy server port
+  apiHost: '127.0.0.1',
+  webPort: 5588,       // Vite web dev server port
+  strictWebPort: false,
+};
+```
 
-- vite.config.ts — Line 15: port: 5588
+You can still override these at runtime via environment variables (`API_PORT` / `PORT`, `API_HOST`, `WEB_PORT` / `VITE_PORT`, or `PROXY_TARGET`).
 
 ---
 

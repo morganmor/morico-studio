@@ -37,7 +37,14 @@ import type {
 } from '../types';
 import { transitionAppearance } from '../lib/appearance';
 import { clearLegacyConversations, readLegacyConversations, storage, uid } from '../lib/storage';
-import { abortCompaction, allCoveredTurnIds, stripReasoning } from '../lib/compaction';
+import {
+  abortCompaction,
+  allCoveredTurnIds,
+  formatAllCheckpointsSummary,
+  formatCumulativeSummary,
+  getCompactionCheckpoints,
+  stripReasoning,
+} from '../lib/compaction';
 import { lookupModelMeta } from '../lib/modelMeta';
 import { resolveForProvider, type ResolvedModelCapability } from '../lib/modelCapability';
 import { setWebAccessRemote } from '../lib/api';
@@ -339,10 +346,14 @@ interface AppState {
   renameConversation: (id: string, title: string) => void;
   
   setCompaction: (id: string, compaction: ConversationCompaction | undefined) => void;
+  deleteCompactionCheckpoint: (
+    conversationId: string,
+    target: { checkpointId?: string; checkpointIndex?: number; turnId?: string },
+  ) => Promise<void>;
   
-  deleteTurn: (conversationId: string, turnId: string) => void;
+  deleteTurn: (conversationId: string, turnId: string) => Promise<void>;
   
-  dropTurns: (conversationId: string, turnIds: string[]) => void;
+  dropTurns: (conversationId: string, turnIds: string[]) => Promise<void>;
   
   branchFromTurn: (conversationId: string, turnId: string) => void;
   clearAllConversations: () => void;
@@ -954,10 +965,6 @@ function computeSyncBatch(snapshot: Conversation[]): {
       }
       continue;
     }
-    if (settingsDirtyIds.has(conversation.id)) {
-      upsert.push(conversation);
-      continue;
-    }
     if (!serverKnownIds.has(conversation.id)) {
       upsert.push(conversation);
       continue;
@@ -984,7 +991,8 @@ function computeSyncBatch(snapshot: Conversation[]): {
 
 async function doServerSync(): Promise<void> {
   if (!syncDirty) return;
-  const snapshot = lastSyncSnapshot;
+  const liveConversations = useStore.getState().conversations;
+  const snapshot = liveConversations.length > 0 || !lastSyncSnapshot ? liveConversations : lastSyncSnapshot;
   if (!snapshot) {
     syncDirty = false;
     return;
@@ -995,6 +1003,9 @@ async function doServerSync(): Promise<void> {
     syncCycleStreak = 0;
     return;
   }
+  const upsertConfigEpochs = new Map(
+    batch.upsert.map((entry) => [entry.id, configEpoch.get(entry.id) ?? 0]),
+  );
   const summaries = await syncConversations(batch.upsert, batch.removeIds, batch.turnPatches);
   if (!summaries) {
     syncCycleStreak += 1;
@@ -1013,7 +1024,17 @@ async function doServerSync(): Promise<void> {
   }
   serverKnownIds.clear();
   for (const summary of summaries) serverKnownIds.add(summary.id);
-  for (const id of batch.upsert) settingsDirtyIds.delete(id.id);
+  for (const entry of batch.upsert) {
+    const sentEpoch = upsertConfigEpochs.get(entry.id) ?? 0;
+    const stillDirty =
+      (configEpoch.get(entry.id) ?? 0) !== sentEpoch ||
+      pendingConfigPayloads.has(entry.id) ||
+      pendingConfigTimers.has(entry.id) ||
+      configSyncInFlight.has(entry.id);
+    if (!stillDirty) {
+      settingsDirtyIds.delete(entry.id);
+    }
+  }
   await foldServerSummaries(summaries, batch.upsert, snapshot);
 }
 
@@ -1070,48 +1091,73 @@ async function foldServerSummaries(
   const toFetch: string[] = [];
   for (const summary of summaries) {
     syncedTurnCount.set(summary.id, summary.turnCount);
-    const localEntry = local.find((entry) => entry.id === summary.id);
-    if (localEntry?.turnsLoaded === false) {
-      const keepLocal = settingsDirtyIds.has(summary.id) || configSyncInFlight.has(summary.id);
+    const snapshotEntry = local.find((entry) => entry.id === summary.id);
+    const currentLocal = liveStateById.get(summary.id) ?? snapshotEntry;
+    if (currentLocal?.turnsLoaded === false) {
+      const keepLocal =
+        settingsDirtyIds.has(summary.id) ||
+        configSyncInFlight.has(summary.id) ||
+        pendingConfigPayloads.has(summary.id) ||
+        pendingConfigTimers.has(summary.id) ||
+        Boolean(snapshotEntry && currentLocal !== snapshotEntry);
       resolved.set(summary.id, {
-        ...localEntry,
+        ...currentLocal,
         title: summary.title,
-        updatedAt: summary.updatedAt,
-        rev: summary.rev,
-        providerId: keepLocal ? localEntry.providerId : (summary.providerId ?? localEntry.providerId),
-        model: keepLocal ? localEntry.model : (summary.model ?? localEntry.model),
-        settings: !keepLocal && summary.settings ? mergeServerSettings(summary.settings) : localEntry.settings,
-        ...( !keepLocal && summary.compaction !== undefined
+        updatedAt: Math.max(currentLocal.updatedAt, summary.updatedAt),
+        rev: Math.max(currentLocal.rev ?? 0, summary.rev ?? 0),
+        providerId: keepLocal ? currentLocal.providerId : (summary.providerId ?? currentLocal.providerId),
+        model: keepLocal ? currentLocal.model : (summary.model ?? currentLocal.model),
+        settings: !keepLocal && summary.settings ? mergeServerSettings(summary.settings) : currentLocal.settings,
+        ...(!keepLocal && summary.compaction !== undefined
           ? { compaction: summary.compaction }
           : {}),
-        ...(summary.liveContext !== undefined ? { liveContext: summary.liveContext } : {}),
+        ...(summary.liveContext !== undefined
+          ? {
+              liveContext:
+                pickNewerLiveContext(
+                  currentLocal.liveContext,
+                  summary.liveContext as LiveContextTelemetry | undefined,
+                ) ?? summary.liveContext,
+            }
+          : {}),
       });
       continue;
     }
-    if (!localEntry) {
+    if (!currentLocal) {
       toFetch.push(summary.id);
       continue;
     }
-    const currentLocal = liveStateById.get(summary.id) ?? localEntry;
-    const editedAfterSend =
-      sentRef.has(summary.id) && currentLocal !== sentRef.get(summary.id);
+    const mutatedAfterSnapshot =
+      Boolean(snapshotEntry && currentLocal !== snapshotEntry) ||
+      (sentRef.has(summary.id) && currentLocal !== sentRef.get(summary.id));
     const configPending =
       settingsDirtyIds.has(summary.id) ||
       configSyncInFlight.has(summary.id) ||
       pendingConfigPayloads.has(summary.id) ||
       pendingConfigTimers.has(summary.id);
     const compactingHere = useStore.getState().compactingId === summary.id;
-    if (live.has(summary.id) || compactingHere || configPending || editedAfterSend || keepLocalBody(localEntry, summary)) {
+    if (
+      live.has(summary.id) ||
+      compactingHere ||
+      configPending ||
+      mutatedAfterSnapshot ||
+      keepLocalBody(currentLocal, summary)
+    ) {
       const mergedLive = pickNewerLiveContext(
-        localEntry.liveContext,
+        currentLocal.liveContext,
         summary.liveContext as LiveContextTelemetry | undefined,
       );
       const entryWithLive =
-        mergedLive && mergedLive !== localEntry.liveContext
-          ? { ...localEntry, liveContext: mergedLive }
-          : localEntry;
+        mergedLive && mergedLive !== currentLocal.liveContext
+          ? { ...currentLocal, liveContext: mergedLive }
+          : currentLocal;
       resolved.set(summary.id, entryWithLive);
-      if (!editedAfterSend && !live.has(summary.id) && localMatchesSummary(localEntry, summary)) {
+      if (
+        !mutatedAfterSnapshot &&
+        !configPending &&
+        !live.has(summary.id) &&
+        localMatchesSummary(currentLocal, summary)
+      ) {
         syncedRef.set(summary.id, entryWithLive);
       }
       continue;
@@ -1120,22 +1166,38 @@ async function foldServerSummaries(
   }
   if (toFetch.length > 0) {
     const summaryById = new Map(summaries.map((s) => [s.id, s]));
-    const localById = new Map(local.map((c) => [c.id, c]));
     const fetched = await Promise.all(toFetch.map((id) => fetchConversationDetail(id)));
+    const latestAfterFetch = new Map(
+      useStore.getState().conversations.map((entry) => [entry.id, entry]),
+    );
     for (let idx = 0; idx < toFetch.length; idx += 1) {
       const targetId = toFetch[idx];
       const convo = fetched[idx];
-      const localEntry = localById.get(targetId);
+      const latestLocal = latestAfterFetch.get(targetId);
       const summary = summaryById.get(targetId);
+      const configPendingNow =
+        settingsDirtyIds.has(targetId) ||
+        configSyncInFlight.has(targetId) ||
+        pendingConfigPayloads.has(targetId) ||
+        pendingConfigTimers.has(targetId);
       if (!convo) {
-        if (localEntry) resolved.set(localEntry.id, localEntry);
+        if (latestLocal) resolved.set(latestLocal.id, latestLocal);
+        continue;
+      }
+      if (
+        latestLocal &&
+        (configPendingNow ||
+          generatingConversationIds().has(targetId) ||
+          (liveStateById.get(targetId) !== undefined && latestLocal !== liveStateById.get(targetId)))
+      ) {
+        resolved.set(latestLocal.id, latestLocal);
         continue;
       }
       const serverLive = pickNewerLiveContext(
         convo.liveContext,
         summary?.liveContext as LiveContextTelemetry | undefined,
       );
-      const mergedLive = pickNewerLiveContext(localEntry?.liveContext, serverLive);
+      const mergedLive = pickNewerLiveContext(latestLocal?.liveContext, serverLive);
       const clean: Conversation = {
         ...convo,
         turns: dedupeTurns(convo.turns),
@@ -1145,15 +1207,29 @@ async function foldServerSummaries(
       syncedRef.set(clean.id, clean);
     }
   }
-  const next = assembleMerged(summaries, resolved, local);
-  const livePhantoms = useStore
-    .getState()
-    .conversations.filter(
-      (entry) => isPhantomConversation(entry) && !next.some((row) => row.id === entry.id),
-    );
+  const latestLiveList = useStore.getState().conversations;
+  const latestLiveById = new Map(latestLiveList.map((entry) => [entry.id, entry]));
+  for (const [id, entry] of resolved) {
+    const liveNow = latestLiveById.get(id);
+    if (!liveNow) continue;
+    const prevLive = liveStateById.get(id);
+    const configPendingNow =
+      settingsDirtyIds.has(id) ||
+      configSyncInFlight.has(id) ||
+      pendingConfigPayloads.has(id) ||
+      pendingConfigTimers.has(id);
+    if (liveNow !== prevLive && (configPendingNow || liveNow !== entry)) {
+      resolved.set(id, liveNow);
+    }
+  }
+  const next = assembleMerged(summaries, resolved, latestLiveList);
+  const livePhantoms = latestLiveList.filter(
+    (entry) => isPhantomConversation(entry) && !next.some((row) => row.id === entry.id),
+  );
   const merged = livePhantoms.length > 0 ? [...livePhantoms, ...next] : next;
   const changed =
-    merged.length !== local.length || merged.some((entry, index) => entry !== local[index]);
+    merged.length !== latestLiveList.length ||
+    merged.some((entry, index) => entry !== latestLiveList[index]);
   if (changed) useStore.getState().replaceConversations(merged, { fromServerSync: true });
 }
 
@@ -1499,7 +1575,6 @@ export const useStore = create<AppState>((set, get) => ({
       );
       settingsDirtyIds.add(conversation.id);
       set({ conversations: next });
-      persist(next);
       void commitConfigToServer(conversation.id, { providerId, model: nextModel }, { immediate: true });
     }
   },
@@ -1951,18 +2026,33 @@ export const useStore = create<AppState>((set, get) => ({
     }
 
     
-    const next = structuredClone(view);
     const parts = delta.relPath.split('/').filter(Boolean);
+    if (parts.length === 0) {
+      void get().loadTreeView(workspaceId, { force: true });
+      return;
+    }
     const parentParts = parts.slice(0, -1);
-    let parent = next.root;
+    const clonedRoot: TreeNodeInfo = {
+      ...view.root,
+      children: view.root.children.slice(),
+    };
+    let parent = clonedRoot;
     let valid = true;
     for (const part of parentParts) {
-      const found = parent.children.find((child) => child.name === part && child.kind === 'dir');
-      if (!found) {
+      const dirIndex = parent.children.findIndex(
+        (child) => child.name === part && child.kind === 'dir',
+      );
+      if (dirIndex === -1) {
         valid = false;
         break;
       }
-      parent = found;
+      const existingDir = parent.children[dirIndex];
+      const clonedDir: TreeNodeInfo = {
+        ...existingDir,
+        children: existingDir.children.slice(),
+      };
+      parent.children[dirIndex] = clonedDir;
+      parent = clonedDir;
     }
     if (!valid) {
       void get().loadTreeView(workspaceId);
@@ -2001,8 +2091,13 @@ export const useStore = create<AppState>((set, get) => ({
       else parent.children.splice(insertAt, 0, node);
     }
 
-    next.version = delta.version;
-    set({ treeView: next });
+    set({
+      treeView: {
+        ...view,
+        root: clonedRoot,
+        version: delta.version,
+      },
+    });
   },
 
   refreshTreeView: async (workspaceId) => {
@@ -2246,7 +2341,6 @@ export const useStore = create<AppState>((set, get) => ({
       );
       settingsDirtyIds.add(conversation.id);
       set({ conversations: next });
-      persist(next);
       void commitConfigToServer(conversation.id, { model }, { immediate: true });
     }
   },
@@ -2373,11 +2467,104 @@ export const useStore = create<AppState>((set, get) => ({
     );
     settingsDirtyIds.add(id);
     set({ conversations: next });
-    persist(next);
-    void commitConfigToServer(id, { hasCompaction: true, compaction: compaction ?? null });
+    void commitConfigToServer(
+      id,
+      { hasCompaction: true, compaction: compaction ?? null },
+      { immediate: true },
+    );
   },
 
-  deleteTurn: (conversationId, turnId) => {
+  deleteCompactionCheckpoint: async (conversationId, target) => {
+    const conversation = get().conversations.find((entry) => entry.id === conversationId);
+    if (!conversation) return;
+    const compaction = conversation.compaction;
+    const checkpoints = getCompactionCheckpoints(compaction);
+    const targetTurn = target.turnId
+      ? conversation.turns.find((turn) => turn.id === target.turnId)
+      : undefined;
+    const targetIndex =
+      typeof target.checkpointIndex === 'number' && target.checkpointIndex > 0
+        ? Math.trunc(target.checkpointIndex)
+        : typeof targetTurn?.compactionMeta?.checkpointIndex === 'number' &&
+            targetTurn.compactionMeta.checkpointIndex > 0
+          ? Math.trunc(targetTurn.compactionMeta.checkpointIndex)
+          : undefined;
+
+    let matchedCheckpoint = target.checkpointId
+      ? checkpoints.find((cp) => cp.id === target.checkpointId)
+      : undefined;
+    if (!matchedCheckpoint && targetIndex !== undefined) {
+      matchedCheckpoint =
+        checkpoints.find((cp) => typeof cp.index === 'number' && Math.trunc(cp.index) === targetIndex) ??
+        checkpoints[targetIndex - 1];
+    }
+    if (!matchedCheckpoint && targetTurn && checkpoints.length === 1) {
+      matchedCheckpoint = checkpoints[0];
+    }
+
+    const matchedIndex = matchedCheckpoint
+      ? typeof matchedCheckpoint.index === 'number' && matchedCheckpoint.index > 0
+        ? Math.trunc(matchedCheckpoint.index)
+        : checkpoints.findIndex((cp) => cp.id === matchedCheckpoint!.id) + 1
+      : targetIndex;
+
+    const matchingTurnIds = new Set<string>();
+    if (target.turnId && conversation.turns.some((turn) => turn.id === target.turnId)) {
+      matchingTurnIds.add(target.turnId);
+    }
+    if (matchedIndex !== undefined) {
+      for (const turn of conversation.turns) {
+        if (turn.kind !== 'compaction') continue;
+        if (
+          typeof turn.compactionMeta?.checkpointIndex === 'number' &&
+          Math.trunc(turn.compactionMeta.checkpointIndex) === matchedIndex
+        ) {
+          matchingTurnIds.add(turn.id);
+        }
+      }
+    }
+    if (matchingTurnIds.size === 0 && matchedCheckpoint && checkpoints.length === 1) {
+      for (const turn of conversation.turns) {
+        if (turn.kind === 'compaction') matchingTurnIds.add(turn.id);
+      }
+    }
+
+    if (matchedCheckpoint && compaction) {
+      const remaining = checkpoints.filter((cp) => cp.id !== matchedCheckpoint!.id);
+      if (remaining.length === 0) {
+        get().setCompaction(conversationId, undefined);
+      } else {
+        const cleanGlobalExcluded = (compaction.excludedSections ?? []).filter(
+          (sec) => typeof sec === 'string' && sec.trim().length > 0,
+        );
+        const remainingCovered = [...new Set(remaining.flatMap((cp) => cp.coveredTurnIds ?? []))];
+        const summaryText =
+          formatCumulativeSummary(remaining, cleanGlobalExcluded) ||
+          formatAllCheckpointsSummary(remaining);
+        const nextCompaction: ConversationCompaction = {
+          ...compaction,
+          summary: summaryText,
+          coveredTurnIds: remainingCovered,
+          createdAt: Math.max(Date.now(), (compaction.createdAt ?? 0) + 1),
+          checkpoints: remaining,
+          ...(cleanGlobalExcluded.length > 0 ? { excludedSections: cleanGlobalExcluded } : {}),
+        };
+        if (!cleanGlobalExcluded.length) {
+          delete nextCompaction.excludedSections;
+        }
+        get().setCompaction(conversationId, nextCompaction);
+      }
+      await flushConfigSync(conversationId);
+    }
+
+    if (matchingTurnIds.size > 0) {
+      await get().dropTurns(conversationId, [...matchingTurnIds]);
+    } else if (matchedCheckpoint) {
+      await get().recomputeContext(conversationId);
+    }
+  },
+
+  deleteTurn: async (conversationId, turnId) => {
     const conversation = get().conversations.find((entry) => entry.id === conversationId);
     const index = conversation?.turns.findIndex((turn) => turn.id === turnId) ?? -1;
     if (!conversation || index < 0) return;
@@ -2394,10 +2581,10 @@ export const useStore = create<AppState>((set, get) => ({
         break;
       }
     }
-    get().dropTurns(conversationId, [...drop]);
+    await get().dropTurns(conversationId, [...drop]);
   },
 
-  dropTurns: (conversationId, turnIds) => {
+  dropTurns: async (conversationId, turnIds) => {
     if (turnIds.length === 0) return;
     const conversation = get().conversations.find((entry) => entry.id === conversationId);
     if (!conversation) return;
@@ -2430,7 +2617,9 @@ export const useStore = create<AppState>((set, get) => ({
     syncedTurnCount.set(conversationId, turns.length);
     syncedRef.delete(conversationId);
     get().setLiveContext(conversationId, null);
-    void runServerSync().then(() => get().recomputeContext(conversationId));
+    await flushConfigSync(conversationId);
+    await runServerSync();
+    void get().recomputeContext(conversationId);
   },
 
   branchFromTurn: (conversationId, turnId) => {
@@ -2818,8 +3007,12 @@ export const useStore = create<AppState>((set, get) => ({
     ) {
       settingsDirtyIds.add(conversationId);
     }
+    const patchKeys = Object.keys(patch);
+    const isTrustOnly = patchKeys.length === 1 && patchKeys[0] === 'trust';
     set({ conversations: next });
-    persist(next);
+    if (!isTrustOnly) {
+      persist(next);
+    }
     if ('trust' in patch) {
       void commitConfigToServer(
         conversationId,
@@ -2834,11 +3027,19 @@ export const useStore = create<AppState>((set, get) => ({
   },
 
   setConversationGoals: (conversationId, goals) => {
-    get().patchConversation(conversationId, { goals });
+    set((prev) => ({
+      conversations: prev.conversations.map((conversation) =>
+        conversation.id === conversationId ? { ...conversation, goals } : conversation,
+      ),
+    }));
   },
 
   setConversationTodos: (conversationId, todos) => {
-    get().patchConversation(conversationId, { todos });
+    set((prev) => ({
+      conversations: prev.conversations.map((conversation) =>
+        conversation.id === conversationId ? { ...conversation, todos } : conversation,
+      ),
+    }));
   },
 
   updateSettings: (patch, conversationId) => {
@@ -2883,7 +3084,6 @@ export const useStore = create<AppState>((set, get) => ({
       conversations: next,
       pendingSettings: nextPending,
     });
-    persist(next);
     const hasHighFreqPatch =
       'systemInstruction' in patch ||
       'temperature' in patch ||

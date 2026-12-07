@@ -1,5 +1,5 @@
-
 import { existsSync, readFileSync, statSync } from 'node:fs';
+import { open as openFileAsync, stat as statAsync } from 'node:fs/promises';
 import path from 'node:path';
 import type { HarnessToolResult, AgentToolContext } from './shared.js';
 import { str, num, truncateOutput, resolveWithPermission, requireWorkspace, isLoopbackUrl } from './shared.js';
@@ -217,8 +217,10 @@ const SCRIPT_WEB_PATTERNS: RegExp[] = [
   /\bfetch\s*\(\s*['"`]https?:\/\/(?!(?:localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0)\b)/i,
 ];
 
+const MAX_SCRIPT_PROBE_BYTES = 65_536;
+const scriptWebProbeCache = new Map<string, { mtimeMs: number; size: number; hit: boolean }>();
 
-export function commandTouchesWebScripts(commandLine: string, cwdAbsolute?: string): boolean {
+export async function commandTouchesWebScripts(commandLine: string, cwdAbsolute?: string): Promise<boolean> {
   const tokens = tokenizeSegment(commandLine);
   for (let i = 0; i < tokens.length; i += 1) {
     const token = stripQuotes(tokens[i]);
@@ -231,13 +233,33 @@ export function commandTouchesWebScripts(commandLine: string, cwdAbsolute?: stri
     if (!SCRIPT_EXTENSIONS.test(token)) continue;
     if (/[\\/]{2,}|^https?:/i.test(token)) continue;
     const absolute = path.isAbsolute(token) ? token : path.join(cwdAbsolute, token);
-    let source: string;
     try {
-      source = readFileSync(absolute, 'utf8').slice(0, 524_288);
+      const st = await statAsync(absolute);
+      if (!st.isFile() || st.size > 2_000_000) continue;
+      const cached = scriptWebProbeCache.get(absolute);
+      if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+        if (cached.hit) return true;
+        continue;
+      }
+      const readLen = Math.min(st.size, MAX_SCRIPT_PROBE_BYTES);
+      let source = '';
+      if (readLen > 0) {
+        const fh = await openFileAsync(absolute, 'r');
+        try {
+          const buf = Buffer.allocUnsafe(readLen);
+          const { bytesRead } = await fh.read(buf, 0, readLen, 0);
+          source = buf.toString('utf8', 0, bytesRead);
+        } finally {
+          await fh.close();
+        }
+      }
+      const hit = SCRIPT_WEB_PATTERNS.some((pattern) => pattern.test(source));
+      if (scriptWebProbeCache.size > 512) scriptWebProbeCache.clear();
+      scriptWebProbeCache.set(absolute, { mtimeMs: st.mtimeMs, size: st.size, hit });
+      if (hit) return true;
     } catch {
       continue;
     }
-    if (SCRIPT_WEB_PATTERNS.some((pattern) => pattern.test(source))) return true;
   }
   return false;
 }
@@ -333,11 +355,10 @@ export async function runTool(args: Record<string, unknown>, ctx: AgentToolConte
 
   if (
     ctx.webAccess === false &&
-    (isSneakyWebCommand(rawCommand) || commandTouchesWebScripts(rawCommand, cwd.absolute))
+    (isSneakyWebCommand(rawCommand) || (await commandTouchesWebScripts(rawCommand, cwd.absolute)))
   ) {
     return { ok: false, isError: true, errorCode: 'web_access_off', text: sneakyWebRefusal(rawCommand) };
   }
-
   const approved = await approveCommand('run', rawCommand, cwd.absolute, false, ctx);
   if (!approved) {
     return { ok: false, isError: true, text: `The user did not approve running "${rawCommand}".` };

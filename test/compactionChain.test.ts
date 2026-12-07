@@ -5,7 +5,9 @@ import {
   assembleCumulativeSummaries,
   buildCompactionSystemInjection,
   COMPACTION_INJECTION_ID,
+  formatSummaryIndexRanges,
   getActiveCheckpointNumber,
+  parseSummaryRangeExpression,
   selectActiveCheckpointTurnsForSummarizer,
   stripCompactionInjections,
 } from '../shared/compactionChain.js';
@@ -104,4 +106,67 @@ test('compaction chain progresses Checkpoint 1.0 -> 2.0 -> 3.0 with cumulative S
   assert.match(injCp3.title, /Checkpoints 1\.0.*2\.0 .* 3\.0/);
   assert.match(injCp3.content, /Summary 1: built parser\.ts/);
   assert.match(injCp3.content, /Summary 2: built evaluator\.ts/);
+});
+
+test('selective checkpoint summary injection and section filtering exclude disabled summaries from context while keeping turns covered', () => {
+  const compaction: PlanCompaction = {
+    summary: 'Cumulative 1..3',
+    coveredTurnIds: ['u1', 'a1', 'u2', 'a2', 'u3', 'a3'],
+    trigger: 'context-limit',
+    createdAt: 3000,
+    excludedSections: ['Errors and Fixes'],
+    checkpoints: [
+      {
+        id: 'checkpoint-1',
+        index: 1,
+        summary: '## Primary Request and Intent\n- Build engine\n\n## Errors and Fixes\n- Fixed typo',
+        coveredTurnIds: ['u1', 'a1'],
+        trigger: 'context-limit',
+        createdAt: 1000,
+        summaryTokens: 40,
+        injected: true,
+      },
+      {
+        id: 'checkpoint-2',
+        index: 2,
+        summary: '## Primary Request and Intent\n- Intermediate step',
+        coveredTurnIds: ['u2', 'a2'],
+        trigger: 'context-limit',
+        createdAt: 2000,
+        summaryTokens: 120,
+        injected: false,
+      },
+      {
+        id: 'checkpoint-3',
+        index: 3,
+        summary: '## Primary Request and Intent\n- Finalize release',
+        coveredTurnIds: ['u3', 'a3'],
+        trigger: 'manual',
+        createdAt: 3000,
+        summaryTokens: 50,
+        injected: true,
+      },
+    ],
+  };
+
+  const bundle = assembleCumulativeSummaries(compaction);
+  assert.equal(bundle.totalCheckpointCount, 3);
+  assert.equal(bundle.checkpointCount, 2);
+  assert.equal(bundle.excludedCheckpointCount, 1);
+  assert.deepEqual(bundle.injectedIndices, [1, 3]);
+  assert.equal(formatSummaryIndexRanges(bundle.injectedIndices), '1, 3');
+  assert.equal(bundle.activeCheckpointLabel, '4.0');
+  // Covered turns from excluded Checkpoint 2 MUST remain covered so raw turns do not flood context
+  assert.deepEqual(bundle.coveredTurnIds, ['u1', 'a1', 'u2', 'a2', 'u3', 'a3']);
+
+  const inj = buildCompactionSystemInjection(compaction);
+  assert.ok(inj);
+  assert.match(inj.title, /Summary 1, 3 · 2\/3 active/);
+  assert.match(inj.content, /Build engine/);
+  assert.match(inj.content, /Finalize release/);
+  assert.equal(inj.content.includes('Intermediate step'), false);
+  assert.equal(inj.content.includes('Fixed typo'), false);
+
+  const parsedSet = parseSummaryRangeExpression('1, 51-53', [1, 2, 50, 51, 52, 53, 54]);
+  assert.deepEqual([...parsedSet].sort((a, b) => a - b), [1, 51, 52, 53]);
 });

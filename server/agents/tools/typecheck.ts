@@ -60,7 +60,7 @@ export async function typecheckTool(args: Record<string, unknown>, ctx: AgentToo
   const command = str(args, 'command').trim() || 'pnpm typecheck';
   if (
     ctx.webAccess === false &&
-    (isSneakyWebCommand(command) || commandTouchesWebScripts(command, resolved.absolute))
+    (isSneakyWebCommand(command) || (await commandTouchesWebScripts(command, resolved.absolute)))
   ) {
     return { ok: false, isError: true, errorCode: 'web_access_off', text: sneakyWebRefusal(command) };
   }

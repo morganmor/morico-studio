@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  Archive,
   ArrowUp,
   Bell,
   Check,
@@ -46,7 +47,7 @@ import {
 } from '../lib/api';
 
 import { uid } from '../lib/storage';
-import { contextBreakdown, reasoningFootprint } from '../lib/compaction';
+import { contextBreakdown, getCompactionCheckpoints, isCompactionCheckpointInjected, reasoningFootprint } from '../lib/compaction';
 import { useEffectiveSettings, useStore, resolveCapability } from '../store/useStore';
 import { CatEyeModeToggle, useTypewriterStatus } from './CatEyeModeToggle';
 import { nearestThinkingLevel, thinkingLadderFor } from '../lib/modelMeta';
@@ -125,6 +126,8 @@ interface ComposerProps {
   onToggleGoals?: () => void;
   goalsOpen?: boolean;
   onToggleTodos?: () => void;
+  onToggleCompaction?: () => void;
+  compactionOpen?: boolean;
   
   onSteer?: (
     text: string,
@@ -150,6 +153,8 @@ export function Composer({
   onToggleGoals,
   goalsOpen = false,
   onToggleTodos,
+  onToggleCompaction,
+  compactionOpen = false,
   onSteer,
   onSendReminder,
   onNavigateFirstTurn,
@@ -445,6 +450,7 @@ export function Composer({
   const goalRunning = useStore((state) =>
     (state.activeConversation()?.goals ?? []).some((goal) => goal.status === 'running'),
   );
+  const activeCompaction = useStore((state) => state.activeConversation()?.compaction);
   const lastAutoGrowHeight = useRef(0);
   useEffect(() => {
     const element = textareaRef.current;
@@ -485,6 +491,14 @@ export function Composer({
         closePlus();
         onToggleTodos?.();
       }}
+      onCompaction={() => {
+        closePlus();
+        if (onToggleCompaction) {
+          onToggleCompaction();
+        } else {
+          window.dispatchEvent(new CustomEvent('moriko:toggle-compaction-panel'));
+        }
+      }}
       onSlash={() => {
         closePlus();
         window.dispatchEvent(new CustomEvent('moriko:open-palette'));
@@ -496,6 +510,13 @@ export function Composer({
       onWorkspace={onPickWorkspace}
       goalRunning={goalRunning}
       goalsOpen={goalsOpen}
+      compactionOpen={compactionOpen}
+      compactionCount={getCompactionCheckpoints(activeCompaction).length}
+      injectedCompactionCount={
+        getCompactionCheckpoints(activeCompaction).filter((cp) =>
+          isCompactionCheckpointInjected(cp),
+        ).length
+      }
       workspaceLabel={agentWorkspace?.label}
       showWorkspace={Boolean(settings.agentMode && onPickWorkspace)}
     />
@@ -1440,11 +1461,15 @@ interface PlusMenuBodyProps {
   planModeActive: boolean;
   onGoals: () => void;
   onTodos: () => void;
+  onCompaction: () => void;
   onSlash: () => void;
   onStudio: () => void;
   onWorkspace?: () => void;
   goalRunning: boolean;
   goalsOpen: boolean;
+  compactionOpen: boolean;
+  compactionCount: number;
+  injectedCompactionCount: number;
   workspaceLabel?: string;
   showWorkspace: boolean;
 }
@@ -1455,11 +1480,15 @@ function PlusMenuBody({
   planModeActive,
   onGoals,
   onTodos,
+  onCompaction,
   onSlash,
   onStudio,
   onWorkspace,
   goalRunning,
   goalsOpen,
+  compactionOpen,
+  compactionCount,
+  injectedCompactionCount,
   workspaceLabel,
   showWorkspace,
 }: PlusMenuBodyProps) {
@@ -1483,6 +1512,18 @@ function PlusMenuBody({
         active={goalsOpen}
       />
       <PlusMenuRow icon={ListTodo} label="Todos" hint="Standalone todos (no goal)" onClick={onTodos} />
+      <PlusMenuRow
+        icon={Archive}
+        label="Compaction summaries"
+        hint={
+          compactionCount > 0
+            ? `${injectedCompactionCount} of ${compactionCount} checkpoint summaries injected`
+            : 'Manage checkpoint summaries injected into context'
+        }
+        onClick={onCompaction}
+        dot={compactionCount > 0}
+        active={compactionOpen}
+      />
       <PlusMenuRow icon={ListFilter} label="Slash command" hint="Browse all commands" onClick={onSlash} />
       <PlusMenuRow icon={Wand2} label="Generate image" hint="Open Image Studio" onClick={onStudio} />
       {showWorkspace && onWorkspace ? (
@@ -1543,40 +1584,64 @@ function ContextChip({ streaming }: { streaming: boolean }) {
   useEffect(() => {
     if (!open) setConfirmTrim(false);
   }, [open]);
-  const [throttledConversation, setThrottledConversation] = useState(activeConversation);
+  const liveRaw = useStore((state) =>
+    activeConversation
+      ? (state.liveContext[activeConversation.id] ?? activeConversation.liveContext)
+      : undefined,
+  );
+  const [throttledState, setThrottledState] = useState(() => ({
+    conversation: activeConversation,
+    live: liveRaw,
+  }));
+  const latestInputsRef = useRef({
+    conversation: activeConversation,
+    live: liveRaw,
+  });
+  latestInputsRef.current = {
+    conversation: activeConversation,
+    live: liveRaw,
+  };
   const lastComputeRef = useRef(0);
   const trailingTimerRef = useRef<number | null>(null);
   const recomputedMissingRef = useRef(new Set<string>());
   useEffect(() => {
-    if (trailingTimerRef.current !== null) {
-      window.clearTimeout(trailingTimerRef.current);
-      trailingTimerRef.current = null;
-    }
-    if (open || !activeConversation || throttledConversation?.id !== activeConversation.id) {
-      lastComputeRef.current = Date.now();
-      setThrottledConversation(activeConversation);
-      return;
-    }
-    const throttleMs = streaming ? 1_000 : 150;
-    const now = Date.now();
-    const elapsed = now - lastComputeRef.current;
-    if (elapsed >= throttleMs) {
-      lastComputeRef.current = now;
-      setThrottledConversation(activeConversation);
-      return;
-    }
-    trailingTimerRef.current = window.setTimeout(() => {
-      trailingTimerRef.current = null;
-      lastComputeRef.current = Date.now();
-      setThrottledConversation(activeConversation);
-    }, throttleMs - elapsed);
     return () => {
       if (trailingTimerRef.current !== null) {
         window.clearTimeout(trailingTimerRef.current);
         trailingTimerRef.current = null;
       }
     };
-  }, [activeConversation, open, streaming, throttledConversation?.id]);
+  }, []);
+  useEffect(() => {
+    if (open || !activeConversation || throttledState.conversation?.id !== activeConversation.id) {
+      if (trailingTimerRef.current !== null) {
+        window.clearTimeout(trailingTimerRef.current);
+        trailingTimerRef.current = null;
+      }
+      lastComputeRef.current = Date.now();
+      setThrottledState({ conversation: activeConversation, live: liveRaw });
+      return;
+    }
+    const throttleMs = streaming ? 1_000 : 150;
+    const now = Date.now();
+    const elapsed = now - lastComputeRef.current;
+    if (elapsed >= throttleMs) {
+      if (trailingTimerRef.current !== null) {
+        window.clearTimeout(trailingTimerRef.current);
+        trailingTimerRef.current = null;
+      }
+      lastComputeRef.current = now;
+      setThrottledState({ conversation: activeConversation, live: liveRaw });
+      return;
+    }
+    if (trailingTimerRef.current === null) {
+      trailingTimerRef.current = window.setTimeout(() => {
+        trailingTimerRef.current = null;
+        lastComputeRef.current = Date.now();
+        setThrottledState(latestInputsRef.current);
+      }, throttleMs - elapsed);
+    }
+  }, [activeConversation, liveRaw, open, streaming, throttledState.conversation?.id]);
   const providers = useStore((state) => state.providers);
   const modelMeta = useStore((state) => state.modelMeta);
   const effectiveProviderId = activeConversation?.providerId || providerId;
@@ -1590,22 +1655,17 @@ function ContextChip({ streaming }: { streaming: boolean }) {
     () => resolveCapability(effectiveProviderId, effectiveModel),
     [effectiveProviderId, effectiveModel, providers, modelMeta],
   );
-  const conversation =
-    activeConversation && throttledConversation?.id === activeConversation.id
-      ? throttledConversation
-      : activeConversation;
+  const aligned =
+    Boolean(activeConversation) && throttledState.conversation?.id === activeConversation?.id;
+  const conversation = aligned ? throttledState.conversation : activeConversation;
+  const live = aligned ? throttledState.live : liveRaw;
 
-  const live = useStore((state) =>
-    activeConversation
-      ? (state.liveContext[activeConversation.id] ?? activeConversation.liveContext)
-      : undefined,
-  );
   useEffect(() => {
-    if (!activeConversation || activeConversation.turnsLoaded === false || streaming || live) return;
+    if (!activeConversation || activeConversation.turnsLoaded === false || streaming || liveRaw) return;
     if (recomputedMissingRef.current.has(activeConversation.id)) return;
     recomputedMissingRef.current.add(activeConversation.id);
     void useStore.getState().recomputeContext(activeConversation.id);
-  }, [activeConversation, streaming, live]);
+  }, [activeConversation, streaming, liveRaw]);
   const breakdown = useMemo(
     () => (conversation ? contextBreakdown(conversation, capability, live) : null),
     [conversation, capability, live],

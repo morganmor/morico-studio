@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Archive,
   Bell,
   Check,
   CheckSquare,
@@ -23,6 +24,7 @@ import { AddonTopbarButtons } from './AddonTopbarButtons';
 import { useStore } from '../store/useStore';
 import { isSubSession } from '../store/useStore';
 import { fetchAgentTasks } from '../lib/api';
+import { getCompactionCheckpoints, isCompactionCheckpointInjected } from '../lib/compaction';
 interface TopBarProps {
   title: string;
   onShare: () => void;
@@ -31,6 +33,8 @@ interface TopBarProps {
   
   onPickWorkspace: () => void;
   workspaceLabel?: string;
+  onToggleCompactionPanel?: () => void;
+  compactionPanelOpen?: boolean;
 }
 
 
@@ -210,11 +214,17 @@ function CouncilSwitcher() {
 
 
 
-export function TopBar({ title, onShare, onOpenNav, onPickWorkspace, workspaceLabel }: TopBarProps) {
+export function TopBar({ title, onShare, onOpenNav, onPickWorkspace, workspaceLabel, onToggleCompactionPanel, compactionPanelOpen = false }: TopBarProps) {
   const settingsOpen = useStore((state) => state.settingsOpen);
   const rightPanelMode = useStore((state) => state.rightPanelMode);
   const toggleSettings = useStore((state) => state.toggleSettings);
   const pendingReviewCount = useStore((state) => state.pendingReviews.length);
+  const activeCompaction = useStore((state) => state.activeConversation()?.compaction);
+  const compactionCheckpoints = useMemo(() => getCompactionCheckpoints(activeCompaction), [activeCompaction]);
+  const injectedCompactionCount = useMemo(
+    () => compactionCheckpoints.filter((cp) => isCompactionCheckpointInjected(cp)).length,
+    [compactionCheckpoints],
+  );
   const reviewWindowOpen = useStore((state) => state.reviewWindowOpen);
   const reviewWindowCollapsed = useStore((state) => state.reviewWindowCollapsed);
   const setReviewWindowOpen = useStore((state) => state.setReviewWindowOpen);
@@ -545,6 +555,43 @@ export function TopBar({ title, onShare, onOpenNav, onPickWorkspace, workspaceLa
           </span>
         ) : null}
       </button>
+
+      {hasActiveChat ? (
+        <button
+          type="button"
+          data-compaction-toggle
+          className={cx('ib', compactionPanelOpen && 'on')}
+          onClick={() => {
+            if (onToggleCompactionPanel) {
+              onToggleCompactionPanel();
+            } else {
+              window.dispatchEvent(new CustomEvent('moriko:toggle-compaction-panel'));
+            }
+          }}
+          title={
+            compactionCheckpoints.length > 0
+              ? `Compaction Summaries (${injectedCompactionCount}/${compactionCheckpoints.length} injected)`
+              : 'Open Compaction Summaries'
+          }
+          aria-label="Compaction Summaries"
+          aria-expanded={compactionPanelOpen}
+          style={{ position: 'relative' }}
+        >
+          <Archive
+            className="ic"
+            style={compactionCheckpoints.length > 0 ? { color: 'rgb(var(--c-accent))' } : undefined}
+            aria-hidden="true"
+          />
+          {compactionCheckpoints.length > 0 ? (
+            <span
+              className="badge"
+              style={{ position: 'absolute', top: -3, right: -3, minWidth: 15, height: 15, padding: '0 4px', fontSize: 9, lineHeight: '15px' }}
+            >
+              {injectedCompactionCount}/{compactionCheckpoints.length}
+            </span>
+          ) : null}
+        </button>
+      ) : null}
 
       <div ref={dropRef} style={{ position: 'relative' }}>
         <button

@@ -19,14 +19,23 @@ import {
 } from '../../shared/contextAccounting';
 import {
   buildCompactionSystemInjection,
+  COMPACTION_INJECTION_ID,
   selectActiveCheckpointTurnsForSummarizer,
 } from '../../shared/compactionChain.js';
 import {
   allCoveredTurnIds as sharedAllCoveredTurnIds,
   appendWireTurnStop,
+  COMPACTION_STANDARD_SECTIONS,
   contextPlan as sharedContextPlan,
+  filterSummaryByExcludedSections,
+  formatAllCheckpointsSummary as sharedFormatAllCheckpointsSummary,
   formatCumulativeSummary as sharedFormatCumulativeSummary,
   getCompactionCheckpoints as sharedGetCompactionCheckpoints,
+  getInjectedCompactionCheckpoints as sharedGetInjectedCompactionCheckpoints,
+  isCompactionCheckpointInjected,
+  mergeExcludedSectionLists,
+  normalizeCompactionSectionHeading,
+  parseCompactionSummarySections,
   reasoningFootprint as sharedReasoningFootprint,
   steerIdsInSegments,
   steerPartsToContent as sharedSteerPartsToContent,
@@ -36,8 +45,19 @@ import {
   wireMessages as sharedWireMessages,
   wireTurnText,
   wireUserContent as sharedWireUserContent,
+  type CompactionSummarySection,
   type ContextPlan as SharedContextPlan,
 } from '../../shared/contextPlan.js';
+
+export {
+  COMPACTION_STANDARD_SECTIONS,
+  filterSummaryByExcludedSections,
+  isCompactionCheckpointInjected,
+  mergeExcludedSectionLists,
+  normalizeCompactionSectionHeading,
+  parseCompactionSummarySections,
+  type CompactionSummarySection,
+};
 
 
 type LiveContextBuckets = NonNullable<LiveContextTelemetry['buckets']>;
@@ -80,12 +100,25 @@ export function getCompactionCheckpoints(
   return sharedGetCompactionCheckpoints(compaction);
 }
 
+export function getInjectedCompactionCheckpoints(
+  compaction: ConversationCompaction | undefined,
+): CompactionCheckpoint[] {
+  return sharedGetInjectedCompactionCheckpoints(compaction);
+}
+
 export function allCoveredTurnIds(compaction: ConversationCompaction | undefined): string[] {
   return sharedAllCoveredTurnIds(compaction);
 }
 
-export function formatCumulativeSummary(checkpoints: readonly CompactionCheckpoint[]): string {
-  return sharedFormatCumulativeSummary(checkpoints);
+export function formatCumulativeSummary(
+  checkpoints: readonly CompactionCheckpoint[],
+  globalExcludedSections?: readonly string[],
+): string {
+  return sharedFormatCumulativeSummary(checkpoints, globalExcludedSections);
+}
+
+export function formatAllCheckpointsSummary(checkpoints: readonly CompactionCheckpoint[]): string {
+  return sharedFormatAllCheckpointsSummary(checkpoints);
 }
 
 
@@ -171,6 +204,12 @@ function collectSystemAndToolWeights(
       systemWeight += FRAME_CHAR_WEIGHT + (inj.title?.length ?? 0) + (inj.content?.length ?? 0);
     }
   };
+  const cpInjection = buildCompactionSystemInjection(conversation.compaction);
+  if (cpInjection) {
+    addInjections([cpInjection]);
+  } else {
+    seenInjectionIds.add(COMPACTION_INJECTION_ID);
+  }
   addInjections(conversation.harnessContext?.injections);
   const limit = Math.min(maxTurnIndex, conversation.turns.length - 1);
   for (let i = 0; i <= limit; i += 1) {
@@ -178,8 +217,6 @@ function collectSystemAndToolWeights(
     if (covered.has(turn.id)) continue;
     addInjections(turn.injections);
   }
-  const cpInjection = buildCompactionSystemInjection(conversation.compaction);
-  if (cpInjection) addInjections([cpInjection]);
   const toolsDefsWeight = Math.max(0, conversation.harnessContext?.toolsDefsChars ?? 0);
   return { systemWeight, toolsDefsWeight };
 }
@@ -796,7 +833,11 @@ export function applyCompaction(
   const prevCovered = new Set(allCoveredTurnIds(conversation.compaction));
   const checkpointCoveredIds = outcome.coveredTurnIds.filter((id) => !prevCovered.has(id));
   const now = Date.now();
-  const nextIndex = prevCheckpoints.length + 1;
+  const maxPrevIndex = prevCheckpoints.reduce(
+    (max, cp, idx) => Math.max(max, typeof cp.index === 'number' && cp.index > 0 ? Math.trunc(cp.index) : idx + 1),
+    0,
+  );
+  const nextIndex = Math.max(prevCheckpoints.length, maxPrevIndex) + 1;
   const newCheckpoint: CompactionCheckpoint = {
     id: `checkpoint-${nextIndex}`,
     index: nextIndex,
@@ -804,6 +845,7 @@ export function applyCompaction(
     coveredTurnIds: checkpointCoveredIds,
     trigger,
     createdAt: now,
+    injected: true,
     ...(typeof outcome.summaryTokens === 'number' && outcome.summaryTokens > 0
       ? { summaryTokens: outcome.summaryTokens }
       : {}),
@@ -813,14 +855,19 @@ export function applyCompaction(
   };
   const checkpoints = [...prevCheckpoints, newCheckpoint];
   const allCovered = [...new Set([...prevCheckpoints.flatMap((c) => c.coveredTurnIds), ...checkpointCoveredIds])];
+  const excludedSections = conversation.compaction?.excludedSections;
+  const cumulativeSummary =
+    formatCumulativeSummary(checkpoints, excludedSections) ||
+    formatAllCheckpointsSummary(checkpoints);
   return {
     ...conversation,
     compaction: {
-      summary: formatCumulativeSummary(checkpoints),
+      summary: cumulativeSummary,
       coveredTurnIds: allCovered,
       trigger,
       createdAt: now,
       checkpoints,
+      ...(excludedSections && excludedSections.length > 0 ? { excludedSections } : {}),
     },
   };
 }

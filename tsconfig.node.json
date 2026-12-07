@@ -14,5 +14,5 @@
     "noUnusedParameters": true,
     "types": ["node"]
   },
-  "include": ["vite.config.ts", "server", "shared"]
+  "include": ["dev.ts", "vite.config.ts", "server", "shared"]
 }

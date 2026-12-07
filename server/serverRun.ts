@@ -1,5 +1,6 @@
 
 
+import { resolveApiOrigin } from '../dev.js';
 import { getStoredConversation, applyTurnPatches, listStoredConversationSummaries } from './conversationStore.js';
 
 
@@ -92,7 +93,7 @@ export async function startServerRun(
 
 
 async function keepRunAlive(body: string): Promise<{ started: boolean; error?: string }> {
-  const origin = `http://127.0.0.1:${process.env.PORT ?? 8826}`;
+  const origin = resolveApiOrigin();
   const controller = new AbortController();
   const keeper = (async (): Promise<{ started: boolean; error?: string }> => {
     try {

@@ -270,13 +270,13 @@ export function serializeMirrorTurn(state: MirrorTurn): Record<string, unknown> 
     createdAt: state.createdAt,
     model: state.model,
     providerId: state.providerId,
+    ...(state.injections.length > 0 ? { injections: state.injections.map((injection) => ({ ...injection })) } : {}),
+    ...(state.steers.length > 0 ? { steers: state.steers.map((steer) => ({ ...steer })) } : {}),
+    ...(state.usage ? { usage: state.usage } : {}),
+    ...(state.error ? { error: state.error } : {}),
+    ...(state.finishReason ? { finishReason: state.finishReason } : {}),
     segments: state.segments.map((segment) => ({ ...segment })),
-    injections: state.injections.map((injection) => ({ ...injection })),
-    steers: state.steers.map((steer) => ({ ...steer })),
   };
-  if (state.usage) turn.usage = state.usage;
-  if (state.error) turn.error = state.error;
-  if (state.finishReason) turn.finishReason = state.finishReason;
   return turn;
 }
 
@@ -297,11 +297,8 @@ function storeTurnIsTerminal(conversationId: string, turnId: string): boolean {
 }
 
 export interface TurnMirrorHandle {
-  
   apply(event: StreamEvent): void;
-  
   flushFinal(): void;
-  
   stopStopped(): void;
 }
 
@@ -312,7 +309,6 @@ export function startTurnMirror(options: {
   model: string;
   providerId: string;
   suppressText?: boolean;
-  
   flushIntervalMs?: number;
 }): TurnMirrorHandle | null {
   if (!options.conversationId || !options.turnId) return null;
@@ -349,7 +345,11 @@ export function startTurnMirror(options: {
       setStoredLiveContext(options.conversationId, state.liveContext, false);
     }
     if (storeTurnIsTerminal(options.conversationId, options.turnId)) return;
-    updateTurnInMemory(options.conversationId, options.turnId, serializeMirrorTurn(state));
+    updateTurnInMemory(options.conversationId, options.turnId, {
+      ...serializeMirrorTurn(state),
+      content: state.content,
+      reasoning: state.reasoning,
+    });
     lastMemorySyncAt = Date.now();
   };
 
@@ -381,11 +381,16 @@ export function startTurnMirror(options: {
       setStoredLiveContext(options.conversationId, state.liveContext, true);
     }
     if (storeTurnIsTerminal(options.conversationId, options.turnId)) return;
+    const remaining = state.segments.slice(flushedSegmentCount).map((seg) => ({ ...seg }));
+    const finalTurn = serializeMirrorTurn(state);
+    if (remaining.length > 0 && flushedSegmentCount > 0) {
+      appendStoredTurnSegments(options.conversationId, options.turnId, remaining, finalTurn);
+    }
     applyTurnPatches([
       {
         conversationId: options.conversationId,
         turnId: options.turnId,
-        turn: serializeMirrorTurn(state),
+        turn: finalTurn,
       },
     ]);
     flushedSegmentCount = state.segments.length;
