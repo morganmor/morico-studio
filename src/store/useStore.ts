@@ -221,6 +221,8 @@ interface AppState {
   fontScale: number;
   
   contextScale: number;
+
+  contextWidth: number;
   
   fontFamily: FontFamily;
   
@@ -417,6 +419,7 @@ interface AppState {
   setConfirmDel: (confirmDel: boolean) => void;
   setFontScale: (scale: number) => void;
   setContextScale: (scale: number) => void;
+  setContextWidth: (width: number) => void;
   setFontFamily: (family: FontFamily) => void;
   setSearchQuery: (query: string) => void;
   setComposerRole: (role: 'user' | 'operator' | 'admin') => void;
@@ -1464,8 +1467,9 @@ export const useStore = create<AppState>((set, get) => ({
   reduceMotion: storage.loadReduceMotion(),
   confirmDel: storage.loadConfirmDel(),
   pendingConfirmDelete: null,
-  fontScale: storage.loadFontScale(),
+  fontScale: 1,
   contextScale: storage.loadContextScale(),
+  contextWidth: storage.loadContextWidth(),
   fontFamily: storage.loadFontFamily(),
   modelMeta: {},
   searchQuery: '',
@@ -3196,15 +3200,18 @@ export const useStore = create<AppState>((set, get) => ({
     set({ confirmDel });
     storage.saveConfirmDel(confirmDel);
   },
-  setFontScale: (fontScale) => {
-    const safe = Math.min(1.4, Math.max(0.8, fontScale));
-    set({ fontScale: safe });
-    storage.saveFontScale(safe);
+  setFontScale: () => {
+    set({ fontScale: 1 });
   },
   setContextScale: (contextScale) => {
     const safe = Math.min(1.4, Math.max(0.8, contextScale));
     set({ contextScale: safe });
     storage.saveContextScale(safe);
+  },
+  setContextWidth: (contextWidth) => {
+    const safe = Math.min(1400, Math.max(680, Math.round(contextWidth)));
+    set({ contextWidth: safe });
+    storage.saveContextWidth(safe);
   },
   setFontFamily: (fontFamily) => {
     set({ fontFamily });

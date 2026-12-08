@@ -323,65 +323,128 @@ export function Tip({
 }: {
   label: string | undefined;
   children: ReactNode;
-  side?: 'top' | 'bottom';
+  side?: 'top' | 'bottom' | 'left' | 'right';
   align?: 'start' | 'center' | 'end';
   
   className?: string;
 }) {
   const anchorRef = useRef<HTMLSpanElement>(null);
+  const tipRef = useRef<HTMLSpanElement>(null);
   const [hover, setHover] = useState(false);
-  const [rect, setRect] = useState<{ top: number; bottom: number; left: number; right: number } | null>(null);
+  const [pos, setPos] = useState<{ top: number; left: number; ready: boolean } | null>(null);
 
   useEffect(() => {
-    if (!hover) {
-      setRect(null);
+    if (!label) {
+      setHover(false);
+      setPos(null);
+    }
+  }, [label]);
+
+  const active = Boolean(label) && hover;
+
+  useLayoutEffect(() => {
+    if (!active) {
+      setPos(null);
       return;
     }
+    const GAP = 8;
+    const EDGE = 8;
     const measure = (): void => {
       const box = anchorRef.current?.getBoundingClientRect();
-      if (box) setRect({ top: box.top, bottom: box.bottom, left: box.left, right: box.right });
+      if (!box) return;
+      const tip = tipRef.current;
+      const tw = tip?.offsetWidth ?? 0;
+      const th = tip?.offsetHeight ?? 0;
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+
+      let left: number;
+      let top: number;
+
+      if (side === 'right' || side === 'left') {
+        const useRight =
+          side === 'right'
+            ? box.right + GAP + tw <= vw - EDGE || box.left - GAP - tw < EDGE
+            : box.left - GAP - tw < EDGE && box.right + GAP + tw <= vw - EDGE;
+        left = useRight ? box.right + GAP : box.left - GAP - tw;
+        top =
+          align === 'start'
+            ? box.top
+            : align === 'end'
+              ? box.bottom - th
+              : (box.top + box.bottom - th) / 2;
+      } else {
+        const useBottom =
+          side === 'bottom'
+            ? box.bottom + GAP + th <= vh - EDGE || box.top - GAP - th < EDGE
+            : box.top - GAP - th < EDGE && box.bottom + GAP + th <= vh - EDGE;
+        top = useBottom ? box.bottom + GAP : box.top - GAP - th;
+        left =
+          align === 'start'
+            ? box.left
+            : align === 'end'
+              ? box.right - tw
+              : (box.left + box.right - tw) / 2;
+      }
+
+      if (tw > 0) left = Math.max(EDGE, Math.min(left, vw - tw - EDGE));
+      if (th > 0) top = Math.max(EDGE, Math.min(top, vh - th - EDGE));
+      setPos({ top: Math.round(top), left: Math.round(left), ready: tw > 0 && th > 0 });
     };
+
     measure();
+    const raf = requestAnimationFrame(measure);
     window.addEventListener('scroll', measure, true);
     window.addEventListener('resize', measure);
+    const onBlur = () => setHover(false);
+    window.addEventListener('blur', onBlur);
     return () => {
+      cancelAnimationFrame(raf);
       window.removeEventListener('scroll', measure, true);
       window.removeEventListener('resize', measure);
+      window.removeEventListener('blur', onBlur);
     };
-  }, [hover]);
+  }, [active, label, side, align]);
 
-  if (!label) return <>{children}</>;
-  const left =
-    align === 'start' ? rect?.left : align === 'end' ? rect?.right : rect ? (rect.left + rect.right) / 2 : undefined;
-  const top = side === 'bottom' ? rect?.bottom : rect?.top;
-  const alignShift =
-    align === 'center' ? 'translateX(-50%)' : align === 'end' ? 'translateX(-100%)' : 'translateX(0)';
-  const sideShift = side === 'bottom' ? 'translateY(8px)' : 'translateY(calc(-100% - 8px))';
   const isInnermost = (target: EventTarget | null): boolean =>
     target instanceof Element && target.closest('[data-tip-anchor]') === anchorRef.current;
+
   return (
     <span
       ref={anchorRef}
       className={className}
       style={{ position: 'relative', display: 'inline-flex' }}
       data-tip-anchor=""
-      onPointerOver={(event) => setHover(isInnermost(event.target))}
+      onPointerOver={(event) => {
+        if (!label) return;
+        setHover(isInnermost(event.target));
+      }}
       onPointerLeave={() => setHover(false)}
-      onFocusCapture={(event) => setHover(isInnermost(event.target))}
+      onPointerDown={() => setHover(false)}
+      onFocusCapture={(event) => {
+        if (!label) return;
+        const target = event.target;
+        const focusVisible =
+          target instanceof Element &&
+          (typeof target.matches === 'function' ? target.matches(':focus-visible') : false);
+        setHover(focusVisible && isInnermost(target));
+      }}
       onBlurCapture={() => setHover(false)}
     >
       {children}
-      {hover && left !== undefined && top !== undefined
+      {active
         ? createPortal(
             <span
+              ref={tipRef}
               role="tooltip"
               style={{
                 position: 'fixed',
-                top,
-                left,
-                transform: `${alignShift} ${sideShift}`,
-                opacity: hover ? 1 : 0,
+                top: pos?.top ?? -9999,
+                left: pos?.left ?? -9999,
+                transform: 'none',
+                opacity: pos?.ready ? 1 : 0,
                 maxWidth: 340,
+                whiteSpace: side === 'left' || side === 'right' ? 'nowrap' : undefined,
               }}
               className="tip show"
             >

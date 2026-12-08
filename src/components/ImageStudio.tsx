@@ -66,7 +66,6 @@ export function ImageStudio() {
   const model = useStore((state) => state.imageModel);
   const toggleSettings = useStore((state) => state.toggleSettings);
   const requestImagePicker = useStore((state) => state.requestImagePicker);
-  const fontScale = useStore((state) => state.fontScale);
   const galleryImages = useStore((state) => state.galleryImages);
   const addToGallery = useStore((state) => state.addToGallery);
   const removeFromGallery = useStore((state) => state.removeFromGallery);
@@ -324,7 +323,7 @@ export function ImageStudio() {
       }}
     >
       <div style={{ minHeight: 0, flex: 1, overflowY: 'auto' }}>
-        <div className="page" style={{ zoom: fontScale }}>
+        <div className="page">
           {}
           <div className="page-head">
             <div>

@@ -194,8 +194,8 @@ export default function App() {
   const diffDockWidth = useStore((state) => state.diffDockWidth);
   const setDiffDockWidth = useStore((state) => state.setDiffDockWidth);
   const dockWidth = rightPanelMode === 'diff' ? diffDockWidth : settingsWidth;
-  const fontScale = useStore((state) => state.fontScale);
   const contextScale = useStore((state) => state.contextScale);
+  const contextWidth = useStore((state) => state.contextWidth);
 
   const dismissSettings = useCallback(() => {
     if (window.matchMedia('(min-width: 1024px)').matches) return;
@@ -717,9 +717,10 @@ export default function App() {
 
   useEffect(() => {
     const root = document.documentElement;
-    root.style.setProperty('--app-zoom', String(fontScale));
+    root.style.setProperty('--app-zoom', '1');
     root.style.setProperty('--ctx-scale', String(contextScale));
-  }, [fontScale, contextScale]);
+    root.style.setProperty('--context-w', `${contextWidth}px`);
+  }, [contextScale, contextWidth]);
 
   useEffect(() => {
     if (!anyGenerating) return;

@@ -759,7 +759,7 @@ export const Thread = memo(function Thread({ turns, streaming, bottomPad = 144, 
   return (
     <div
       className="thread"
-      style={{ position: 'relative', margin: '0 auto', width: '100%', maxWidth: '780px', padding: `18px 28px ${bottomPad}px` }}
+      style={{ position: 'relative', paddingBottom: bottomPad }}
     >
       <div style={{ display: 'flex', flexDirection: 'column', gap: 22 }}>
         {crashedRun ? (
@@ -1072,23 +1072,25 @@ const LiveProcessingTimer = memo(function LiveProcessingTimer({
         style={
           withIcon
             ? {
-                marginLeft: 4,
+                marginLeft: 0,
                 display: 'inline-flex',
                 alignItems: 'center',
                 gap: 6,
-                fontSize: 14,
+                fontFamily: 'var(--f-mono)',
+                fontSize: 12,
                 fontVariantNumeric: 'tabular-nums',
                 color: 'var(--faint)',
               }
             : {
                 marginLeft: 4,
-                fontSize: 14,
+                fontFamily: 'var(--f-mono)',
+                fontSize: 12,
                 fontVariantNumeric: 'tabular-nums',
                 color: 'var(--faint)',
               }
         }
       >
-        {withIcon ? <Clock3 className="ic" aria-hidden="true" /> : null}
+        {withIcon ? <Clock3 className="ic" style={{ width: 14, height: 14 }} aria-hidden="true" /> : null}
         {formatProcessingMs(liveElapsedMs)}
       </span>
     </Tip>
@@ -1335,17 +1337,17 @@ const MessageRow = memo(function MessageRow({
 
   if (turn.role === 'user') {
     return (
-      <div className={cx('msg u', isEffectivelyLast && 'last')} style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 4 }}>
-        {}
-        {turnNumber ? (
-          <div style={{ alignSelf: 'flex-start', fontSize: 10.5, fontWeight: 600, textTransform: 'uppercase', letterSpacing: '.08em', color: 'var(--faint)' }}>
-            Turn {turnNumber}
+      <div className={cx('msg u', isEffectivelyLast && 'last')} style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 6 }}>
+        <div style={{ display: 'flex', width: '100%', alignItems: 'center', justifyContent: turnNumber ? 'space-between' : 'flex-end', gap: 8 }}>
+          {turnNumber ? (
+            <div style={{ fontSize: 10.5, fontWeight: 600, textTransform: 'uppercase', letterSpacing: '.08em', color: 'var(--faint)' }}>
+              Turn {turnNumber}
+            </div>
+          ) : null}
+          <div style={{ display: 'flex', alignItems: 'center', gap: 5, paddingRight: 2, fontSize: 12, fontWeight: 500, color: 'var(--faint)' }}>
+            <User className="ic" style={{ width: 13, height: 13 }} aria-hidden="true" />
+            User
           </div>
-        ) : null}
-        {}
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6, paddingRight: 2, fontSize: 14, fontWeight: 500, color: 'var(--faint)' }}>
-          <User className="ic" aria-hidden="true" />
-          User
         </div>
         {}
         {turn.attachments?.length ? (
@@ -2002,7 +2004,7 @@ function InjectionGroupCard({ injections }: { injections: TurnInjection[] }) {
   return (
     <div
       className="card"
-      style={{ width: '100%', overflow: 'hidden', padding: 0, background: 'rgb(var(--c-elev) / 0.4)' }}
+      style={{ width: '100%', overflow: 'hidden', padding: 0, borderRadius: 10, background: 'rgb(var(--c-field))' }}
     >
       {}
       <button
@@ -2010,16 +2012,16 @@ function InjectionGroupCard({ injections }: { injections: TurnInjection[] }) {
         onClick={() => setOpen((value) => !value)}
         aria-expanded={open}
         className="nav"
-        style={{ width: '100%', height: 'auto', padding: '10px 14px', justifyContent: 'flex-start', gap: 10 }}
+        style={{ width: '100%', height: 'auto', padding: '9px 12px', justifyContent: 'flex-start', gap: 9, borderRadius: 0 }}
       >
-        <PlugZap className="ic" style={{ flexShrink: 0, color: 'rgb(var(--c-accent))' }} aria-hidden="true" />
-        <span style={{ minWidth: 0, flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 12, fontWeight: 500, color: 'var(--muted)' }}>
+        <PlugZap className="ic" style={{ width: 14, height: 14, flexShrink: 0, color: 'rgb(var(--c-accent))' }} aria-hidden="true" />
+        <span style={{ minWidth: 0, flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 12, fontWeight: 600, color: 'rgb(var(--c-ink))' }}>
           System context
           <span style={{ color: 'var(--faint)', fontWeight: 400 }}>
             {' '}· {systemPrompts} system prompt{contextInjections > 0 ? `, ${contextInjections} context injection${contextInjections > 1 ? 's' : ''}` : ''}
           </span>
         </span>
-        <span style={{ flexShrink: 0, fontSize: 10.5, textTransform: 'uppercase', letterSpacing: '.05em', color: 'var(--faint)' }}>harness</span>
+        <span style={{ flexShrink: 0, fontSize: 10, fontWeight: 600, textTransform: 'uppercase', letterSpacing: '.06em', color: 'var(--faint)' }}>harness</span>
         <ChevronDown
           className="chev"
           style={{ width: 14, height: 14, flexShrink: 0, color: 'var(--faint)', transition: 'transform .2s', transform: open ? undefined : 'rotate(-90deg)' }}
@@ -2650,7 +2652,7 @@ const RUN_EXEC_TOOLS = new Set(['run', 'git', 'test_run', 'typecheck', 'exec', '
 
 
 const RUN_TAIL_STEP_LIMIT = 25;
-const RUN_RIBBON_CAP = 80;
+const RUN_RIBBON_MAX_ROWS = 2;
 
 
 function CompactionStepRow({ segment }: { segment: Extract<TurnSegment, { type: 'compaction' }> }) {
@@ -3181,9 +3183,87 @@ const RunPill = memo(function RunPill({
 
   {}
   
+  const ribbonRef = useRef<HTMLDivElement | null>(null);
+  const [ribbonWidth, setRibbonWidth] = useState(0);
+
+  useLayoutEffect(() => {
+    const el = ribbonRef.current;
+    if (!el) return;
+    const measure = () => {
+      const style = getComputedStyle(el);
+      const padL = parseFloat(style.paddingLeft) || 0;
+      const padR = parseFloat(style.paddingRight) || 0;
+      const next = Math.max(0, Math.floor(el.clientWidth - padL - padR));
+      setRibbonWidth((prev) => (prev === next ? prev : next));
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [activity.length > 0 || running]);
+
   type RibbonCell = { separator: true; key: string; label?: string } | { cell: React.ReactNode; key: string };
   const { ribbonCells, hiddenRibbonCount } = useMemo(() => {
-    const startOffset = activity.length > RUN_RIBBON_CAP ? activity.length - RUN_RIBBON_CAP : 0;
+    const GAP = 3;
+    const rowWidth = Math.max(120, (ribbonWidth > 0 ? ribbonWidth : 640) - 4);
+    const pendingCount = livePendingTools.length;
+
+    const itemWidth = (row: PillRowish): number => {
+      if (row.kind === 'activity' && row.segment.type === 'tool') return 8;
+      if (row.kind === 'steer') return 13;
+      return 7;
+    };
+    const isSeparatorRow = (row: PillRowish): boolean =>
+      !(row.kind === 'activity' && row.segment.type === 'tool') && row.kind !== 'steer';
+
+    const fitsInMaxRows = (offset: number): boolean => {
+      let rowNum = 1;
+      let x = 0;
+      const push = (w: number): boolean => {
+        if (x === 0) {
+          x = w;
+          return true;
+        }
+        if (x + GAP + w <= rowWidth) {
+          x += GAP + w;
+          return true;
+        }
+        rowNum += 1;
+        x = w;
+        return rowNum <= RUN_RIBBON_MAX_ROWS;
+      };
+
+      if (offset > 0) {
+        const digits = String(offset).length;
+        const badgeW = 18 + digits * 6.5 + 2;
+        if (!push(badgeW)) return false;
+      }
+      for (let i = offset; i < activity.length; i += 1) {
+        const relIndex = i - offset;
+        const entry = activity[i];
+        if (relIndex === 0 && isSeparatorRow(entry)) continue;
+        if (!push(itemWidth(entry))) return false;
+      }
+      for (let p = 0; p < pendingCount; p += 1) {
+        if (!push(8)) return false;
+      }
+      if (running && !push(2)) return false;
+      return rowNum <= RUN_RIBBON_MAX_ROWS;
+    };
+
+    let startOffset = 0;
+    if (!fitsInMaxRows(0)) {
+      let lo = 1;
+      let hi = activity.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (fitsInMaxRows(mid)) hi = mid;
+        else lo = mid + 1;
+      }
+      startOffset = lo;
+    }
+
     const slice = startOffset > 0 ? activity.slice(startOffset) : activity;
     const cells: RibbonCell[] = slice.flatMap((row, relIndex): RibbonCell[] => {
       const index = startOffset + relIndex;
@@ -3235,7 +3315,7 @@ const RunPill = memo(function RunPill({
       return [{ separator: true, key }];
     });
     return { ribbonCells: cells, hiddenRibbonCount: startOffset };
-  }, [activity, waiting, running]);
+  }, [activity, waiting, running, ribbonWidth, livePendingTools.length]);
 
 
 
@@ -3326,7 +3406,7 @@ const RunPill = memo(function RunPill({
 
         {}
         {ribbonCells.length > 0 || running ? (
-          <div className="ribbon">
+          <div ref={ribbonRef} className="ribbon">
             {hiddenRibbonCount > 0 ? (
               <span className="tag" style={{ fontSize: 10, padding: '0 5px', marginRight: 2 }} title={`${hiddenRibbonCount} earlier completed activity items folded`}>
                 +{hiddenRibbonCount}

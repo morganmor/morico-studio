@@ -115,7 +115,7 @@ export function MobileWatching() {
 
   return (
     <>
-      <Tip label={open ? undefined : 'Mobile Watching'} align="start">
+      <Tip label={open ? undefined : running ? 'Mobile Watching · Live' : 'Mobile Watching'} align="end">
         <div style={{ position: 'relative' }} data-mw-anchor>
         <button
           ref={buttonRef}
@@ -127,7 +127,7 @@ export function MobileWatching() {
         >
           <DIcon name="phone" className="ic" aria-hidden="true" />
           {running ? (
-            <span style={{ position: 'absolute', right: 2, top: 2, width: 8, height: 8, borderRadius: '50%', background: 'rgb(var(--c-ok))' }} aria-hidden="true" />
+            <span style={{ position: 'absolute', right: 2, top: 2, width: 7, height: 7, borderRadius: '50%', background: 'rgb(var(--c-ok))' }} aria-hidden="true" />
           ) : null}
         </button>
         </div>

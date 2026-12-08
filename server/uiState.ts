@@ -23,6 +23,8 @@ export const UI_STATE_KEYS = [
   'fontScale',
   
   'contextScale',
+
+  'contextWidth',
   
   'fontFamily',
   

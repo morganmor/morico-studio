@@ -276,7 +276,13 @@ const RecentItem = memo(function RecentItem({
             aria-current={active ? 'true' : undefined}
             className="crow-t"
           >
-            {running ? <span className="spin" aria-hidden="true" /> : null}
+            {running ? (
+              <span className="spin" aria-hidden="true" />
+            ) : active ? (
+              <span className="nav-ic" style={{ color: 'var(--muted)' }} aria-hidden="true">
+                <ChatIcon />
+              </span>
+            ) : null}
             <span className="ct">{conversation.title}</span>
             {conversation.pinned ? <Pin className="pinic" aria-hidden="true" /> : null}
             {running ? <span className="sr-only">generating</span> : null}
@@ -597,7 +603,6 @@ export function Sidebar({ onOpenProviders, onOpenSettings, onNavigate, onBindWor
       >
         <DIcon name="search" className="ic" aria-hidden="true" />
         <span>Search or jump…</span>
-        <kbd>Ctrl K</kbd>
       </button>
       <CommandPalette
         open={paletteOpen}
@@ -879,6 +884,7 @@ export function Sidebar({ onOpenProviders, onOpenSettings, onNavigate, onBindWor
 
       {}
       <div className="rfoot" aria-label="Sidebar footer">
+        <div className="rfoot-panel">
         <Tip label="Settings" align="start" className="sf-item">
           <button
             type="button"
@@ -945,18 +951,21 @@ export function Sidebar({ onOpenProviders, onOpenSettings, onNavigate, onBindWor
           <span className="ld" aria-hidden="true" />
           <MobileWatching />
         </span>
+        </div>
       </div>
       </div>
 
       <div className="rail-mini">
-        <button
-          type="button"
-          className="logo"
-          aria-label="Expand sidebar"
-          onClick={toggleSidebar}
-          style={{ '--img-cat': `url("${brandCatHeadSvgUrl}")` } as React.CSSProperties}
-        />
-        <Tip label="New chat">
+        <Tip label="Expand sidebar" side="right">
+          <button
+            type="button"
+            className="logo"
+            aria-label="Expand sidebar"
+            onClick={toggleSidebar}
+            style={{ '--img-cat': `url("${brandCatHeadSvgUrl}")` } as React.CSSProperties}
+          />
+        </Tip>
+        <Tip label="New chat" side="right">
           <button
             type="button"
             aria-label="New chat"
@@ -969,7 +978,7 @@ export function Sidebar({ onOpenProviders, onOpenSettings, onNavigate, onBindWor
             <DIcon name="plus" className="ic" aria-hidden="true" />
           </button>
         </Tip>
-        <Tip label="Search · Ctrl K">
+        <Tip label="Search" side="right">
           <button
             type="button"
             aria-label="Search"
@@ -979,7 +988,7 @@ export function Sidebar({ onOpenProviders, onOpenSettings, onNavigate, onBindWor
             <DIcon name="search" className="ic" aria-hidden="true" />
           </button>
         </Tip>
-        <Tip label="History">
+        <Tip label="History" side="right">
           <button
             type="button"
             aria-label="History"
@@ -990,7 +999,7 @@ export function Sidebar({ onOpenProviders, onOpenSettings, onNavigate, onBindWor
             <HistoryIcon />
           </button>
         </Tip>
-        <Tip label="Image Studio">
+        <Tip label="Image Studio" side="right">
           <button
             type="button"
             aria-label="Image Studio"
@@ -1001,7 +1010,7 @@ export function Sidebar({ onOpenProviders, onOpenSettings, onNavigate, onBindWor
             <DIcon name="image" className="ic" aria-hidden="true" />
           </button>
         </Tip>
-        <Tip label="Gallery">
+        <Tip label="Gallery" side="right">
           <button
             type="button"
             aria-label="Gallery"
@@ -1013,51 +1022,53 @@ export function Sidebar({ onOpenProviders, onOpenSettings, onNavigate, onBindWor
           </button>
         </Tip>
         <span className="grow" />
-		<Tip label="Settings">
-          <button
-            type="button"
-            aria-label="Settings"
-            onClick={() => onOpenSettings?.()}
-            className="ib"
-          >
-            <SettingsIcon />
-          </button>
-        </Tip>
-		<Tip label="Provider">
-		  <button
-			type="button"
-			aria-label="Provider"
-			onClick={() => {
-			  onOpenProviders?.();
-			  onNavigate?.();
-			}}
-			className="ib"
-		  >
-			<ProviderIcon />
-		  </button>
-		</Tip>
-        <Tip label="Dashboard">
-          <button
-            type="button"
-            aria-label="Dashboard"
-            aria-current={view === 'dashboard' ? 'page' : undefined}
-            onClick={() => go('dashboard')}
-            className="ib"
-          >
-            <DashboardIcon />
-          </button>
-        </Tip>
-        <Tip label={effectiveTheme === 'light' ? 'Night mode' : 'Day mode'}>
-          <button
-            type="button"
-            aria-label="Toggle day/night theme"
-            onClick={(event) => setTheme(effectiveTheme === 'light' ? 'dark' : 'light', event)}
-            className="ib theme-tg"
-          >
-            <DIcon name="sun" className="ic sun" aria-hidden="true" />
-            <DIcon name="moon" className="ic moon" aria-hidden="true" />
-          </button>
-        </Tip>
+        <div className="rail-mini-foot">
+          <Tip label="Settings" side="right">
+            <button
+              type="button"
+              aria-label="Settings"
+              onClick={() => onOpenSettings?.()}
+              className="ib"
+            >
+              <SettingsIcon />
+            </button>
+          </Tip>
+          <Tip label="Provider" side="right">
+            <button
+              type="button"
+              aria-label="Provider"
+              onClick={() => {
+                onOpenProviders?.();
+                onNavigate?.();
+              }}
+              className="ib"
+            >
+              <ProviderIcon />
+            </button>
+          </Tip>
+          <Tip label="Dashboard" side="right">
+            <button
+              type="button"
+              aria-label="Dashboard"
+              aria-current={view === 'dashboard' ? 'page' : undefined}
+              onClick={() => go('dashboard')}
+              className="ib"
+            >
+              <DashboardIcon />
+            </button>
+          </Tip>
+          <Tip label={effectiveTheme === 'light' ? 'Night mode' : 'Day mode'} side="right">
+            <button
+              type="button"
+              aria-label="Toggle day/night theme"
+              onClick={(event) => setTheme(effectiveTheme === 'light' ? 'dark' : 'light', event)}
+              className="ib theme-tg"
+            >
+              <DIcon name="sun" className="ic sun" aria-hidden="true" />
+              <DIcon name="moon" className="ic moon" aria-hidden="true" />
+            </button>
+          </Tip>
+        </div>
       </div>
 
       <ShortcutsDialog open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />

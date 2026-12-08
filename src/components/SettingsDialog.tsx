@@ -353,10 +353,10 @@ export function SettingsDialog({ open, onClose }: SettingsDialogProps) {
   const setReduceMotion = useStore((state) => state.setReduceMotion);
   const confirmDel = useStore((state) => state.confirmDel);
   const setConfirmDel = useStore((state) => state.setConfirmDel);
-  const fontScale = useStore((state) => state.fontScale);
-  const setFontScale = useStore((state) => state.setFontScale);
   const contextScale = useStore((state) => state.contextScale);
   const setContextScale = useStore((state) => state.setContextScale);
+  const contextWidth = useStore((state) => state.contextWidth);
+  const setContextWidth = useStore((state) => state.setContextWidth);
   const fontFamily = useStore((state) => state.fontFamily);
   const setFontFamily = useStore((state) => state.setFontFamily);
   const conversationCount = useStore(
@@ -494,36 +494,38 @@ export function SettingsDialog({ open, onClose }: SettingsDialogProps) {
               </div>
               <div className="set-sec">
                 <div className="lab">Scale</div>
-                <SliderRow
-                  label="Font size app"
-                  value={fontScale}
-                  min={0.8}
-                  max={1.4}
-                  step={0.01}
-                  format={(value) => `${Math.round(value * 100)}%`}
-                  onChange={setFontScale}
-                />
-                <SliderRow
-                  label="Font size context"
-                  value={contextScale}
-                  min={0.8}
-                  max={1.4}
-                  step={0.01}
-                  format={(value) => `${Math.round(value * 100)}%`}
-                  onChange={setContextScale}
-                />
-                <div style={{ marginTop: 4, display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                  <p style={{ margin: 0, fontSize: 11, color: 'var(--faint)' }}>
-                    App scales everything except the chat; context scales the conversation and composer only.
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                  <SliderRow
+                    label="Font size context"
+                    value={contextScale}
+                    min={0.8}
+                    max={1.4}
+                    step={0.01}
+                    format={(value) => `${Math.round(value * 100)}%`}
+                    onChange={setContextScale}
+                  />
+                  <SliderRow
+                    label="Context width"
+                    value={contextWidth}
+                    min={680}
+                    max={1400}
+                    step={20}
+                    format={(value) => `${value}px`}
+                    onChange={setContextWidth}
+                  />
+                </div>
+                <div style={{ marginTop: 8, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 16 }}>
+                  <p style={{ margin: 0, flex: 1, minWidth: 0, fontSize: 11.5, lineHeight: 1.45, color: 'var(--faint)' }}>
+                    Font size scales conversation and composer; context width adjusts the conversation area only.
                   </p>
                   <button
                     type="button"
                     onClick={() => {
-                      setFontScale(1);
                       setContextScale(1);
+                      setContextWidth(900);
                     }}
-                    className="nav"
-                    style={{ height: 'auto', flexShrink: 0, padding: 0, fontSize: 11, gap: 4 }}
+                    className="btn ghost xs"
+                    style={{ flexShrink: 0, width: 'auto', fontSize: 11, gap: 4 }}
                   >
                     <RotateCcw className="ic" style={{ width: 12, height: 12 }} aria-hidden="true" />
                     Reset

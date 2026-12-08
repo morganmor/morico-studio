@@ -56,6 +56,7 @@ const DEVICE_KEYS = {
   savedPrompts: 'savedPrompts',
   fontScale: 'fontScale',
   contextScale: 'contextScale',
+  contextWidth: 'contextWidth',
   providerId: 'providerId',
   model: 'model',
   fontFamily: 'fontFamily',
@@ -484,11 +485,14 @@ export const storage = {
   },
 
   
-  loadFontScale: (): number => read<number>(DEVICE_KEYS.fontScale, 0.9),
-  saveFontScale: (scale: number): void => write(DEVICE_KEYS.fontScale, scale),
+  loadFontScale: (): number => 1,
+  saveFontScale: (_scale: number): void => {},
 
   loadContextScale: (): number => read<number>(DEVICE_KEYS.contextScale, 0.85),
   saveContextScale: (scale: number): void => write(DEVICE_KEYS.contextScale, scale),
+
+  loadContextWidth: (): number => read<number>(DEVICE_KEYS.contextWidth, 900),
+  saveContextWidth: (width: number): void => write(DEVICE_KEYS.contextWidth, width),
 
   
   loadProviderId: (): string => read<string>(DEVICE_KEYS.providerId, ''),
