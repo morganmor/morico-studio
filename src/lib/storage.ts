@@ -6,6 +6,7 @@ import type {
   FontFamily,
   ImageSizeMode,
   ProviderDraft,
+  RightPanelMode,
   SavedPrompt,
   ThemeMode,
   ViewId,
@@ -255,10 +256,12 @@ export async function flushUiState(): Promise<void> {
   const patch: Record<string, unknown> = {};
   for (const key of dirtyKeys) patch[key] = deviceState[key] ?? null;
   try {
+    const body = JSON.stringify({ patch });
     const response = await fetch(DEVICE_ENDPOINT, {
       method: 'PUT',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ patch }),
+      body,
+      keepalive: body.length < 60_000,
     });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     for (const [key, sentValue] of Object.entries(patch)) {
@@ -352,6 +355,19 @@ function normalizeStoredConversation(conversation: Conversation): Conversation {
     ...conversation,
     settings: {
       ...conversation.settings,
+        temperatureEnabled:
+          typeof conversation.settings?.temperatureEnabled === 'boolean'
+            ? conversation.settings.temperatureEnabled
+            : true,
+        topPEnabled:
+          typeof conversation.settings?.topPEnabled === 'boolean'
+            ? conversation.settings.topPEnabled
+            : true,
+        maxOutputTokensEnabled:
+          typeof conversation.settings?.maxOutputTokensEnabled === 'boolean'
+            ? conversation.settings.maxOutputTokensEnabled
+            : typeof conversation.settings?.maxOutputTokens === 'number' &&
+              conversation.settings.maxOutputTokens > 0,
         fetchWeb:
           conversation.settings?.fetchWeb ??
           typeof (conversation.settings as { urlContext?: unknown } | undefined)?.urlContext === 'string',
@@ -613,9 +629,9 @@ export const storage = {
   saveTreePanelGeometry: (geometry: { x: number; y: number; w: number; h: number }): void =>
     write(DEVICE_KEYS.treePanelGeometry, geometry),
 
-  loadRightPanelMode: (): 'config' | 'tree' | 'addons' | 'diff' | 'review' =>
-    read<'config' | 'tree' | 'addons' | 'diff' | 'review'>(DEVICE_KEYS.rightPanelMode, 'config'),
-  saveRightPanelMode: (mode: 'config' | 'tree' | 'addons' | 'diff' | 'review'): void =>
+  loadRightPanelMode: (): RightPanelMode =>
+    read<RightPanelMode>(DEVICE_KEYS.rightPanelMode, 'config'),
+  saveRightPanelMode: (mode: RightPanelMode): void =>
     write(DEVICE_KEYS.rightPanelMode, mode),
 
 

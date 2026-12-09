@@ -2,12 +2,21 @@ import { closeSync, existsSync, ftruncateSync, mkdirSync, openSync, readFileSync
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 
+import {
+  normalizeTodoContract,
+  normalizeTodoForceLock,
+  type TodoContract,
+  type TodoContractSubmission,
+  type TodoForceLock,
+  type TodoOrigin,
+} from '../../shared/todoContract.js';
 import { chatDirFor } from '../conversationStore.js';
 import { detachedTodosDir } from '../paths.js';
 import { cleanText, safeSession } from '../textUtil.js';
 
 export type TodoPriority = 'low' | 'medium' | 'high';
 export type TodoState = 'pending' | 'in_progress' | 'completed';
+export type { TodoContract, TodoContractSubmission, TodoForceLock, TodoOrigin };
 
 export interface Todo {
   id: string;
@@ -17,6 +26,10 @@ export interface Todo {
   activeForm?: string;
   priority: TodoPriority;
   notes?: string;
+  createdBy: TodoOrigin;
+  contract?: TodoContract;
+  forceLock?: TodoForceLock;
+  lastSubmission?: TodoContractSubmission;
   createdAt: number;
   updatedAt: number;
   sweptAt?: number;
@@ -58,23 +71,53 @@ function isState(value: unknown): value is TodoState {
   return value === 'pending' || value === 'in_progress' || value === 'completed';
 }
 
+function normalizeSubmission(value: unknown): TodoContractSubmission | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const raw = value as Record<string, unknown>;
+  const file = typeof raw.file === 'string' ? raw.file.trim() : '';
+  const lineCount = typeof raw.lineCount === 'number' && Number.isFinite(raw.lineCount) ? Math.max(0, Math.trunc(raw.lineCount)) : -1;
+  const verdict = raw.verdict === 'pending' || raw.verdict === 'accepted' || raw.verdict === 'rejected' ? raw.verdict : null;
+  if (!file || lineCount < 0 || !verdict) return undefined;
+  const submission: TodoContractSubmission = {
+    file,
+    lineCount,
+    verdict,
+    at: typeof raw.at === 'number' && Number.isFinite(raw.at) ? raw.at : Date.now(),
+  };
+  const reason = cleanText(raw.reason, MAX_NOTES);
+  if (reason) submission.reason = reason;
+  return submission;
+}
+
 function normalizeTodo(value: unknown): Todo | null {
   const raw = value as Partial<Todo> | null;
   if (!raw || typeof raw.id !== 'string' || typeof raw.text !== 'string') return null;
   const state: TodoState = isState(raw.state) ? raw.state : raw.done === true ? 'completed' : 'pending';
   const activeForm = cleanText(raw.activeForm, MAX_ACTIVE_FORM);
   const notes = cleanText(raw.notes, MAX_NOTES);
+  const createdBy: TodoOrigin = raw.createdBy === 'user' ? 'user' : 'agent';
   const todo: Todo = {
     id: raw.id,
     text: raw.text,
     state,
     done: state === 'completed',
     priority: normalizePriority(raw.priority),
+    createdBy,
     createdAt: typeof raw.createdAt === 'number' ? raw.createdAt : Date.now(),
     updatedAt: typeof raw.updatedAt === 'number' ? raw.updatedAt : Date.now(),
   };
   if (activeForm) todo.activeForm = activeForm;
   if (notes) todo.notes = notes;
+  if (raw.contract !== undefined && raw.contract !== null) {
+    const contract = normalizeTodoContract(raw.contract);
+    if (contract) todo.contract = contract;
+  }
+  if (raw.forceLock !== undefined && raw.forceLock !== null && state !== 'completed') {
+    const forceLock = normalizeTodoForceLock(raw.forceLock);
+    if (forceLock) todo.forceLock = forceLock;
+  }
+  const submission = normalizeSubmission(raw.lastSubmission);
+  if (submission) todo.lastSubmission = submission;
   if (typeof raw.sweptAt === 'number') todo.sweptAt = raw.sweptAt;
   return todo;
 }
@@ -102,28 +145,49 @@ function loadSession(sessionId: string): Todo[] {
   if (cached) return cached;
   const todos: Todo[] = [];
   const file = todosFileFor(sessionId);
+  if (!existsSync(file)) {
+    store.set(sessionId, todos);
+    return todos;
+  }
+  let rawText: string;
   try {
-    const rawText = readFileSync(file, 'utf8');
-    const parsed: unknown = JSON.parse(rawText);
-    if (Array.isArray(parsed)) {
-      for (const entry of parsed) {
-        const todo = normalizeTodo(entry);
-        if (todo) todos.push(todo);
-      }
+    rawText = readFileSync(file, 'utf8');
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT') {
+      store.set(sessionId, todos);
+      return todos;
     }
-    const { layout, encodedItems } = buildLayout(file, todos);
-    if (rawText === `[${encodedItems.join(',')}]\n`) {
-      layouts.set(sessionId, layout);
-    }
-  } catch {
+    const msg = error instanceof Error ? error.message : String(error);
+    console.error(`[todos] Failed to read "${file}": ${msg}`);
+    throw new Error(`Failed to read todos file "${file}": ${msg}`);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    console.error(`[todos] Corrupt JSON in "${file}": ${msg}`);
+    throw new Error(`Corrupt todos JSON in "${file}": ${msg}`);
+  }
+  if (!Array.isArray(parsed)) {
+    throw new Error(`Invalid todos file "${file}": expected a JSON array.`);
+  }
+  for (const entry of parsed) {
+    const todo = normalizeTodo(entry);
+    if (todo) todos.push(todo);
+  }
+  const { layout, encodedItems } = buildLayout(file, todos);
+  if (rawText === `[${encodedItems.join(',')}]\n`) {
+    layouts.set(sessionId, layout);
   }
   store.set(sessionId, todos);
   return todos;
 }
 
 function persistSession(sessionId: string): void {
+  const file = todosFileFor(sessionId);
   try {
-    const file = todosFileFor(sessionId);
     mkdirSync(path.dirname(file), { recursive: true });
     const current = store.get(sessionId) ?? [];
     const prevLayout = layouts.get(sessionId);
@@ -182,7 +246,11 @@ function persistSession(sessionId: string): void {
       closeSync(fd);
     }
     layouts.set(sessionId, nextLayout);
-  } catch {
+  } catch (error) {
+    layouts.delete(sessionId);
+    const msg = error instanceof Error ? error.message : String(error);
+    console.error(`[todos] Failed to persist "${file}": ${msg}`);
+    throw new Error(`Failed to persist todos to "${file}": ${msg}`);
   }
 }
 
@@ -248,9 +316,39 @@ export function listTodos(sessionId: string): Todo[] {
   return todos;
 }
 
+export function getTodoById(sessionId: string, todoId: string): Todo | undefined {
+  return loadSession(sessionId).find((entry) => entry.id === todoId);
+}
+
+export function listActiveForcedTodos(
+  sessionId: string | undefined,
+): Array<{ todoId: string; todoText: string; expectedFile: string }> {
+  if (!sessionId) return [];
+  const forced: Array<{ todoId: string; todoText: string; expectedFile: string }> = [];
+  for (const todo of loadSession(sessionId)) {
+    if (todo.sweptAt || todo.state === 'completed' || todo.done) continue;
+    if (todo.forceLock?.active && todo.forceLock.expectedFile) {
+      forced.push({
+        todoId: todo.id,
+        todoText: todo.text,
+        expectedFile: todo.forceLock.expectedFile,
+      });
+    }
+  }
+  return forced;
+}
+
 export function createTodo(
   sessionId: string,
-  input: { text?: unknown; priority?: unknown; notes?: unknown; activeForm?: unknown },
+  input: {
+    text?: unknown;
+    priority?: unknown;
+    notes?: unknown;
+    activeForm?: unknown;
+    createdBy?: TodoOrigin;
+    contract?: unknown;
+    forceLock?: unknown;
+  },
 ): Todo {
   const todos = loadSession(sessionId);
   if (todos.length >= MAX_TODOS) {
@@ -258,6 +356,8 @@ export function createTodo(
   }
   const text = cleanText(input.text, MAX_TEXT);
   if (!text) throw new Error('A todo needs non-empty "text".');
+  const contract = input.contract !== undefined ? normalizeTodoContract(input.contract) : null;
+  const forceLock = input.forceLock !== undefined ? normalizeTodoForceLock(input.forceLock) : null;
   const now = Date.now();
   const todo: Todo = {
     id: randomUUID().slice(0, 8),
@@ -265,6 +365,7 @@ export function createTodo(
     state: 'in_progress',
     done: false,
     priority: normalizePriority(input.priority),
+    createdBy: input.createdBy === 'user' ? 'user' : 'agent',
     createdAt: now,
     updatedAt: now,
   };
@@ -272,8 +373,17 @@ export function createTodo(
   if (activeForm) todo.activeForm = activeForm;
   const notes = cleanText(input.notes, MAX_NOTES);
   if (notes) todo.notes = notes;
+  if (contract) todo.contract = contract;
+  if (forceLock) todo.forceLock = forceLock;
+
+  const prev = [...todos];
   store.set(sessionId, [...todos, todo]);
-  persistSession(sessionId);
+  try {
+    persistSession(sessionId);
+  } catch (error) {
+    store.set(sessionId, prev);
+    throw error;
+  }
   return todo;
 }
 
@@ -284,6 +394,9 @@ export interface TodoPatch {
   activeForm?: unknown;
   priority?: unknown;
   notes?: unknown;
+  contract?: unknown;
+  forceLock?: unknown;
+  lastSubmission?: TodoContractSubmission | null;
 }
 
 export function targetStateOf(todo: Todo, patch: TodoPatch): TodoState {
@@ -299,41 +412,69 @@ export function targetStateOf(todo: Todo, patch: TodoPatch): TodoState {
 
 export function updateTodo(sessionId: string, todoId: string, patch: TodoPatch): Todo {
   const todos = loadSession(sessionId);
-  const todo = todos.find((entry) => entry.id === todoId);
-  if (!todo) throw new Error(`Unknown todo id: ${todoId}`);
+  const index = todos.findIndex((entry) => entry.id === todoId);
+  if (index < 0) throw new Error(`Unknown todo id: ${todoId}`);
+  const current = todos[index];
+  const updated: Todo = { ...current };
 
   if (patch.text !== undefined) {
     const text = cleanText(patch.text, MAX_TEXT);
     if (!text) throw new Error('Todo text cannot be empty.');
-    todo.text = text;
+    updated.text = text;
   }
-  if (patch.priority !== undefined) todo.priority = normalizePriority(patch.priority);
+  if (patch.priority !== undefined) updated.priority = normalizePriority(patch.priority);
   if (patch.notes !== undefined) {
     const notes = cleanText(patch.notes, MAX_NOTES);
-    todo.notes = notes || undefined;
+    if (notes) updated.notes = notes;
+    else delete updated.notes;
+  }
+  if (patch.contract !== undefined) {
+    const normalizedContract = normalizeTodoContract(patch.contract);
+    if (normalizedContract) updated.contract = normalizedContract;
+    else delete updated.contract;
+  }
+  if (patch.forceLock !== undefined) {
+    const normalizedForce = normalizeTodoForceLock(patch.forceLock);
+    if (normalizedForce) updated.forceLock = normalizedForce;
+    else delete updated.forceLock;
+  }
+  if (patch.lastSubmission !== undefined) {
+    if (patch.lastSubmission === null) delete updated.lastSubmission;
+    else updated.lastSubmission = patch.lastSubmission;
   }
 
-  const next = targetStateOf(todo, patch);
+  const next = targetStateOf(updated, patch);
   const activeForm = cleanText(patch.activeForm, MAX_ACTIVE_FORM);
 
-  if (next !== todo.state) {
+  if (next !== updated.state) {
     if (next === 'in_progress') {
-      todo.activeForm = activeForm || todo.text;
+      updated.activeForm = activeForm || updated.text;
     } else if (next === 'pending') {
-      if (activeForm) todo.activeForm = activeForm;
-      else delete todo.activeForm;
+      if (activeForm) updated.activeForm = activeForm;
+      else delete updated.activeForm;
     } else {
-      delete todo.activeForm;
+      delete updated.activeForm;
+      // Completing a todo automatically releases its Force lock.
+      delete updated.forceLock;
     }
-    todo.state = next;
-    todo.done = next === 'completed';
+    updated.state = next;
+    updated.done = next === 'completed';
   } else if (activeForm && next === 'in_progress') {
-    todo.activeForm = activeForm;
+    updated.activeForm = activeForm;
   }
 
-  todo.updatedAt = Date.now();
-  persistSession(sessionId);
-  return todo;
+  updated.updatedAt = Date.now();
+  const prev = [...todos];
+  const nextList = [...todos];
+  nextList[index] = updated;
+  store.set(sessionId, nextList);
+  try {
+    persistSession(sessionId);
+  } catch (error) {
+    store.set(sessionId, prev);
+    throw error;
+  }
+  return updated;
 }
 
 export function sweepTodos(sessionId: string): { todos: Todo[]; swept: number } {

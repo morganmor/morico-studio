@@ -1,8 +1,16 @@
 import { Router, type Request, type Response } from 'express';
 
 import { asyncRoute, HttpError } from '../http.js';
+import { broadcastConversationEvent } from '../streamRegistry.js';
 import { createTodo, deleteTodo, exportTodosBundle, importTodos, listTodos, sweepTodos, updateTodo } from './store.js';
 
+function broadcastTodosState(sessionId: string): void {
+  broadcastConversationEvent(sessionId, {
+    type: 'todos_state',
+    sessionId,
+    todos: listTodos(sessionId),
+  });
+}
 
 export function todosRouter(): Router {
   const router = Router();
@@ -30,18 +38,41 @@ export function todosRouter(): Router {
       const session = requireSession(body?.session);
       const mode = body?.mode === 'merge' ? 'merge' : 'replace';
       const source = body?.payload !== undefined ? body.payload : body?.todos !== undefined ? body.todos : body;
-      const todos = importTodos(session, source, mode);
-      res.json({ ok: true, todos });
+      try {
+        const todos = importTodos(session, source, mode);
+        broadcastTodosState(session);
+        res.json({ ok: true, todos });
+      } catch (error) {
+        throw new HttpError(400, error instanceof Error ? error.message : 'Could not import todos.');
+      }
     }),
   );
 
   router.post(
     '/',
     asyncRoute(async (req: Request, res: Response) => {
-      const body = req.body as { session?: unknown; text?: unknown; priority?: unknown; notes?: unknown };
-      const session = requireSession(body?.session);
+      const body = (req.body ?? {}) as {
+        session?: unknown;
+        text?: unknown;
+        priority?: unknown;
+        notes?: unknown;
+        activeForm?: unknown;
+        contract?: unknown;
+        forceLock?: unknown;
+      };
+      const session = requireSession(body.session);
       try {
-        res.status(201).json({ todo: createTodo(session, body) });
+        const todo = createTodo(session, {
+          text: body.text,
+          priority: body.priority,
+          notes: body.notes,
+          activeForm: body.activeForm,
+          contract: body.contract,
+          forceLock: body.forceLock,
+          createdBy: 'user',
+        });
+        broadcastTodosState(session);
+        res.status(201).json({ todo });
       } catch (error) {
         throw new HttpError(400, error instanceof Error ? error.message : 'Could not create the todo.');
       }
@@ -51,12 +82,25 @@ export function todosRouter(): Router {
   router.patch(
     '/:todoId',
     asyncRoute(async (req: Request, res: Response) => {
-      const body = req.body as Record<string, unknown>;
-      const session = requireSession(body?.session);
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const session = requireSession(body.session);
       try {
-        res.json({ todo: updateTodo(session, String(req.params.todoId ?? ''), body) });
+        const todo = updateTodo(session, String(req.params.todoId ?? ''), {
+          text: body.text,
+          state: body.state,
+          done: body.done,
+          activeForm: body.activeForm,
+          priority: body.priority,
+          notes: body.notes,
+          contract: body.contract,
+          forceLock: body.forceLock,
+        });
+        broadcastTodosState(session);
+        res.json({ todo });
       } catch (error) {
-        throw new HttpError(404, error instanceof Error ? error.message : 'Unknown todo.');
+        const message = error instanceof Error ? error.message : 'Could not update the todo.';
+        const status = message.startsWith('Unknown todo id:') ? 404 : 400;
+        throw new HttpError(status, message);
       }
     }),
   );
@@ -68,6 +112,7 @@ export function todosRouter(): Router {
       if (!deleteTodo(session, String(req.params.todoId ?? ''))) {
         throw new HttpError(404, 'Unknown todo.');
       }
+      broadcastTodosState(session);
       res.status(204).end();
     },
   );
@@ -77,6 +122,7 @@ export function todosRouter(): Router {
     (req: Request, res: Response) => {
       const session = requireSession(req.body?.session);
       const result = sweepTodos(session);
+      broadcastTodosState(session);
       res.json(result);
     },
   );

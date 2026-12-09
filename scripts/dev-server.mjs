@@ -29,10 +29,19 @@ function start() {
   lastStartAt = Date.now();
   const heapMb = Number(process.env.MORIKO_MAX_OLD_SPACE ?? 4096);
   const heapArg = Number.isFinite(heapMb) && heapMb > 0 ? `--max-old-space-size=${Math.round(heapMb)}` : null;
-  const nodeArgs = heapArg ? [heapArg, tsxCli, 'server/index.ts'] : [tsxCli, 'server/index.ts'];
+  const existingNodeOpts = (process.env.NODE_OPTIONS ?? '').trim();
+  const childNodeOpts =
+    heapArg && !/--max-old-space-size\b/.test(existingNodeOpts)
+      ? [existingNodeOpts, heapArg].filter(Boolean).join(' ')
+      : existingNodeOpts;
+  const childEnv = {
+    ...process.env,
+    ...(childNodeOpts ? { NODE_OPTIONS: childNodeOpts } : {}),
+  };
+  const nodeArgs = [tsxCli, 'server/index.ts'];
   child = spawn(process.execPath, nodeArgs, {
     cwd: root,
-    env: process.env,
+    env: childEnv,
     stdio: 'inherit',
   });
   console.log(`[moriko-supervisor] server started (pid ${child.pid})`);

@@ -83,9 +83,12 @@ export const MESSAGE_CATALOG = {
   'goal.deleted': { text: 'Goal deleted.', tone: 'success', surface: 'notice' },
   'goal.reminderCancelFailed': { text: 'Could not cancel the reminder.', tone: 'error', surface: 'notice' },
 
+  'todo.loadFailed': { text: 'Could not load todos.', tone: 'error', surface: 'notice' },
   'todo.addFailed': { text: 'Could not add the todo.', tone: 'error', surface: 'notice' },
   'todo.updateFailed': { text: 'Could not update the todo.', tone: 'error', surface: 'notice' },
   'todo.deleteFailed': { text: 'Could not delete the todo.', tone: 'error', surface: 'notice' },
+  'toolsBucket.loadFailed': { text: 'Could not load Tools Bucket.', tone: 'error', surface: 'notice' },
+  'toolsBucket.toggleFailed': { text: 'Could not update tool state.', tone: 'error', surface: 'notice' },
 
   'conversations.cleared': { text: 'All conversations cleared.', tone: 'success', surface: 'notice' },
   'conversations.restored': { text: 'Conversation restored.', tone: 'success', surface: 'notice' },
@@ -219,6 +222,7 @@ export const MESSAGE_CATALOG = {
   'settings.visionCleared': { text: 'Vision configuration cleared.', tone: 'info', surface: 'notice' },
   'settings.visionSaveFailed': { text: 'Failed to save vision configuration.', tone: 'error', surface: 'notice' },
   'settings.retentionSaveFailed': { text: 'Could not save the retention setting.', tone: 'error', surface: 'notice' },
+  'settings.muteOutputFailed': { text: 'Could not update Mute Output.', tone: 'error', surface: 'notice' },
 
   'export.conversationDone': {
     text: 'Conversation exported — import the file on any Moriko instance.',
@@ -320,6 +324,21 @@ export const MESSAGE_CATALOG = {
     tone: 'error',
     surface: 'notice',
   },
+  'sync.failed': {
+    text: 'Conversation sync failed: {detail}',
+    tone: 'error',
+    surface: 'notice',
+  },
+  'config.syncFailed': {
+    text: 'Could not save conversation settings: {detail}',
+    tone: 'error',
+    surface: 'notice',
+  },
+  'metadata.loadFailed': {
+    text: 'Could not load model metadata: {detail}',
+    tone: 'error',
+    surface: 'notice',
+  },
 
   'gallery.savedOne': { text: 'Saved to Gallery.', tone: 'success', surface: 'notice' },
   'gallery.savedMany': { text: '{count} images saved to Gallery.', tone: 'success', surface: 'notice' },
@@ -350,6 +369,7 @@ export const MESSAGE_CATALOG = {
 
   'permission.decideFailed': { text: 'Could not deliver the decision.', tone: 'error', surface: 'notice' },
   'ask.deliverFailed': { text: 'Could not deliver the answers.', tone: 'error', surface: 'notice' },
+  'gate.loadFailed': { text: 'Could not sync pending operator gates.', tone: 'error', surface: 'notice' },
   'gate.decideFailed': { text: 'Could not deliver the verdict.', tone: 'error', surface: 'notice' },
   'review.decideFailed': { text: 'Could not deliver the review decision.', tone: 'error', surface: 'notice' },
   'tasks.stopFailed': { text: 'Could not stop the process.', tone: 'error', surface: 'notice' },

@@ -4,8 +4,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
-import { atomicWriteJson } from './atomicWrite.js';
-import { attachmentsStoreDir, conversationDir, conversationManifestFile } from './paths.js';
+import { attachmentsStoreDir } from './paths.js';
 
 
 export const INLINE_DATA_URL_LIMIT = 50_000;
@@ -206,35 +205,11 @@ export function stripTurnPayloads(turn: unknown): void {
 }
 
 
-export function migrateAttachmentDataUrls(id: string, record: unknown): void {
-  try {
-    if (!record || typeof record !== 'object') return;
-    const typed = record as Record<string, unknown>;
-    if (!Array.isArray(typed.turns)) return;
-    if (stripAttachmentDataUrls(typed) > 0) {
-      const folder = manifestFolderFor(id);
-      if (folder) {
-        try {
-          atomicWriteJson(path.join(conversationDir, folder, 'chat-data.json'), typed);
-        } catch {
-        }
-      }
-    }
-  } catch {
-  }
-}
-
-
-function manifestFolderFor(id: string): string | null {
-  try {
-    if (!existsSync(conversationManifestFile)) return null;
-    const manifest = JSON.parse(readFileSync(conversationManifestFile, 'utf8')) as {
-      folders?: Record<string, string>;
-    };
-    return manifest.folders?.[id] ?? null;
-  } catch {
-    return null;
-  }
+export function migrateAttachmentDataUrls(_id: string, record: unknown): number {
+  if (!record || typeof record !== 'object') return 0;
+  const typed = record as Record<string, unknown>;
+  if (!Array.isArray(typed.turns)) return 0;
+  return stripAttachmentDataUrls(typed);
 }
 
 

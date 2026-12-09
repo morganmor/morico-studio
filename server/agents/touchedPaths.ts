@@ -53,7 +53,6 @@ export function touchedPaths(tool: string, args: Record<string, unknown>): Touch
     case 'read_all':
     case 'list':
     case 'read_symbol':
-    case 'context_pack':
     case 'vault_restore':
       return single();
     case 'rename':

@@ -319,6 +319,7 @@ export function listAgentToolDefs(): AgentToolDef[] {
           done: { type: 'boolean', description: 'Legacy shorthand: true = completed, false = pending.' },
           priority: { type: 'string', enum: ['low', 'medium', 'high'], description: 'New priority.' },
           notes: { type: 'string', description: 'Notes (empty string clears).' },
+          file: { type: 'string', description: 'Optional workspace file path produced for this todo.' },
         },
       },
     },
@@ -506,15 +507,6 @@ export function listAgentToolDefs(): AgentToolDef[] {
       inputSchema: { type: 'object', properties: {} },
     },
     {
-      wireName: 'agent__explain_error',
-      description: 'Call once on a pasted stack trace to resolve, read, and annotate matching workspace frames with edit read receipts.',
-      inputSchema: {
-        type: 'object',
-        properties: { error: { type: 'string', description: 'Full error text.' } },
-        required: ['error'],
-      },
-    },
-    {
       wireName: 'agent__search',
       description: 'Lexical camelCase-aware BM25 search by keywords/meaning (limit default 10, max 30; cached index auto-invalidated on edits). Use when exact identifier is unknown, then follow with agent__read_file.',
       inputSchema: {
@@ -630,27 +622,6 @@ export function listAgentToolDefs(): AgentToolDef[] {
       },
     },
     {
-      wireName: 'agent__backend',
-      description: 'SQLite & OpenAPI contract tool (inert until a DB is opened). Modes: "open" ({ name } ephemeral in-memory SQLite, or { name, file_path } file-backed), "exec"/"query" (bounded SQL, max 500 rows, bound params[]), "fork" ({ name, fork_name } clones schema+data for risky migrations without touching source), "discard", "list", "seed" (deterministic rows from table spec — kinds int/pick/name/email…, seed default 42), "contract_lint" (OpenAPI unresolved $refs / missing responses via spec or spec_path), "contract_check" (validate request body against schema).',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          mode: { type: 'string', enum: ['open', 'exec', 'query', 'fork', 'discard', 'list', 'seed', 'contract_lint', 'contract_check'], description: 'Operation.' },
-          name: { type: 'string', description: 'Database handle.' },
-          forkName: { type: 'string', description: 'fork: new branch name.' },
-          filePath: { type: 'string', description: 'open: file-backed db.' },
-          sql: { type: 'string', description: 'exec/query: SQL.' },
-          params: { type: 'array', items: { type: 'string' }, description: 'Bind params.' },
-          spec: { type: 'object', description: 'seed/contract: table spec or parsed OpenAPI.' },
-          seed: { type: 'number', description: 'seed: deterministic seed (default 42).' },
-          specPath: { type: 'string', description: 'contract: path to OpenAPI JSON.' },
-          schema: { type: 'string', description: 'contract_check: schema name.' },
-          body: { type: 'object', description: 'contract_check: request body.' },
-        },
-        required: ['mode'],
-      },
-    },
-    {
       wireName: 'agent__spatial',
       description: 'Layout IR & UI geometry analyzer (prefer flow/flex/grid over magic-number absolute px). Modes: "map" (static layout candidates; snapshot:true returns raw JSON baseline), "check" (overlap candidates), "diff" (compare before/after baselines — only target regions may move, no new collisions), "runtime" ({ url } measures real DOM boxes in headless browser: hard overlaps, viewport overflow, tiny touch targets, screenshot; save_baseline:true before UI edits; compare_static:true shows source-vs-render drift), "mockup" ({ path|url|data_url } converts a design image into an estimated target Layout IR).',
       inputSchema: {
@@ -668,25 +639,6 @@ export function listAgentToolDefs(): AgentToolDef[] {
           url: { type: 'string', description: 'runtime: dev server url; mockup: image url.' },
           dataUrl: { type: 'string', description: 'mockup: data: URL.' },
         },
-      },
-    },
-    {
-      wireName: 'agent__layout_edit',
-      description: 'Preferred declarative UI layout editor: apply a relation (move-right-of | move-below | swap | resize-relative | align) between target and reference region ids; compiler computes coordinates and vaults the file before write (dry_run to preview).',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          path: { type: 'string', description: 'CSS/JSX file with the target region.' },
-          type: { type: 'string', enum: ['move-right-of', 'move-below', 'swap', 'resize-relative', 'align'], description: 'Relation.' },
-          target: { type: 'string', description: 'Target region id.' },
-          reference: { type: 'string', description: 'Reference region id.' },
-          scale: { type: 'number', description: 'resize-relative: factor (default 1).' },
-          axis: { type: 'string', enum: ['x', 'y', 'both'], description: 'resize-relative: dimension (default both).' },
-          mode: { type: 'string', enum: ['left', 'top', 'center-x', 'center-y', 'right', 'bottom'], description: 'align: edge (default left).' },
-          gap: { type: 'number', description: 'Px gap (default 0).' },
-          dryRun: { type: 'boolean', description: 'Preview only.' },
-        },
-        required: ['path', 'type', 'target'],
       },
     },
     {
@@ -734,23 +686,6 @@ export function listAgentToolDefs(): AgentToolDef[] {
         type: 'object',
         properties: { taskId: { type: 'string', description: 'Task id.' } },
         required: ['taskId'],
-      },
-    },
-    {
-      wireName: 'agent__lsp_symbols',
-      description: 'TS Language Service query (definition | references | symbols | rename | hover | diagnostics | implementations | type_definition | call_hierarchy). Use before renaming or changing shared symbols to find semantic references grep misses.',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          path: { type: 'string', description: 'File to inspect.' },
-          mode: { type: 'string', enum: ['definition', 'references', 'symbols', 'rename', 'hover', 'diagnostics', 'implementations', 'type_definition', 'call_hierarchy'], description: 'Mode (default "symbols").' },
-          line: { type: 'number', description: '1-based line.' },
-          column: { type: 'number', description: '1-based column.' },
-          newName: { type: 'string', description: 'New symbol name.' },
-          direction: { type: 'string', enum: ['incoming', 'outgoing'], description: 'call_hierarchy direction (default "incoming").' },
-          depth: { type: 'number', description: 'call_hierarchy depth 1-3 (default 1).' },
-        },
-        required: ['path', 'mode'],
       },
     },
     {

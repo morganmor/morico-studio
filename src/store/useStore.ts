@@ -15,6 +15,7 @@ import type {
   ChatSettings,
   Conversation,
   ConversationCompaction,
+  ConversationMetaPatch,
   ConversationSummary,
   Density,
   FontFamily,
@@ -50,9 +51,12 @@ import { resolveForProvider, type ResolvedModelCapability } from '../lib/modelCa
 import { setWebAccessRemote } from '../lib/api';
 import { isGhostTurn, withSegmentIds } from '../lib/turns';
 import {
+  beaconPatchConversationConfig,
   beaconSyncConversations,
   fetchConversationDetail,
   fetchConversationSummaries,
+  getLastConfigPatchFailureDetail,
+  getLastSyncFailureDetail,
   patchConversationConfig,
   recomputeConversationContextApi,
   syncConversations,
@@ -64,9 +68,12 @@ export const DEFAULT_SETTINGS: ChatSettings = {
   systemInstruction: '',
   thinkingLevel: 'medium',
   temperature: 1,
+  temperatureEnabled: true,
   
   maxOutputTokens: null,
+  maxOutputTokensEnabled: false,
   topP: 0.95,
+  topPEnabled: true,
   structuredOutputs: false,
   useMcp: false,
   agentMode: false,
@@ -85,6 +92,7 @@ export const DEFAULT_SETTINGS: ChatSettings = {
   summarizerModel: null,
   enforcement: { level: 0, mode: 'manual', message: '' },
   probation: { enabled: false },
+  muteOutput: false,
 };
 
 interface AppState {
@@ -167,7 +175,12 @@ interface AppState {
   pushOperatorGate: (request: OperatorGateRequest) => void;
   removeOperatorGate: (id: string) => void;
   setPendingOperatorGates: (requests: OperatorGateRequest[]) => void;
-  resolveOperatorGate: (id: string, verdict: 'accept' | 'reject', reason: string) => Promise<void>;
+  resolveOperatorGate: (
+    id: string,
+    verdict: 'accept' | 'reject',
+    reason: string,
+    updatedContract?: import('../types').TodoContract,
+  ) => Promise<void>;
 
   pendingReviews: ReviewUserRequest[];
   reviewHistory: ReviewUserHistoryEntry[];
@@ -201,6 +214,8 @@ interface AppState {
   settingsOpen: boolean;
   
   rightPanelMode: RightPanelMode;
+  toolsBucketCatalog: import('../types').ToolsBucketEntry[];
+  disabledToolsBySession: Record<string, string[]>;
   
   diffPanelTurnId: string | null;
   
@@ -397,6 +412,8 @@ interface AppState {
   commitDiffDockWidth: () => void;
   toggleSettings: () => void;
   setRightPanelMode: (mode: RightPanelMode) => void;
+  setToolsBucketCatalog: (tools: import('../types').ToolsBucketEntry[]) => void;
+  setSessionDisabledTools: (sessionId: string, disabledTools: string[]) => void;
   
   imagePickerWanted: boolean;
   requestImagePicker: () => void;
@@ -481,21 +498,21 @@ function healFrozenImageSegments(turns: Turn[]): Turn[] {
 
 function dedupeTurns(turns: Turn[]): Turn[] {
   turns = healFrozenImageSegments(turns).map(withSegmentIds);
-  const seen = new Set<string>();
+  if (turns.length <= 1) return turns;
+  const slotById = new Map<string, number>();
+  const out: Turn[] = [];
   let dirty = false;
   for (const turn of turns) {
-    if (seen.has(turn.id)) {
+    const existingSlot = slotById.get(turn.id);
+    if (existingSlot !== undefined) {
       dirty = true;
+      out[existingSlot] = turn;
       continue;
     }
-    seen.add(turn.id);
+    slotById.set(turn.id, out.length);
+    out.push(turn);
   }
-  if (!dirty) return turns;
-  return turns.filter((turn) => {
-    if (!seen.has(turn.id)) return false;
-    seen.delete(turn.id);
-    return true;
-  });
+  return dirty ? out : turns;
 }
 
 function makeConversation(options?: {
@@ -589,6 +606,24 @@ function withLoadedBody(id: string, mutate: () => void): void {
 
 
 const syncedRef = new Map<string, Conversation>();
+const syncedTurnMap = new Map<string, Map<string, Turn>>();
+
+function recordConversationTurnsSynced(conversationId: string, turns: Turn[]): void {
+  syncedTurnCount.set(conversationId, turns.length);
+  const byId = new Map<string, Turn>();
+  for (const turn of turns) {
+    byId.set(turn.id, turn);
+  }
+  syncedTurnMap.set(conversationId, byId);
+}
+
+function recordConversationSynced(conversation: Conversation): void {
+  syncedRef.set(conversation.id, conversation);
+  serverKnownIds.add(conversation.id);
+  if (conversation.turnsLoaded !== false) {
+    recordConversationTurnsSynced(conversation.id, conversation.turns);
+  }
+}
 
 
 const settingsDirtyIds = new Set<string>();
@@ -672,7 +707,7 @@ function applyServerSummaryMeta(
     };
   });
   if (updatedEntry && turnsUnchanged && turnsCountMatchesServer && options?.markSyncedIfClean) {
-    syncedRef.set(conversationId, updatedEntry);
+    recordConversationSynced(updatedEntry);
   }
 }
 
@@ -700,7 +735,11 @@ function dispatchQueuedConfig(conversationId: string): Promise<void> {
             ? { ...queued, initialConversation: sentInitial }
             : queued;
         const summary = await patchConversationConfig(conversationId, payload);
-        if (!summary) continue;
+        if (!summary) {
+          const detail = getLastConfigPatchFailureDetail() || 'Server did not acknowledge config update';
+          useStore.getState().showNotice('config.syncFailed', { detail });
+          continue;
+        }
         const isLatestEpoch =
           configEpoch.get(conversationId) === dispatchEpoch &&
           !pendingConfigPayloads.has(conversationId);
@@ -789,7 +828,7 @@ export function flushServerSync(): Promise<void> {
   return runServerSync();
 }
 
-function mergeServerSettings(raw?: ChatSettings | null): ChatSettings {
+function mergeServerSettings(raw?: Partial<ChatSettings> | null): ChatSettings {
   if (!raw) {
     return {
       ...DEFAULT_SETTINGS,
@@ -800,6 +839,18 @@ function mergeServerSettings(raw?: ChatSettings | null): ChatSettings {
   return {
     ...DEFAULT_SETTINGS,
     ...raw,
+    temperatureEnabled:
+      typeof raw.temperatureEnabled === 'boolean'
+        ? raw.temperatureEnabled
+        : DEFAULT_SETTINGS.temperatureEnabled,
+    topPEnabled:
+      typeof raw.topPEnabled === 'boolean'
+        ? raw.topPEnabled
+        : DEFAULT_SETTINGS.topPEnabled,
+    maxOutputTokensEnabled:
+      typeof raw.maxOutputTokensEnabled === 'boolean'
+        ? raw.maxOutputTokensEnabled
+        : typeof raw.maxOutputTokens === 'number' && raw.maxOutputTokens > 0,
     enforcement: { ...DEFAULT_SETTINGS.enforcement, ...raw.enforcement },
     probation: { ...DEFAULT_SETTINGS.probation, ...raw.probation },
   };
@@ -916,7 +967,11 @@ function runServerSync(): Promise<void> {
     syncTimer = null;
   }
   if (!syncDirty) return Promise.resolve();
-  syncInFlight = syncInFlight.then(doServerSync).catch(() => undefined);
+  syncInFlight = syncInFlight.then(doServerSync).catch((error) => {
+    const detail = error instanceof Error ? error.message : String(error);
+    console.error('[sync] runServerSync failed:', error);
+    useStore.getState().showNotice('sync.failed', { detail });
+  });
   return syncInFlight;
 }
 
@@ -940,56 +995,197 @@ function consumeTurnDeletions(conversationId: string, turnIds: string[]): void {
   if (set.size === 0) pendingTurnDeletions.delete(conversationId);
 }
 
+function buildConversationMetaPatch(
+  prev: Conversation | undefined,
+  curr: Conversation,
+  isGenerating: boolean,
+): ConversationMetaPatch | null {
+  const patch: ConversationMetaPatch = { id: curr.id };
+  let changed = false;
+
+  if (!prev || prev.title !== curr.title) {
+    patch.title = curr.title;
+    changed = true;
+  }
+  if (!prev || prev.providerId !== curr.providerId) {
+    patch.providerId = curr.providerId;
+    changed = true;
+  }
+  if (!prev || prev.model !== curr.model) {
+    patch.model = curr.model;
+    changed = true;
+  }
+  if (!prev || (prev.workspaceId ?? null) !== (curr.workspaceId ?? null)) {
+    patch.workspaceId = curr.workspaceId ?? null;
+    changed = true;
+  }
+  if (!prev || (prev.categoryId ?? null) !== (curr.categoryId ?? null)) {
+    patch.categoryId = curr.categoryId ?? null;
+    changed = true;
+  }
+  if (!prev || prev.pinned !== curr.pinned) {
+    if (curr.pinned !== undefined) {
+      patch.pinned = curr.pinned;
+      changed = true;
+    }
+  }
+  if (!prev || prev.councilId !== curr.councilId) {
+    if (curr.councilId !== undefined) {
+      patch.councilId = curr.councilId;
+      changed = true;
+    }
+  }
+  if (!prev || prev.councilRole !== curr.councilRole) {
+    if (curr.councilRole !== undefined) {
+      patch.councilRole = curr.councilRole;
+      changed = true;
+    }
+  }
+  if (!prev || prev.councilAgentId !== curr.councilAgentId) {
+    if (curr.councilAgentId !== undefined) {
+      patch.councilAgentId = curr.councilAgentId;
+      changed = true;
+    }
+  }
+  if (!prev || prev.settings !== curr.settings) {
+    patch.settings = curr.settings;
+    changed = true;
+  }
+  if (!prev || prev.trust !== curr.trust) {
+    patch.hasTrust = true;
+    patch.trust = curr.trust ?? null;
+    changed = true;
+  }
+  if (!prev || prev.compaction !== curr.compaction) {
+    patch.hasCompaction = true;
+    patch.compaction = curr.compaction ?? null;
+    changed = true;
+  }
+  // While generating, server/turnMirror owns liveContext telemetry; push client liveContext only when settled.
+  if (!isGenerating && (!prev || prev.liveContext !== curr.liveContext)) {
+    patch.hasLiveContext = true;
+    patch.liveContext = curr.liveContext ?? null;
+    changed = true;
+  }
+  if (!prev || prev.harnessContext !== curr.harnessContext) {
+    patch.hasHarnessContext = true;
+    patch.harnessContext = curr.harnessContext ?? null;
+    changed = true;
+  }
+  if (!isGenerating && (!prev || prev.updatedAt !== curr.updatedAt || prev.rev !== curr.rev)) {
+    patch.updatedAt = curr.updatedAt;
+    if (curr.rev !== undefined) patch.rev = curr.rev;
+    changed = true;
+  }
+
+  if (!changed) return null;
+  patch.updatedAt = curr.updatedAt;
+  if (curr.rev !== undefined) patch.rev = curr.rev;
+  return patch;
+}
+
 function computeSyncBatch(snapshot: Conversation[]): {
   upsert: Conversation[];
   removeIds: string[];
   turnPatches: TurnPatch[];
-  
+  metaPatches: ConversationMetaPatch[];
   turnDeletions: Array<{ conversationId: string; turnId: string }>;
+  touchedExisting: Map<string, Conversation>;
 } | null {
   const generating = generatingConversationIds();
   const upsert: Conversation[] = [];
   const turnPatches: TurnPatch[] = [];
+  const metaPatches: ConversationMetaPatch[] = [];
   const turnDeletions: Array<{ conversationId: string; turnId: string }> = [];
+  const touchedExisting = new Map<string, Conversation>();
+  const queuedDeletionKeys = new Set<string>();
 
   for (const [conversationId, ids] of pendingTurnDeletions) {
     if (!snapshot.some((entry) => entry.id === conversationId)) continue;
     for (const turnId of ids) {
       turnPatches.push({ conversationId, turnId, turn: null });
       turnDeletions.push({ conversationId, turnId });
+      queuedDeletionKeys.add(`${conversationId}:${turnId}`);
     }
   }
 
   for (const conversation of snapshot) {
-    if (conversation.turnsLoaded === false) continue;
-    if (!generating.has(conversation.id)) {
-      if (syncedRef.get(conversation.id) !== conversation) {
-        upsert.push(conversation);
-      }
-      continue;
-    }
+    // 1) Brand-new conversation unknown to the server: initial upsert ONCE.
     if (!serverKnownIds.has(conversation.id)) {
+      if (conversation.turnsLoaded === false) continue;
       upsert.push(conversation);
       continue;
     }
-    // While generating, server/turnMirror + jsonTailStore owns live assistant-turn persistence;
-    // only push unsynced non-assistant turns (e.g. a brand-new user prompt) from the client.
-    const known = syncedTurnCount.get(conversation.id) ?? 0;
-    const pending = conversation.turns.slice(Math.max(0, known));
+
+    // 2) Conversation ALREADY exists on the server: NEVER re-upload full `conversation` via `upsert`!
+    //    Emit ONLY delta `metaPatches` (header fields, 0 turns) and delta `turnPatches` (changed/new turns).
+    const prevSynced = syncedRef.get(conversation.id);
+    if (prevSynced === conversation && !pendingTurnDeletions.has(conversation.id)) {
+      continue;
+    }
+
+    const isGenerating = generating.has(conversation.id);
+    const metaPatch = buildConversationMetaPatch(prevSynced, conversation, isGenerating);
+    if (metaPatch) {
+      metaPatches.push(metaPatch);
+      touchedExisting.set(conversation.id, conversation);
+    }
+
+    if (conversation.turnsLoaded === false) {
+      continue;
+    }
+
+    const knownTurns = syncedTurnMap.get(conversation.id);
     const trailing = conversation.turns[conversation.turns.length - 1];
-    for (const turn of pending) {
-      if (turn === trailing && turn.role === 'assistant') continue;
-      turnPatches.push({
-        conversationId: conversation.id,
-        turnId: turn.id,
-        turn,
-      });
+
+    if (knownTurns) {
+      if (!isGenerating) {
+        const currentTurnIds = new Set(conversation.turns.map((t) => t.id));
+        for (const oldTurnId of knownTurns.keys()) {
+          if (!currentTurnIds.has(oldTurnId) && !queuedDeletionKeys.has(`${conversation.id}:${oldTurnId}`)) {
+            turnPatches.push({ conversationId: conversation.id, turnId: oldTurnId, turn: null });
+            touchedExisting.set(conversation.id, conversation);
+          }
+        }
+      }
+      for (const turn of conversation.turns) {
+        // While generating, server/turnMirror + jsonTailStore owns live assistant-turn persistence.
+        if (isGenerating && turn === trailing && turn.role === 'assistant') continue;
+        if (knownTurns.get(turn.id) !== turn) {
+          turnPatches.push({
+            conversationId: conversation.id,
+            turnId: turn.id,
+            turn,
+          });
+          touchedExisting.set(conversation.id, conversation);
+        }
+      }
+    } else {
+      const knownCount = syncedTurnCount.get(conversation.id) ?? 0;
+      const pending = conversation.turns.slice(Math.max(0, knownCount));
+      for (const turn of pending) {
+        if (isGenerating && turn === trailing && turn.role === 'assistant') continue;
+        turnPatches.push({
+          conversationId: conversation.id,
+          turnId: turn.id,
+          turn,
+        });
+        touchedExisting.set(conversation.id, conversation);
+      }
     }
   }
+
   const alive = new Set(snapshot.map((entry) => entry.id));
   const removeIds = [...pendingDeletions].filter((id) => !alive.has(id));
-  if (upsert.length === 0 && removeIds.length === 0 && turnPatches.length === 0) return null;
-  return { upsert, removeIds, turnPatches, turnDeletions };
+  if (
+    upsert.length === 0 &&
+    removeIds.length === 0 &&
+    turnPatches.length === 0 &&
+    metaPatches.length === 0
+  ) {
+    return null;
+  }
+  return { upsert, removeIds, turnPatches, metaPatches, turnDeletions, touchedExisting };
 }
 
 async function doServerSync(): Promise<void> {
@@ -1006,39 +1202,73 @@ async function doServerSync(): Promise<void> {
     syncCycleStreak = 0;
     return;
   }
-  const upsertConfigEpochs = new Map(
-    batch.upsert.map((entry) => [entry.id, configEpoch.get(entry.id) ?? 0]),
+  const sentConfigEpochs = new Map<string, number>();
+  for (const entry of batch.upsert) {
+    sentConfigEpochs.set(entry.id, configEpoch.get(entry.id) ?? 0);
+  }
+  for (const meta of batch.metaPatches) {
+    sentConfigEpochs.set(meta.id, configEpoch.get(meta.id) ?? 0);
+  }
+
+  const summaries = await syncConversations(
+    batch.upsert,
+    batch.removeIds,
+    batch.turnPatches,
+    batch.metaPatches,
   );
-  const summaries = await syncConversations(batch.upsert, batch.removeIds, batch.turnPatches);
+  const syncErr = getLastSyncFailureDetail();
   if (!summaries) {
     syncCycleStreak += 1;
+    useStore.getState().showNotice('sync.failed', {
+      detail: syncErr || 'Server did not respond to /api/conversations/sync',
+    });
     return;
+  }
+  if (syncErr) {
+    useStore.getState().showNotice('sync.failed', { detail: syncErr });
   }
   syncCycleStreak = 0;
   syncDirty = false;
+
   for (const { conversationId, turnId } of batch.turnDeletions) {
     consumeTurnDeletions(conversationId, [turnId]);
   }
+  for (const patch of batch.turnPatches) {
+    let tmap = syncedTurnMap.get(patch.conversationId);
+    if (!tmap) {
+      tmap = new Map<string, Turn>();
+      syncedTurnMap.set(patch.conversationId, tmap);
+    }
+    if (patch.turn === null) {
+      tmap.delete(patch.turnId);
+    } else {
+      tmap.set(patch.turnId, patch.turn);
+    }
+  }
   for (const id of batch.removeIds) {
     syncedRef.delete(id);
+    syncedTurnMap.delete(id);
     serverKnownIds.delete(id);
     syncedTurnCount.delete(id);
     pendingDeletions.delete(id);
   }
   serverKnownIds.clear();
   for (const summary of summaries) serverKnownIds.add(summary.id);
-  for (const entry of batch.upsert) {
-    const sentEpoch = upsertConfigEpochs.get(entry.id) ?? 0;
+  for (const [sentId, sentEpoch] of sentConfigEpochs.entries()) {
     const stillDirty =
-      (configEpoch.get(entry.id) ?? 0) !== sentEpoch ||
-      pendingConfigPayloads.has(entry.id) ||
-      pendingConfigTimers.has(entry.id) ||
-      configSyncInFlight.has(entry.id);
+      (configEpoch.get(sentId) ?? 0) !== sentEpoch ||
+      pendingConfigPayloads.has(sentId) ||
+      pendingConfigTimers.has(sentId) ||
+      configSyncInFlight.has(sentId);
     if (!stillDirty) {
-      settingsDirtyIds.delete(entry.id);
+      settingsDirtyIds.delete(sentId);
     }
   }
-  await foldServerSummaries(summaries, batch.upsert, snapshot);
+  const sentConversations = [
+    ...batch.upsert,
+    ...[...batch.touchedExisting.values()],
+  ];
+  await foldServerSummaries(summaries, sentConversations, snapshot);
 }
 
 
@@ -1139,29 +1369,43 @@ async function foldServerSummaries(
       pendingConfigPayloads.has(summary.id) ||
       pendingConfigTimers.has(summary.id);
     const compactingHere = useStore.getState().compactingId === summary.id;
+    const justSyncedTurnsMatch =
+      sentRef.has(summary.id) &&
+      !mutatedAfterSnapshot &&
+      currentLocal.turns.length === summary.turnCount;
     if (
       live.has(summary.id) ||
       compactingHere ||
       configPending ||
       mutatedAfterSnapshot ||
+      justSyncedTurnsMatch ||
       keepLocalBody(currentLocal, summary)
     ) {
       const mergedLive = pickNewerLiveContext(
         currentLocal.liveContext,
         summary.liveContext as LiveContextTelemetry | undefined,
       );
-      const entryWithLive =
-        mergedLive && mergedLive !== currentLocal.liveContext
-          ? { ...currentLocal, liveContext: mergedLive }
+      const adoptedMeta =
+        justSyncedTurnsMatch &&
+        (currentLocal.rev !== summary.rev || currentLocal.updatedAt !== summary.updatedAt)
+          ? {
+              ...currentLocal,
+              rev: Math.max(currentLocal.rev ?? 0, summary.rev ?? 0),
+              updatedAt: Math.max(currentLocal.updatedAt, summary.updatedAt),
+            }
           : currentLocal;
+      const entryWithLive =
+        mergedLive && mergedLive !== adoptedMeta.liveContext
+          ? { ...adoptedMeta, liveContext: mergedLive }
+          : adoptedMeta;
       resolved.set(summary.id, entryWithLive);
       if (
         !mutatedAfterSnapshot &&
         !configPending &&
         !live.has(summary.id) &&
-        localMatchesSummary(currentLocal, summary)
+        (justSyncedTurnsMatch || localMatchesSummary(entryWithLive, summary))
       ) {
-        syncedRef.set(summary.id, entryWithLive);
+        recordConversationSynced(entryWithLive);
       }
       continue;
     }
@@ -1203,11 +1447,12 @@ async function foldServerSummaries(
       const mergedLive = pickNewerLiveContext(latestLocal?.liveContext, serverLive);
       const clean: Conversation = {
         ...convo,
+        settings: mergeServerSettings(convo.settings),
         turns: dedupeTurns(convo.turns),
         ...(mergedLive !== undefined ? { liveContext: mergedLive } : {}),
       };
       resolved.set(clean.id, clean);
-      syncedRef.set(clean.id, clean);
+      recordConversationSynced(clean);
     }
   }
   const latestLiveList = useStore.getState().conversations;
@@ -1273,9 +1518,7 @@ async function initConversationSync(): Promise<void> {
       const ackedIds = new Set(acked.map((entry) => entry.id));
       for (const entry of legacy) {
         if (!ackedIds.has(entry.id)) continue;
-        syncedRef.set(entry.id, entry);
-        serverKnownIds.add(entry.id);
-        syncedTurnCount.set(entry.id, entry.turns.length);
+        recordConversationSynced(entry);
       }
     } else {
       useStore
@@ -1307,20 +1550,30 @@ async function initConversationSync(): Promise<void> {
       toFetch.push(summary.id);
       continue;
     }
-    resolved.set(summary.id, shellForSummary(summary));
+    const shell = shellForSummary(summary);
+    resolved.set(summary.id, shell);
+    syncedRef.set(summary.id, shell);
   }
   if (toFetch.length > 0) {
     const fetched = await Promise.all(toFetch.map((id) => fetchConversationDetail(id)));
     for (const convo of fetched) {
       if (!convo) continue;
-      const clean = { ...convo, turns: dedupeTurns(convo.turns) };
+      const clean = {
+        ...convo,
+        settings: mergeServerSettings(convo.settings),
+        turns: dedupeTurns(convo.turns),
+      };
       resolved.set(clean.id, clean);
-      syncedRef.set(clean.id, clean);
+      recordConversationSynced(clean);
     }
     for (const id of toFetch) {
       if (resolved.has(id)) continue;
       const summary = summaries.find((entry) => entry.id === id);
-      if (summary) resolved.set(id, shellForSummary(summary));
+      if (summary) {
+        const shell = shellForSummary(summary);
+        resolved.set(id, shell);
+        syncedRef.set(id, shell);
+      }
     }
   }
   await yieldToMain();
@@ -1346,6 +1599,8 @@ export const providersReady = new Promise<void>((resolve) => {
 let providersLoadInFlight: Promise<void> | null = null;
 
 let modelMetaInFlight: Promise<void> | null = null;
+let modelMetaRetryAfter = 0;
+let modelMetaFailStreak = 0;
 
 let treeLoadInFlight: { workspaceId: string; promise: Promise<void> } | null = null;
 let treeLoadedAt = 0;
@@ -1366,29 +1621,61 @@ export async function refreshConversationList(): Promise<void> {
     const summaries = ((await resp.json()) as { conversations: ConversationSummary[] }).conversations;
     const state = useStore.getState();
     const known = new Set(state.conversations.map((entry) => entry.id));
-    const fresh = summaries.filter((entry) => !known.has(entry.id)).map(shellForSummary);
+    const fresh = summaries
+      .filter((entry) => !known.has(entry.id))
+      .map((entry) => {
+        const shell = shellForSummary(entry);
+        serverKnownIds.add(entry.id);
+        syncedTurnCount.set(entry.id, entry.turnCount);
+        syncedRef.set(entry.id, shell);
+        return shell;
+      });
     if (fresh.length > 0) {
-      useStore.getState().replaceConversations([...state.conversations, ...fresh]);
+      useStore.getState().replaceConversations([...state.conversations, ...fresh], {
+        fromServerSync: true,
+      });
     }
-  } catch {
+  } catch (error) {
+    console.error('[sync:refreshConversationList]', error);
   }
 }
 
 if (typeof window !== 'undefined') {
   window.addEventListener('pagehide', () => {
+    for (const [conversationId, timer] of pendingConfigTimers.entries()) {
+      window.clearTimeout(timer);
+      pendingConfigTimers.delete(conversationId);
+    }
+    if (pendingConfigPayloads.size > 0) {
+      const liveById = new Map(
+        useStore.getState().conversations.map((entry) => [entry.id, entry]),
+      );
+      for (const [conversationId, queued] of pendingConfigPayloads.entries()) {
+        pendingConfigPayloads.delete(conversationId);
+        const sentInitial = !serverKnownIds.has(conversationId)
+          ? liveById.get(conversationId)
+          : undefined;
+        const payload =
+          sentInitial && !queued.initialConversation
+            ? { ...queued, initialConversation: sentInitial }
+            : queued;
+        beaconPatchConversationConfig(conversationId, payload);
+      }
+    }
     flushPersist();
     if (syncReady && syncDirty && lastSyncSnapshot) {
       const batch = computeSyncBatch(lastSyncSnapshot);
       if (batch) {
-        beaconSyncConversations(batch.upsert, batch.removeIds, batch.turnPatches);
+        beaconSyncConversations(batch.upsert, batch.removeIds, batch.turnPatches, batch.metaPatches);
         for (const { conversationId, turnId } of batch.turnDeletions) {
           consumeTurnDeletions(conversationId, [turnId]);
         }
         for (const conversation of batch.upsert) {
-          syncedRef.set(conversation.id, conversation);
+          recordConversationSynced(conversation);
         }
         for (const id of batch.removeIds) {
           syncedRef.delete(id);
+          syncedTurnMap.delete(id);
         }
       }
     }
@@ -1456,6 +1743,8 @@ export const useStore = create<AppState>((set, get) => ({
     storage.loadSettingsOpen() ??
     (typeof window !== 'undefined' && window.matchMedia('(min-width: 1024px)').matches),
   rightPanelMode: storage.loadRightPanelMode(),
+  toolsBucketCatalog: [],
+  disabledToolsBySession: {},
   imagePickerWanted: false,
   imageStudioPromptWanted: null,
   diffPanelTurnId: storage.loadDiffPanelTurnId(),
@@ -1486,8 +1775,7 @@ export const useStore = create<AppState>((set, get) => ({
   pendingSteers: {},
   crashedRuns: {},
   pendingSettings: {
-    ...DEFAULT_SETTINGS,
-    ...(storage.loadPendingSettings() ?? {}),
+    ...mergeServerSettings(storage.loadPendingSettings()),
     enforcement: { ...DEFAULT_SETTINGS.enforcement },
     probation: { ...DEFAULT_SETTINGS.probation },
   },
@@ -1540,16 +1828,33 @@ export const useStore = create<AppState>((set, get) => ({
   },
 
   ensureModelMeta: async () => {
-    if (Object.keys(get().modelMeta).length > 0 || modelMetaInFlight) {
-      if (modelMetaInFlight) await modelMetaInFlight;
+    if (Object.keys(get().modelMeta).length > 0) {
+      return;
+    }
+    if (modelMetaInFlight) {
+      await modelMetaInFlight;
+      return;
+    }
+    if (Date.now() < modelMetaRetryAfter) {
       return;
     }
     modelMetaInFlight = (async () => {
       try {
         const { fetchModelMetadata } = await import('../lib/api');
-        const modelMeta = (await fetchModelMetadata()) as Record<string, ModelMeta>;
-        set({ modelMeta });
-      } catch {
+        const nextMeta = (await fetchModelMetadata()) as Record<string, ModelMeta>;
+        if (!nextMeta || typeof nextMeta !== 'object' || Object.keys(nextMeta).length === 0) {
+          throw new Error('Model metadata catalogue is empty');
+        }
+        modelMetaFailStreak = 0;
+        modelMetaRetryAfter = 0;
+        set({ modelMeta: nextMeta });
+      } catch (error) {
+        modelMetaFailStreak = Math.min(modelMetaFailStreak + 1, 5);
+        const backoffMs = Math.min(30_000, 2_000 * 2 ** (modelMetaFailStreak - 1));
+        modelMetaRetryAfter = Date.now() + backoffMs;
+        const detail = error instanceof Error ? error.message : String(error);
+        console.error('[modelMeta] ensureModelMeta failed:', error);
+        get().showNotice('metadata.loadFailed', { detail });
       } finally {
         modelMetaInFlight = null;
       }
@@ -2004,8 +2309,14 @@ export const useStore = create<AppState>((set, get) => ({
         ]);
         set({ treeView: nextView, treeRules: rules });
         treeLoadedAt = Date.now();
-      } catch {
-        set({ treeView: null, treeRules: null });
+      } catch (error) {
+        console.error('[tree] loadTreeView failed:', error);
+        const current = get().treeView;
+        if (current?.workspaceId === workspaceId) {
+          set({ treeView: { ...current, refreshing: false } });
+        } else {
+          set({ treeView: null, treeRules: null });
+        }
       }
     })();
     treeLoadInFlight = { workspaceId, promise: load };
@@ -2213,10 +2524,11 @@ export const useStore = create<AppState>((set, get) => ({
     set({ pendingOperatorGates: requests });
   },
 
-  resolveOperatorGate: async (id, verdict, reason) => {
-    const { decideOperatorGate } = await import('../lib/api');
+  resolveOperatorGate: async (id, verdict, reason, updatedContract) => {
+    const gate = get().pendingOperatorGates.find((entry) => entry.id === id);
+    const { decideOperatorGate, fetchTodos } = await import('../lib/api');
     try {
-      await decideOperatorGate(id, verdict, reason);
+      await decideOperatorGate(id, verdict, reason, updatedContract);
     } catch (error) {
       get().showNotice('gate.decideFailed', undefined, {
         detail: error instanceof Error ? error.message : undefined,
@@ -2224,6 +2536,16 @@ export const useStore = create<AppState>((set, get) => ({
       return;
     }
     get().removeOperatorGate(id);
+    if (gate?.kind === 'todo_contract_review' && gate.sessionId) {
+      try {
+        const fresh = await fetchTodos(gate.sessionId);
+        get().setConversationTodos(gate.sessionId, fresh);
+      } catch (error) {
+        get().showNotice('todo.loadFailed', undefined, {
+          detail: error instanceof Error ? error.message : undefined,
+        });
+      }
+    }
   },
 
   pushReviewRequest: (request) => {
@@ -2708,6 +3030,7 @@ export const useStore = create<AppState>((set, get) => ({
       const mergedLive = pickNewerLiveContext(current.liveContext, fullRaw.liveContext);
       const full: Conversation = {
         ...fullRaw,
+        settings: mergeServerSettings(fullRaw.settings),
         turns: dedupeTurns(fullRaw.turns),
         ...(mergedLive ? { liveContext: mergedLive } : {}),
         ...(preserveLocalConfig
@@ -2728,12 +3051,15 @@ export const useStore = create<AppState>((set, get) => ({
         ...(nextLive !== get().liveContext ? { liveContext: nextLive } : {}),
       });
       if (!preserveLocalConfig) {
-        syncedRef.set(id, full);
+        recordConversationSynced(full);
+      } else {
+        serverKnownIds.add(id);
+        recordConversationTurnsSynced(id, full.turns);
       }
-      syncedTurnCount.set(id, full.turns.length);
       lastSyncSnapshot = next;
     })()
-      .catch(() => {
+      .catch((error) => {
+        console.error(`[hydrateConversation] (${id}) failed:`, error);
       })
       .finally(() => {
         hydrating.delete(id);
@@ -2743,7 +3069,11 @@ export const useStore = create<AppState>((set, get) => ({
   },
 
   adoptFetchedBody: (fetchedRaw, options) => {
-    const fetchedClean = { ...fetchedRaw, turns: dedupeTurns(fetchedRaw.turns) };
+    const fetchedClean = {
+      ...fetchedRaw,
+      settings: mergeServerSettings(fetchedRaw.settings),
+      turns: dedupeTurns(fetchedRaw.turns),
+    };
     if (get().compactingId === fetchedClean.id) return;
     const current = get().conversations.find((conversation) => conversation.id === fetchedClean.id);
     if (!current) return;
@@ -2783,9 +3113,11 @@ export const useStore = create<AppState>((set, get) => ({
       ...(nextLive !== get().liveContext ? { liveContext: nextLive } : {}),
     });
     if (!preserveLocalConfig) {
-      syncedRef.set(fetched.id, fetched);
+      recordConversationSynced(fetched);
+    } else {
+      serverKnownIds.add(fetched.id);
+      recordConversationTurnsSynced(fetched.id, fetched.turns);
     }
-    syncedTurnCount.set(fetched.id, fetched.turns.length);
     lastSyncSnapshot = next;
   },
 
@@ -2918,17 +3250,33 @@ export const useStore = create<AppState>((set, get) => ({
       conversations: next,
       ...(nextLiveMap !== get().liveContext ? { liveContext: nextLiveMap } : {}),
     });
-    persist(next);
+    const isKnownOnServer = serverKnownIds.has(conversationId);
+    if (!isKnownOnServer) {
+      persist(next);
+    } else {
+      // Server executes the authoritative reasoning trim directly on disk via `/trim-reasoning`;
+      // mark local turns as pre-aligned so we don't blast N duplicate turnPatches over `/sync`.
+      const updatedLocal = next.find((entry) => entry.id === conversationId);
+      if (updatedLocal) {
+        recordConversationTurnsSynced(conversationId, updatedLocal.turns);
+      }
+    }
     const epoch = (trimEpoch.get(conversationId) ?? 0) + 1;
     trimEpoch.set(conversationId, epoch);
     void (configSyncInFlight.get(conversationId) ?? Promise.resolve())
       .catch(() => undefined)
-      .then(() => runServerSync())
+      .then(() => (isKnownOnServer ? Promise.resolve() : runServerSync()))
       .catch(() => undefined)
       .then(async () => {
         const currentBeforeTrim = get().conversations.find((entry) => entry.id === conversationId);
-        const result = await trimConversationReasoningApi(conversationId, currentBeforeTrim);
+        const result = await trimConversationReasoningApi(
+          conversationId,
+          !serverKnownIds.has(conversationId) ? currentBeforeTrim : undefined,
+        );
         if (!result) {
+          useStore.getState().showNotice('sync.failed', {
+            detail: 'Server failed to trim reasoning on disk',
+          });
           await get().recomputeContext(conversationId);
           return;
         }
@@ -2957,7 +3305,7 @@ export const useStore = create<AppState>((set, get) => ({
           }),
         }));
         if (adopted && canMarkSynced) {
-          syncedRef.set(conversationId, adopted);
+          recordConversationSynced(adopted);
         }
       });
     return trimmed;
@@ -3088,11 +3436,16 @@ export const useStore = create<AppState>((set, get) => ({
       conversations: next,
       pendingSettings: nextPending,
     });
+    const hasTogglePatch =
+      'temperatureEnabled' in patch ||
+      'topPEnabled' in patch ||
+      'maxOutputTokensEnabled' in patch;
     const hasHighFreqPatch =
-      'systemInstruction' in patch ||
-      'temperature' in patch ||
-      'topP' in patch ||
-      'maxOutputTokens' in patch;
+      !hasTogglePatch &&
+      ('systemInstruction' in patch ||
+        'temperature' in patch ||
+        'topP' in patch ||
+        'maxOutputTokens' in patch);
     void commitConfigToServer(
       conversation.id,
       {
@@ -3133,6 +3486,18 @@ export const useStore = create<AppState>((set, get) => ({
   setRightPanelMode: (mode) => {
     set({ rightPanelMode: mode });
     storage.saveRightPanelMode(mode);
+  },
+  setToolsBucketCatalog: (tools) => {
+    set({ toolsBucketCatalog: tools });
+  },
+  setSessionDisabledTools: (sessionId, disabledTools) => {
+    if (!sessionId) return;
+    set((prev) => ({
+      disabledToolsBySession: {
+        ...prev.disabledToolsBySession,
+        [sessionId]: [...disabledTools],
+      },
+    }));
   },
   requestImagePicker: () => {
     set({ settingsOpen: true, rightPanelMode: 'config', imagePickerWanted: true });

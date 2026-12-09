@@ -273,6 +273,18 @@ export function publishFrame(id: string, frame: string): void {
   }
 }
 
+export function broadcastConversationEvent(conversationId: string, payload: unknown): number {
+  if (!conversationId) return 0;
+  const frame = `data: ${JSON.stringify(payload)}\n\n`;
+  let delivered = 0;
+  for (const stream of streams.values()) {
+    if (stream.ended || stream.conversationId !== conversationId) continue;
+    publishFrame(stream.id, frame);
+    delivered += 1;
+  }
+  return delivered;
+}
+
 
 export function attachStream(id: string, res: ServerResponse): void {
   const stream = streams.get(id);

@@ -171,3 +171,239 @@ test('hydrateTurnTextFromSegments recovers scalar content and reasoning after mi
   assert.equal(turn.reasoning, 'Plan step 1.');
   assert.equal(turn.content, 'Finished step 1.');
 });
+
+test('chunked writeCanonicalConversationFile matches canonical bytes and probeJsonTailCursorFromDisk recovers tail across escaped UTF-8 without full rewrite or duplicates', async () => {
+  const {
+    probeJsonTailCursorFromDisk,
+    replaceLastTurnAtJsonTail,
+    serializeCanonicalConversation,
+    writeCanonicalConversationFile,
+  } = await import('../server/jsonTailStore.js');
+
+  const filePath = path.join(TEMP_HOME, 'chunked-stream-probe.json');
+  const heavyPad = 'x'.repeat(420_000); // 4 turns * 420 KB > 1 MB chunk flush boundary
+  const record = {
+    id: 'conv-chunked-1',
+    turns: [
+      { id: 'u1', role: 'user', content: `Prompt 1 ${heavyPad}`, createdAt: 100 },
+      {
+        id: 'a1',
+        role: 'assistant',
+        content: `Answer 1 with "quotes" and \\\\ slashes ${heavyPad}`,
+        createdAt: 101,
+        segments: [{ type: 'text', text: 'ok' }],
+      },
+      { id: 'u2', role: 'user', content: `Prompt 2 🚀 Bahasa Indonesia ${heavyPad}`, createdAt: 102 },
+      {
+        id: 'a2',
+        role: 'assistant',
+        content: 'Initial partial text with \\"escaped\\" {braces} [brackets] and trailing \\\\',
+        reasoning: 'Thinking about {"nested":[1,2,3]}',
+        createdAt: 103,
+        segments: [
+          { type: 'reasoning', text: 'Thinking about {"nested":[1,2,3]}' },
+          { type: 'text', text: 'Initial partial text with \\"escaped\\" {braces} [brackets] and trailing \\\\' },
+        ],
+      },
+    ],
+  };
+
+  const writtenCursor = await writeCanonicalConversationFile(filePath, record, 'a2');
+  assert.ok(writtenCursor);
+  const expected = serializeCanonicalConversation(record, 'a2');
+  const diskBytes = readFileSync(filePath);
+  assert.equal(diskBytes.toString('utf8'), expected.json);
+  assert.equal(writtenCursor.arrayCloseOffset, expected.cursorMeta?.arrayCloseOffset);
+  assert.equal(writtenCursor.lastTurnStartOffset, expected.cursorMeta?.lastTurnStartOffset);
+
+  // Cold-cursor recovery straight from disk tail (simulating server restart):
+  const probed = await probeJsonTailCursorFromDisk(filePath, 'conv-chunked-1');
+  assert.equal(probed.ok, true);
+  if (!probed.ok) return;
+  assert.equal(probed.turnId, 'a2');
+  assert.equal(probed.previousTurnId, 'u2');
+  assert.equal(probed.lastTurnStartOffset, writtenCursor.lastTurnStartOffset);
+  assert.equal(probed.cursor?.arrayCloseOffset, writtenCursor.arrayCloseOffset);
+  assert.equal(probed.cursor?.segmentCount, 2);
+
+  // Replace ONLY the last turn `a2` at `probed.lastTurnStartOffset` — prefix bytes MUST remain untouched and no duplicate turn may appear!
+  const prefixBeforeReplace = diskBytes.subarray(0, probed.lastTurnStartOffset);
+  const updatedA2 = {
+    id: 'a2',
+    role: 'assistant',
+    content: 'Final finalized answer without duplicating turn a2!',
+    reasoning: 'Final reasoning',
+    finishReason: 'stop',
+    createdAt: 103,
+    segments: [{ type: 'text', text: 'Final finalized answer without duplicating turn a2!' }],
+  };
+  const replaced = await replaceLastTurnAtJsonTail(
+    filePath,
+    'conv-chunked-1',
+    probed.lastTurnStartOffset,
+    updatedA2,
+  );
+  assert.equal(replaced.ok, true);
+  const afterReplaceBytes = readFileSync(filePath);
+  assert.equal(
+    Buffer.compare(afterReplaceBytes.subarray(0, probed.lastTurnStartOffset), prefixBeforeReplace),
+    0,
+    'all 1.2+ MB of earlier turns must remain bit-for-bit untouched on disk',
+  );
+  const parsedAfter = JSON.parse(afterReplaceBytes.toString('utf8')) as {
+    turns: Array<{ id: string; content: string }>;
+  };
+  assert.deepEqual(
+    parsedAfter.turns.map((t) => t.id),
+    ['u1', 'a1', 'u2', 'a2'],
+    'turn count and order must stay exact with zero duplicate IDs',
+  );
+  assert.equal(parsedAfter.turns[3]?.content, 'Final finalized answer without duplicating turn a2!');
+});
+
+test('applyConversationMetaPatches and applyTurnPatches update header and tail without triggering full chat-data.json rewrites', async () => {
+  const storeMod = await import('../server/conversationStore.js');
+  const pathsMod = await import('../server/paths.js');
+
+  const convId = 'conv-delta-only';
+  storeMod.syncStoredConversations(
+    [
+      {
+        id: convId,
+        title: 'Original Title',
+        createdAt: 5000,
+        updatedAt: 5000,
+        rev: 1,
+        providerId: 'openai',
+        model: 'gpt-test',
+        turns: [
+          { id: 'u1', role: 'user', content: 'First message', createdAt: 5000 },
+          { id: 'a1', role: 'assistant', content: 'First reply', createdAt: 5001, segments: [{ type: 'text', text: 'First reply' }] },
+        ],
+      },
+    ],
+    [],
+  );
+  await storeMod.flushConversationWrites();
+  const initialStats = storeMod.getTailCursorStats(convId);
+  assert.equal(initialStats.fullWrites, 1);
+
+  // 1) Metadata-only patch (title, model, rev, updatedAt) must NOT rewrite chat-data.json
+  storeMod.applyConversationMetaPatches([
+    {
+      id: convId,
+      title: 'Renamed Without Full Rewrite',
+      model: 'gpt-next',
+      rev: 2,
+      updatedAt: 6000,
+    },
+  ]);
+  await storeMod.flushConversationWrites();
+  assert.equal(storeMod.getTailCursorStats(convId).fullWrites, 1, 'metaPatch must never rewrite chat-data.json');
+
+  // 2) Appending user turn u2 and updating tail turn u2 via applyTurnPatches must use tail-seek only
+  storeMod.applyTurnPatches([
+    {
+      conversationId: convId,
+      turnId: 'u2',
+      turn: { id: 'u2', role: 'user', content: 'Second message', createdAt: 6001 },
+    },
+  ]);
+  await storeMod.flushConversationWrites();
+  storeMod.applyTurnPatches([
+    {
+      conversationId: convId,
+      turnId: 'u2',
+      turn: { id: 'u2', role: 'user', content: 'Second message (edited at tail)', createdAt: 6001 },
+    },
+  ]);
+  await storeMod.flushConversationWrites();
+
+  const finalStats = storeMod.getTailCursorStats(convId);
+  assert.equal(finalStats.fullWrites, 1, 'tail append + tail replace must never trigger a full chat-data.json rewrite');
+  assert.ok(finalStats.tailAppends >= 2);
+
+  const manifest = JSON.parse(readFileSync(pathsMod.conversationManifestFile, 'utf8')) as {
+    folders: Record<string, string>;
+  };
+  const folderDir = path.join(pathsMod.conversationDir, manifest.folders[convId]!);
+  const diskData = JSON.parse(readFileSync(path.join(folderDir, 'chat-data.json'), 'utf8')) as {
+    turns: Array<{ id: string; content: string }>;
+  };
+  const diskHeader = JSON.parse(readFileSync(path.join(folderDir, 'chat-header.json'), 'utf8')) as {
+    title: string;
+    model: string;
+    turnCount: number;
+  };
+  assert.deepEqual(diskData.turns.map((t) => t.id), ['u1', 'a1', 'u2']);
+  assert.equal(diskData.turns[2]?.content, 'Second message (edited at tail)');
+  assert.equal(diskHeader.title, 'Renamed Without Full Rewrite');
+  assert.equal(diskHeader.model, 'gpt-next');
+  assert.equal(diskHeader.turnCount, 3);
+});
+
+test('JobStore appends calls at tail and patches 98-byte header in-place on end() without rewriting calls body', async () => {
+  const journalMod = await import('../server/agents/journal.js');
+  const pathsMod = await import('../server/paths.js');
+
+  const runId = 'job_tail_inplace_1';
+  journalMod.jobStore.start({
+    runId,
+    sessionId: 'conv-job-1',
+    providerId: 'openai',
+    model: 'gpt-test',
+    agentMode: true,
+  });
+  journalMod.withRun(runId, undefined, () => {
+    journalMod.jobStore.recordCall({
+      callId: 'c1',
+      wireName: 'agent__read_file',
+      rawArgs: '{"path":"a.ts"}',
+      ok: true,
+      text: 'file contents A',
+      durationMs: 5,
+    });
+    journalMod.jobStore.recordCall({
+      callId: 'c2',
+      wireName: 'agent__grep',
+      rawArgs: '{"pattern":"hello"}',
+      ok: true,
+      text: 'grep output B',
+      durationMs: 9,
+    });
+  });
+  await journalMod.flushRunJournal();
+
+  const jobFile = path.join(pathsMod.jobsDir, `${runId}.json`);
+  const midBytes = readFileSync(jobFile);
+  const callsOffsetMid = midBytes.indexOf(Buffer.from(',"calls":[', 'utf8'));
+  assert.ok(callsOffsetMid > 50);
+  const callsBodyBeforeEnd = Buffer.from(midBytes.subarray(callsOffsetMid));
+
+  journalMod.jobStore.end(runId, 'completed');
+  await journalMod.flushRunJournal();
+
+  const finalBytes = readFileSync(jobFile);
+  assert.equal(finalBytes.length, midBytes.length, 'end() must patch fixed-width header in-place with 0 size change');
+  assert.equal(
+    Buffer.compare(finalBytes.subarray(callsOffsetMid), callsBodyBeforeEnd),
+    0,
+    'calls array bytes must remain bit-for-bit untouched when job finishes',
+  );
+  const parsedJob = JSON.parse(finalBytes.toString('utf8')) as {
+    status: string;
+    endedAt: number;
+    callCount: number;
+    calls: Array<{ callId: string }>;
+  };
+  assert.equal(parsedJob.status, 'completed');
+  assert.equal(typeof parsedJob.endedAt, 'number');
+  assert.equal(parsedJob.callCount, 2);
+  assert.deepEqual(parsedJob.calls.map((c) => c.callId), ['c1', 'c2']);
+
+  const summaries = journalMod.listRuns('conv-job-1');
+  assert.equal(summaries[0]?.id, runId);
+  assert.equal(summaries[0]?.callCount, 2);
+  assert.equal(summaries[0]?.status, 'completed');
+
+});

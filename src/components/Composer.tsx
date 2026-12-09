@@ -307,6 +307,9 @@ export function Composer({
     try {
       const snap = await fetchHarnessStatusApi(activeChatId);
       setHarnessSnapshot(snap);
+      if (Array.isArray(snap.disabledTools)) {
+        useStore.getState().setSessionDisabledTools(activeChatId, snap.disabledTools);
+      }
     } catch (error) {
       showNotice('slash.runFailed', {
         detail: `Failed to load harness lock state: ${error instanceof Error ? error.message : String(error)}`,
@@ -1240,8 +1243,10 @@ function ModelEffortPicker() {
   const isPhone = useIsPhone();
 
   useEffect(() => {
-    if (Object.keys(modelMeta).length === 0) void useStore.getState().ensureModelMeta();
-  }, [modelMeta, model, providerId]);
+    if (Object.keys(useStore.getState().modelMeta).length === 0) {
+      void useStore.getState().ensureModelMeta();
+    }
+  }, [model, providerId]);
 
   const modelButtonRef = useRef<HTMLButtonElement>(null);
 
@@ -1636,10 +1641,10 @@ function ContextChip({ streaming }: { streaming: boolean }) {
   const effectiveProviderId = activeConversation?.providerId || providerId;
   const effectiveModel = activeConversation?.model || model;
   useEffect(() => {
-    if (Object.keys(modelMeta).length === 0) {
+    if (Object.keys(useStore.getState().modelMeta).length === 0) {
       void useStore.getState().ensureModelMeta();
     }
-  }, [modelMeta]);
+  }, [effectiveProviderId, effectiveModel]);
   const capability = useMemo(
     () => resolveCapability(effectiveProviderId, effectiveModel),
     [effectiveProviderId, effectiveModel, providers, modelMeta],

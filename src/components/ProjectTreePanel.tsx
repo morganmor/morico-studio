@@ -57,27 +57,35 @@ function useTreeLive(workspaceId: string | null, active: boolean): void {
   useEffect(() => {
     if (!workspaceId || !active) return;
     let cancelled = false;
+    let activeController: AbortController | null = null;
     (async () => {
       for (;;) {
         if (cancelled) return;
+        const controller = new AbortController();
+        activeController = controller;
         try {
           const store = useStore.getState();
-          if (!store.treeView || store.treeView.workspaceId !== workspaceId) {
-            await store.loadTreeView(workspaceId);
+          if (!store.treeView || store.treeView.workspaceId !== workspaceId || store.treeView.refreshing) {
+            await store.loadTreeView(workspaceId, { force: true });
             if (cancelled) return;
           }
-          for await (const event of streamTreeEvents(workspaceId)) {
+          for await (const event of streamTreeEvents(workspaceId, controller.signal)) {
             if (cancelled) return;
             if (event.type === 'tree_hello') {
               const view = useStore.getState().treeView;
-              if (!view || view.workspaceId !== workspaceId || view.version < event.version) {
-                void useStore.getState().loadTreeView(workspaceId);
+              const staleRefresh = Boolean(view?.refreshing && event.refreshing === false);
+              if (!view || view.workspaceId !== workspaceId || view.version < event.version || staleRefresh) {
+                void useStore.getState().loadTreeView(workspaceId, { force: true });
               }
               continue;
             }
             useStore.getState().applyTreeDelta(event.workspaceId, event);
           }
-        } catch {
+        } catch (error) {
+          if (cancelled || controller.signal.aborted) return;
+          console.error('[ProjectTreePanel] live tree stream error:', error);
+        } finally {
+          if (activeController === controller) activeController = null;
         }
         if (cancelled) return;
         await new Promise((resolve) => setTimeout(resolve, 3000));
@@ -85,6 +93,7 @@ function useTreeLive(workspaceId: string | null, active: boolean): void {
     })();
     return () => {
       cancelled = true;
+      activeController?.abort();
     };
   }, [workspaceId, active]);
 }
@@ -292,6 +301,7 @@ export function ProjectTreePanel({ width }: { width?: number }) {
       {}
       <div
         ref={scrollRef}
+        className="thin-scroll"
         style={{ minHeight: 0, flex: 1, overflowY: 'auto', overflowX: 'hidden' }}
         onScroll={(event) => setScrollTop(event.currentTarget.scrollTop)}
       >

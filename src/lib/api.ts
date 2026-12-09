@@ -25,6 +25,9 @@ import type {
   Reminder,
   StreamEvent,
   Todo,
+  TodoContract,
+  TodoForceLock,
+  ToolsBucketEntry,
   TreeDelta,
   TreeIgnoreRules,
   TreeViewInfo,
@@ -75,6 +78,8 @@ export interface HarnessQueueSnapshot {
   sessionId: string;
   policyMode: HarnessPolicyMode;
   readOnlyMode: boolean;
+  muteOutput?: boolean;
+  disabledTools?: string[];
   streamStrikes: number;
   pendingReprimands: number;
 }
@@ -111,6 +116,54 @@ export async function setHarnessReadOnlyApi(
   });
   if (!response.ok) await parseError(response);
   return (await response.json()) as { ok: boolean; snapshot: HarnessQueueSnapshot };
+}
+
+export async function setHarnessMuteOutputApi(
+  sessionId: string,
+  muteOutput: boolean,
+): Promise<{ ok: boolean; snapshot: HarnessQueueSnapshot }> {
+  const response = await fetch('/api/agent/harness/mute-output', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sessionId, muteOutput }),
+  });
+  if (!response.ok) await parseError(response);
+  return (await response.json()) as { ok: boolean; snapshot: HarnessQueueSnapshot };
+}
+
+export async function fetchToolsBucket(
+  sessionId: string,
+  signal?: AbortSignal,
+): Promise<{ sessionId: string; disabledTools: string[]; tools: ToolsBucketEntry[] }> {
+  const response = await fetch(`/api/agent/tools-bucket?session=${encodeURIComponent(sessionId)}`, {
+    signal,
+  });
+  if (!response.ok) await parseError(response);
+  return (await response.json()) as {
+    sessionId: string;
+    disabledTools: string[];
+    tools: ToolsBucketEntry[];
+  };
+}
+
+export async function setToolBucketEnabledApi(
+  sessionId: string,
+  wireName: string,
+  enabled: boolean,
+): Promise<{ ok: boolean; sessionId: string; wireName: string; enabled: boolean; disabledTools: string[] }> {
+  const response = await fetch('/api/agent/tools-bucket', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sessionId, wireName, enabled }),
+  });
+  if (!response.ok) await parseError(response);
+  return (await response.json()) as {
+    ok: boolean;
+    sessionId: string;
+    wireName: string;
+    enabled: boolean;
+    disabledTools: string[];
+  };
 }
 
 export async function fetchGoals(sessionId: string): Promise<Goal[]> {
@@ -161,7 +214,13 @@ export async function fetchTodos(sessionId: string): Promise<Todo[]> {
 
 export async function createTodoApi(
   sessionId: string,
-  input: { text: string; priority?: Todo['priority']; notes?: string },
+  input: {
+    text: string;
+    priority?: Todo['priority'];
+    notes?: string;
+    contract?: TodoContract | null;
+    forceLock?: TodoForceLock | null;
+  },
 ): Promise<Todo> {
   const response = await fetch('/api/todos', {
     method: 'POST',
@@ -176,7 +235,15 @@ export async function createTodoApi(
 export async function patchTodoApi(
   sessionId: string,
   todoId: string,
-  patch: { text?: string; done?: boolean; priority?: Todo['priority']; notes?: string },
+  patch: {
+    text?: string;
+    state?: Todo['state'];
+    done?: boolean;
+    priority?: Todo['priority'];
+    notes?: string;
+    contract?: TodoContract | null;
+    forceLock?: TodoForceLock | null;
+  },
 ): Promise<Todo> {
   const response = await fetch(`/api/todos/${encodeURIComponent(todoId)}`, {
     method: 'PATCH',
@@ -673,18 +740,34 @@ export async function saveTreeRules(workspaceId: string, rules: TreeIgnoreRules)
 }
 
 
-export async function* streamTreeEvents(workspaceId: string): AsyncGenerator<
-  { type: 'tree_hello'; workspaceId: string; version: number } | TreeDelta & { type: 'tree_delta' }
+export async function* streamTreeEvents(
+  workspaceId: string,
+  signal?: AbortSignal,
+): AsyncGenerator<
+  { type: 'tree_hello'; workspaceId: string; version: number; refreshing?: boolean } | TreeDelta & { type: 'tree_delta' }
 > {
-  const response = await fetch(`/api/agent/tree/events?workspaceId=${encodeURIComponent(workspaceId)}`);
+  const response = await fetch(`/api/agent/tree/events?workspaceId=${encodeURIComponent(workspaceId)}`, {
+    signal,
+  });
   if (!response.ok || !response.body) await parseError(response);
   const reader = response.body!.getReader();
+  const onAbort = (): void => {
+    void reader.cancel().catch(() => undefined);
+  };
+  if (signal) {
+    if (signal.aborted) {
+      onAbort();
+      reader.releaseLock();
+      return;
+    }
+    signal.addEventListener('abort', onAbort, { once: true });
+  }
   const decoder = new TextDecoder();
   let buffer = '';
   try {
     for (;;) {
       const { done, value } = await reader.read();
-      if (done) return;
+      if (done || signal?.aborted) return;
       buffer += decoder.decode(value, { stream: true });
       let sep = buffer.indexOf('\n\n');
       while (sep !== -1) {
@@ -694,11 +777,14 @@ export async function* streamTreeEvents(workspaceId: string): AsyncGenerator<
         if (!raw.startsWith('data:')) continue;
         try {
           yield JSON.parse(raw.slice(5).trim());
-        } catch {
+        } catch (error) {
+          console.error('[tree/events] malformed SSE frame:', error);
         }
       }
     }
   } finally {
+    if (signal) signal.removeEventListener('abort', onAbort);
+    void reader.cancel().catch(() => undefined);
     reader.releaseLock();
   }
 }
@@ -778,11 +864,16 @@ export async function decideOperatorGate(
   id: string,
   verdict: 'accept' | 'reject',
   reason: string,
+  updatedContract?: TodoContract,
 ): Promise<void> {
   const response = await fetch(`/api/agent/gates/${encodeURIComponent(id)}/decision`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ verdict, reason }),
+    body: JSON.stringify({
+      verdict,
+      reason,
+      ...(updatedContract ? { updatedContract } : {}),
+    }),
   });
   if (!response.ok) await parseError(response);
 }
@@ -1150,8 +1241,18 @@ export async function fetchModelMetadata(): Promise<Record<string, unknown>> {
     modelMetadataInFlight = (async () => {
       try {
         const response = await fetch('/api/model-metadata');
-        if (!response.ok) return {};
-        return (await response.json()) as Record<string, unknown>;
+        if (!response.ok) {
+          throw new Error(`HTTP ${response.status} from /api/model-metadata`);
+        }
+        const parsed = (await response.json()) as unknown;
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          throw new Error('Invalid model metadata payload from server');
+        }
+        const entries = parsed as Record<string, unknown>;
+        if (Object.keys(entries).length === 0) {
+          throw new Error('Server returned empty model metadata {}');
+        }
+        return entries;
       } finally {
         modelMetadataInFlight = null;
       }
@@ -1230,7 +1331,6 @@ export interface RemoteModelList {
   hints: Record<string, ProviderModelHint>;
   
   family?: string;
-  strictTools?: boolean;
 }
 
 export async function fetchRemoteModels(
@@ -1246,7 +1346,6 @@ export async function fetchRemoteModels(
     entries: payload.entries ?? [],
     hints: payload.hints ?? {},
     family: payload.family,
-    ...(typeof payload.strictTools === 'boolean' ? { strictTools: payload.strictTools } : {}),
   };
 }
 
@@ -1272,7 +1371,6 @@ export async function probeRemoteModels(input: {
     entries: payload.entries ?? [],
     hints: payload.hints ?? {},
     family: payload.family,
-    ...(typeof payload.strictTools === 'boolean' ? { strictTools: payload.strictTools } : {}),
   };
 }
 
@@ -1762,25 +1860,46 @@ function noteSyncSuccess(): void {
   syncCircuitOpenUntil = 0;
 }
 
+let lastSyncFailureDetail = '';
+let lastConfigPatchFailureDetail = '';
+
+export function getLastSyncFailureDetail(): string {
+  return lastSyncFailureDetail;
+}
+
+export function getLastConfigPatchFailureDetail(): string {
+  return lastConfigPatchFailureDetail;
+}
+
 async function postSyncOnce(
   upsert: Conversation[],
   removeIds: string[],
   turnPatches: TurnPatch[],
+  metaPatches: import('../types').ConversationMetaPatch[],
 ): Promise<Response | null> {
-  if (Date.now() < syncCircuitOpenUntil) return null;
+  if (Date.now() < syncCircuitOpenUntil) {
+    lastSyncFailureDetail = `Sync circuit breaker active for ${Math.ceil((syncCircuitOpenUntil - Date.now()) / 1000)}s after repeated 5xx failures`;
+    return null;
+  }
   try {
     const response = await fetch('/api/conversations/sync', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ upsert, removeIds, turnPatches }),
+      body: JSON.stringify({ upsert, removeIds, turnPatches, metaPatches }),
     });
     if (response.status >= 500) {
+      lastSyncFailureDetail = `HTTP ${response.status} from /api/conversations/sync`;
       noteSyncFailure(response.status);
+    } else if (!response.ok) {
+      const errText = await response.text().catch(() => '');
+      lastSyncFailureDetail = errText ? `HTTP ${response.status}: ${errText.slice(0, 180)}` : `HTTP ${response.status}`;
+      noteSyncSuccess();
     } else {
       noteSyncSuccess();
     }
     return response;
-  } catch {
+  } catch (error) {
+    lastSyncFailureDetail = error instanceof Error ? error.message : String(error);
     noteSyncFailure(null);
     return null;
   }
@@ -1790,11 +1909,21 @@ export async function syncConversations(
   upsert: Conversation[],
   removeIds: string[],
   turnPatches: TurnPatch[] = [],
+  metaPatches: import('../types').ConversationMetaPatch[] = [],
 ): Promise<ConversationSummary[] | null> {
   for (let attempt = 0; attempt <= SYNC_RETRY_DELAYS_MS.length; attempt += 1) {
-    const response = await postSyncOnce(upsert, removeIds, turnPatches);
+    const response = await postSyncOnce(upsert, removeIds, turnPatches, metaPatches);
     if (response && response.ok && response.status < 500) {
-      const payload = (await response.json()) as { conversations?: unknown };
+      const payload = (await response.json()) as {
+        conversations?: unknown;
+        persistenceErrors?: Array<{ scope?: string; conversationId?: string; message?: string }>;
+      };
+      if (Array.isArray(payload.persistenceErrors) && payload.persistenceErrors.length > 0) {
+        const first = payload.persistenceErrors[0]!;
+        lastSyncFailureDetail = `${first.scope ?? 'disk'}: ${first.message ?? 'write failed'}`;
+      } else {
+        lastSyncFailureDetail = '';
+      }
       return Array.isArray(payload.conversations) ? (payload.conversations as ConversationSummary[]) : null;
     }
     if (response && response.status < 500) return null;
@@ -1820,15 +1949,25 @@ export async function patchConversationConfig(
   payload: ConversationConfigPatchPayload,
 ): Promise<ConversationSummary | null> {
   try {
+    const body = JSON.stringify(payload);
     const response = await fetch(
       `/api/conversations/${encodeURIComponent(conversationId)}/config`,
       {
         method: 'PATCH',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(payload),
+        body,
+        keepalive: !payload.initialConversation && body.length < 60_000,
       },
     );
-    if (!response.ok) return null;
+    if (!response.ok) {
+      const errText = await response.text().catch(() => '');
+      lastConfigPatchFailureDetail = errText
+        ? `HTTP ${response.status}: ${errText.slice(0, 160)}`
+        : `HTTP ${response.status}`;
+      console.error(`[api:patchConversationConfig] (${conversationId}) ${lastConfigPatchFailureDetail}`);
+      return null;
+    }
+    lastConfigPatchFailureDetail = '';
     const data = (await response.json()) as {
       summary?: ConversationSummary;
       liveContext?: LiveContextTelemetry;
@@ -1837,8 +1976,26 @@ export async function patchConversationConfig(
       return { ...data.summary, liveContext: data.liveContext };
     }
     return data.summary ?? null;
-  } catch {
+  } catch (error) {
+    lastConfigPatchFailureDetail = error instanceof Error ? error.message : String(error);
+    console.error(`[api:patchConversationConfig] (${conversationId}) ${lastConfigPatchFailureDetail}`);
     return null;
+  }
+}
+
+export function beaconPatchConversationConfig(
+  conversationId: string,
+  payload: ConversationConfigPatchPayload,
+): void {
+  try {
+    const blob = new Blob([JSON.stringify(payload)], {
+      type: 'application/json',
+    });
+    navigator.sendBeacon(
+      `/api/conversations/${encodeURIComponent(conversationId)}/config`,
+      blob,
+    );
+  } catch {
   }
 }
 
@@ -1909,13 +2066,15 @@ export function beaconSyncConversations(
   upsert: Conversation[],
   removeIds: string[],
   turnPatches: TurnPatch[] = [],
+  metaPatches: import('../types').ConversationMetaPatch[] = [],
 ): void {
   try {
-    const blob = new Blob([JSON.stringify({ upsert, removeIds, turnPatches })], {
+    const blob = new Blob([JSON.stringify({ upsert, removeIds, turnPatches, metaPatches })], {
       type: 'application/json',
     });
     navigator.sendBeacon('/api/conversations/sync', blob);
-  } catch {
+  } catch (error) {
+    console.error('[api:beaconSyncConversations]', error);
   }
 }
 

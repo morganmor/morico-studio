@@ -484,3 +484,207 @@ test('Auto-heal removal: write, edit_file, and overwrite preserve repeated lines
   assert.equal(overwriteRs.text.includes('auto-heal'), false);
   assert.equal(readFileSync(path.join(TEMP_WS, 'lifetimes.rs'), 'utf8'), updatedRs);
 });
+
+test('Req 5: Model Specification injection, sampling ON/OFF toggles, and config persistence across reload', async () => {
+  const { buildHarnessInjections, modelSpecificationInjection } = await import(
+    '../server/agents/systemPrompt.js'
+  );
+  const { resolveModelCapability } = await import('../server/modelCapability.js');
+  const { streamOpenAiCompatible } = await import('../server/adapters/openai.js');
+  const storeMod = await import('../server/conversationStore.js');
+
+  const resolvedCap = resolveModelCapability(
+    'deepseek-v4-flash',
+    null,
+    { context: 1_000_000 },
+    {
+      reasoning: true,
+      efforts: ['low', 'medium', 'high'],
+      tools: true,
+      attachment: true,
+      imageIn: false,
+      imageOut: false,
+      context: 128_000,
+      maxOut: 384_000,
+    },
+  );
+  assert.equal(resolvedCap.maxOut, 384_000);
+  assert.equal(resolvedCap.maxOutSource, 'models.dev');
+
+  const injections = await buildHarnessInjections(
+    {
+      agentMode: true,
+      autoCompact: true,
+      maxOutputTokens: 128_000,
+      maxOutputTokensEnabled: true,
+      maxContextTokens: 512_000,
+    },
+    'session-model-spec-1',
+    [],
+    'deepseek-v4-flash',
+    undefined,
+    undefined,
+    resolvedCap,
+    { activeCheckpointNumber: 1, providerId: 'deepseek' },
+  );
+
+  const specInj = injections.find((entry) => entry.id === 'model-specification');
+  assert.ok(specInj, 'model-specification injection must be emitted');
+  assert.match(specInj.content, /Model Specs :/);
+  assert.match(specInj.content, /- Model Name : deepseek\/deepseek-v4-flash/);
+  assert.match(specInj.content, /- Context limit : 1\.000\.000 \(provider\)/);
+  assert.match(specInj.content, /- Max Output : 384\.000 \(models\.dev\)/);
+  assert.match(specInj.content, /Configuration on Harness :/);
+  assert.match(specInj.content, /- Max Output : 128\.000/);
+  assert.match(specInj.content, /- Context Budget\/Limit : 512\.000/);
+  assert.match(specInj.content, /refreshed 100% in full on every new tool-call round/);
+  assert.match(specInj.content, /<details> Reasoning/);
+
+  const specDefaultOut = modelSpecificationInjection(
+    {
+      maxOutputTokens: 128_000,
+      maxOutputTokensEnabled: false,
+      maxContextTokens: null,
+    },
+    'claude/claude-opus-5.5',
+    resolvedCap,
+    'openrouter',
+  );
+  assert.ok(specDefaultOut);
+  assert.match(specDefaultOut.content, /- Model Name : claude\/claude-opus-5\.5/);
+  assert.match(specDefaultOut.content, /- Max Output : 384\.000 \(Provider Default\)/);
+  assert.match(specDefaultOut.content, /- Context Budget\/Limit : 1\.000\.000 \(Model Default\)/);
+
+  // Verify wire omission when sampling toggles are OFF vs sent when ON
+  const receivedBodies: Array<Record<string, unknown>> = [];
+  const mockServer = createServer((req: IncomingMessage, res: ServerResponse) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+    req.on('end', () => {
+      receivedBodies.push(JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>);
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write(
+        `data: ${JSON.stringify({
+          choices: [{ delta: { content: 'ok' }, finish_reason: 'stop' }],
+        })}\n\n`,
+      );
+      res.write('data: [DONE]\n\n');
+      res.end();
+    });
+  });
+
+  await new Promise<void>((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
+  const addr = mockServer.address();
+  assert.ok(addr && typeof addr === 'object');
+  const baseUrl = `http://127.0.0.1:${addr.port}/v1`;
+
+  try {
+    await streamOpenAiCompatible(
+      {
+        baseUrl,
+        apiKey: 'k',
+        model: 'gpt-test',
+        providerId: 'openai',
+        messages: [{ role: 'user', content: 'hi' }],
+        settings: {
+          systemInstruction: '',
+          thinkingLevel: 'off',
+          temperature: 0.85,
+          temperatureEnabled: false,
+          topP: 0.92,
+          topPEnabled: false,
+          maxOutputTokens: 128_000,
+          maxOutputTokensEnabled: false,
+          structuredOutputs: false,
+          useMcp: false,
+          agentMode: false,
+          agentWorkflow: '',
+          terminalMode: 'auto',
+          confirmDeletes: true,
+          fetchWeb: false,
+          maxContextTokens: null,
+          autoCompact: true,
+          compactThresholdTokens: null,
+          compactThresholdRatio: 0.95,
+        },
+        harnessInjections: [],
+      },
+      () => {},
+    );
+
+    await streamOpenAiCompatible(
+      {
+        baseUrl,
+        apiKey: 'k',
+        model: 'gpt-test',
+        providerId: 'openai',
+        messages: [{ role: 'user', content: 'hi' }],
+        settings: {
+          systemInstruction: '',
+          thinkingLevel: 'off',
+          temperature: 0.85,
+          temperatureEnabled: true,
+          topP: 0.92,
+          topPEnabled: true,
+          maxOutputTokens: 128_000,
+          maxOutputTokensEnabled: true,
+          structuredOutputs: false,
+          useMcp: false,
+          agentMode: false,
+          agentWorkflow: '',
+          terminalMode: 'auto',
+          confirmDeletes: true,
+          fetchWeb: false,
+          maxContextTokens: null,
+          autoCompact: true,
+          compactThresholdTokens: null,
+          compactThresholdRatio: 0.95,
+        },
+        harnessInjections: [],
+      },
+      () => {},
+    );
+  } finally {
+    await new Promise<void>((resolve) => mockServer.close(() => resolve()));
+  }
+
+  assert.equal(receivedBodies.length, 2);
+  assert.equal('temperature' in receivedBodies[0]!, false, 'temperature must be omitted when toggled OFF');
+  assert.equal('top_p' in receivedBodies[0]!, false, 'top_p must be omitted when toggled OFF');
+  assert.equal('max_tokens' in receivedBodies[0]!, false, 'max_tokens must be omitted when toggled OFF');
+  assert.equal(receivedBodies[1]!.temperature, 0.85);
+  assert.equal(receivedBodies[1]!.top_p, 0.92);
+  assert.equal(receivedBodies[1]!.max_tokens, 128_000);
+
+  // Verify persistence in chat-header.json across disk flush & summary reload
+  const persistConvId = 'conv-sampling-toggle-persist-1';
+  const now = Date.now();
+  storeMod.patchConversationConfig(persistConvId, {
+    initialConversation: {
+      id: persistConvId,
+      title: 'Persist Toggle Test',
+      createdAt: now,
+      updatedAt: now,
+      rev: 1,
+      providerId: 'deepseek',
+      model: 'deepseek-v4-flash',
+      settings: {
+        temperature: 1,
+        temperatureEnabled: false,
+        topP: 0.95,
+        topPEnabled: false,
+        maxOutputTokens: 128_000,
+        maxOutputTokensEnabled: false,
+      },
+      turns: [],
+    },
+  });
+  await storeMod.flushConversationWrites();
+  const reloadedConv = storeMod.getStoredConversation(persistConvId);
+  assert.ok(reloadedConv);
+  const savedSettings = reloadedConv.settings as Record<string, unknown>;
+  assert.equal(savedSettings.temperatureEnabled, false);
+  assert.equal(savedSettings.topPEnabled, false);
+  assert.equal(savedSettings.maxOutputTokensEnabled, false);
+  assert.equal(savedSettings.maxOutputTokens, 128_000);
+});

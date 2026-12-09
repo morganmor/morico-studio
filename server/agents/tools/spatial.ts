@@ -97,7 +97,7 @@ export async function spatialTool(args: Record<string, unknown>, ctx: AgentToolC
       const gateHint =
         capture.map.collisions.length > 0
           ? '\n\nHARD collisions are MEASURED FACTS from the real DOM — fix them before reporting done ' +
-            '(agent__layout_edit computes the geometry; agent__spatial {mode:"check"} stays on the static tier).'
+            '(agent__spatial {mode:"check"} stays on the static tier).'
           : '';
       return {
         ok: true,

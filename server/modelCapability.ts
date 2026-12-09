@@ -14,6 +14,7 @@ export interface ResolvedModelCapability extends ModelCapabilityFlags {
   id: string;
   context: number | null;
   maxOut: number | null;
+  maxOutSource?: ModelCapabilitySource;
   
   sources: Record<keyof ModelCapabilityFlags | 'context', ModelCapabilitySource>;
   
@@ -97,16 +98,32 @@ export function resolveModelCapability(
     sources.context = 'default';
   }
 
-  const maxOut =
-    (typeof config?.maxOut === 'number' && config.maxOut > 0 ? config.maxOut : null) ??
-    (typeof hint?.maxOut === 'number' && hint.maxOut > 0 ? hint.maxOut : null) ??
-    (typeof meta?.maxOut === 'number' && meta.maxOut > 0 ? meta.maxOut : null);
+  const hintMaxOut = typeof hint?.maxOut === 'number' && hint.maxOut > 0 ? hint.maxOut : null;
+  const metaMaxOut = typeof meta?.maxOut === 'number' && meta.maxOut > 0 ? meta.maxOut : null;
+  const configMaxOut = typeof config?.maxOut === 'number' && config.maxOut > 0 ? config.maxOut : null;
+
+  let maxOut: number | null = null;
+  let maxOutSource: ModelCapabilitySource = 'default';
+  if (configMaxOut !== null && configMaxOut !== hintMaxOut && configMaxOut !== metaMaxOut) {
+    maxOut = configMaxOut;
+    maxOutSource = config?.source ?? 'user';
+  } else if (hintMaxOut !== null) {
+    maxOut = hintMaxOut;
+    maxOutSource = 'provider';
+  } else if (metaMaxOut !== null) {
+    maxOut = metaMaxOut;
+    maxOutSource = 'models.dev';
+  } else if (configMaxOut !== null) {
+    maxOut = configMaxOut;
+    maxOutSource = config?.source ?? 'user';
+  }
 
   return {
     id,
     ...flags,
     context,
     maxOut,
+    maxOutSource,
     sources,
     source: strongestSource(sources),
     hint: meta,

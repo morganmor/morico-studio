@@ -10,20 +10,11 @@
  * Nothing is rolled back, rewritten, auto-wired or locked.
  */
 
-import path from 'node:path';
 import type { HarnessToolResult } from './tools/shared.js';
-import {
-  requireWorkspace,
-  resolveAddonsSrcTarget,
-  str,
-} from './tools/shared.js';
-import { isInsideRoot } from './workspace.js';
+import { requireWorkspace } from './tools/shared.js';
 import type { PipelineCall, ToolHook, ToolPipelineError } from './pipeline.js';
 import { isHarnessTypeScriptFile } from './harness-gate.js';
-import {
-  isHarnessOpenFree,
-  normalizeHarnessPath,
-} from './harness-state.js';
+import { isHarnessOpenFree } from './harness-state.js';
 import {
   captureTypeScriptDiagnostics,
   collectSupervisoryAdvisory,
@@ -34,28 +25,13 @@ import {
 } from './harness-verify.js';
 import { invalidateDepsGraph } from './deps.js';
 import { bumpFileVersion } from './lsp-service.js';
-import { parsePatch } from './tools/patch.js';
+import { describeToolMutation } from './mutationTools.js';
 
-const MUTATION_TOOLS = new Set([
+const SUPERVISED_MUTATION_TOOLS = new Set([
   'write', 'overwrite', 'apply_patch',
-  'edit_file', 'multi_edit', 'edit_lines', 'edit_between', 'insert_at_line', 'layout_edit',
+  'edit_file', 'multi_edit', 'edit_lines', 'edit_between', 'insert_at_line',
   'delete', 'move', 'rename', 'copy', 'download',
 ]);
-
-interface MutationTarget {
-  relative: string;
-  absolute: string;
-}
-
-function toPosix(value: string): string {
-  return value.split('\\').join('/');
-}
-
-function samePath(left: string, right: string): boolean {
-  const a = normalizeHarnessPath(left);
-  const b = normalizeHarnessPath(right);
-  return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
-}
 
 function workspaceRootOf(call: PipelineCall): string | null {
   try {
@@ -63,61 +39,6 @@ function workspaceRootOf(call: PipelineCall): string | null {
   } catch {
     return null;
   }
-}
-
-function resolveTarget(root: string, raw: string): { relative: string; absolute: string } | null {
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  const addons = resolveAddonsSrcTarget(trimmed);
-  if (addons) return { relative: toPosix(addons.relative), absolute: addons.absolute };
-  const absolute = path.isAbsolute(trimmed) ? path.resolve(trimmed) : path.resolve(root, trimmed);
-  const relative = isInsideRoot(absolute, root) ? toPosix(path.relative(root, absolute)) : toPosix(trimmed);
-  return { relative, absolute };
-}
-
-function collectTargets(call: PipelineCall, root: string): MutationTarget[] {
-  const out: MutationTarget[] = [];
-  const pushTarget = (raw: string): void => {
-    const resolved = resolveTarget(root, raw);
-    if (!resolved) return;
-    if (out.some((entry) => samePath(entry.relative, resolved.relative))) return;
-    out.push({ relative: resolved.relative, absolute: resolved.absolute });
-  };
-
-  if (call.name === 'apply_patch') {
-    const patch = str(call.args, 'patch');
-    try {
-      const parsed = parsePatch(patch);
-      for (const file of parsed.files) {
-        const target = file.newPath || file.oldPath;
-        if (target && target !== '/dev/null') pushTarget(target);
-      }
-    } catch {
-      return [];
-    }
-    return out;
-  }
-
-  if (call.name === 'move' || call.name === 'copy') {
-    pushTarget(str(call.args, 'from'));
-    pushTarget(str(call.args, 'to'));
-    return out;
-  }
-  if (call.name === 'rename') {
-    const rawPath = str(call.args, 'path');
-    pushTarget(rawPath);
-    const name = str(call.args, 'name').trim();
-    if (rawPath && name) {
-      const normalized = rawPath.replace(/\\/g, '/');
-      const parent = normalized.includes('/') ? normalized.slice(0, normalized.lastIndexOf('/')) : '';
-      pushTarget(parent ? `${parent}/${name}` : name);
-    }
-    return out;
-  }
-
-  const rawPath = str(call.args, 'path');
-  if (rawPath) pushTarget(rawPath);
-  return out;
 }
 
 export const harnessEnforcementHook: ToolHook = {
@@ -128,10 +49,10 @@ export const harnessEnforcementHook: ToolHook = {
 
     // Every mutation is allowed through to disk. We only record targets and
     // pre-write content so the transform can report a non-blocking advisory.
-    if (!MUTATION_TOOLS.has(call.name)) return null;
+    if (!SUPERVISED_MUTATION_TOOLS.has(call.name)) return null;
     if (call.args.dryRun === true) return null;
 
-    const targets = collectTargets(call, root);
+    const targets = describeToolMutation(call.name, call.args, root).targets;
     if (targets.length === 0) return null;
 
     const records: MutationRecord[] = targets.map((target) => ({

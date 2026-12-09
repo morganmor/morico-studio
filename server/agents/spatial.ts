@@ -801,7 +801,7 @@ export function evaluateSpatialGate(before: SpatialMap, after: SpatialMap): Spat
     report: [
       `SPATIAL GATE (auto, post-edit) — BLOCKED: this edit created ${diff.newCollisions.length} new collision candidate(s).`,
       renderSpatialDiff(diff),
-      'Fix the overlapping boxes (agent__layout_edit computes the geometry for you) and re-apply before reporting done. Overlays (modal/tooltip/popover) are exempt.',
+      'Fix the overlapping boxes and re-apply before reporting done. Overlays (modal/tooltip/popover) are exempt.',
     ].join('\n'),
   };
 }

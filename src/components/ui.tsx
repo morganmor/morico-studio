@@ -6,6 +6,7 @@ import { type MessageTone } from '../lib/messageCatalog';
 import { Component } from 'react';
 import { RefreshCw } from './icons';
 import { useStore } from '../store/useStore';
+import type { RightPanelMode } from '../types';
 import { Popover } from './Popover';
 
 
@@ -57,19 +58,21 @@ export function LazyViewFallback({ label }: { label: string }) {
 }
 
 
-type RightDockMode = 'config' | 'tree' | 'addons' | 'diff' | 'review';
-
 export function RightDockSlot({
   mode,
   onChange,
 }: {
-  mode: RightDockMode;
-  onChange: (mode: RightDockMode) => void;
+  mode: RightPanelMode;
+  onChange: (mode: RightPanelMode) => void;
 }) {
   const pendingReviewCount = useStore((state) => state.pendingReviews.length);
-  const items: Array<{ key: RightDockMode; label: string; badge?: number }> = [
+  const disabledToolsCount = useStore((state) =>
+    state.activeId ? (state.disabledToolsBySession[state.activeId]?.length ?? 0) : 0,
+  );
+  const items: Array<{ key: RightPanelMode; label: string; badge?: number }> = [
     { key: 'config', label: 'Configuration' },
     { key: 'tree', label: 'Project tree' },
+    { key: 'tools', label: 'Tools Bucket', badge: disabledToolsCount > 0 ? disabledToolsCount : undefined },
     { key: 'addons', label: 'Addons' },
     { key: 'diff', label: 'Diff' },
     { key: 'review', label: 'Review', badge: pendingReviewCount > 0 ? pendingReviewCount : undefined },

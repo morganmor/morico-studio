@@ -24,16 +24,45 @@ import { noteImageRead } from './vision-policy.js';
 const READ_BUDGET_CHARS = 48_000;
 
 
+function optionalPositiveInt(
+  args: Record<string, unknown>,
+  key: string,
+): { value?: number; error?: string } {
+  const raw = num(args, key);
+  if (raw === undefined || raw === 0) return {};
+  const truncated = Math.trunc(raw);
+  if (truncated < 1) {
+    return { error: `"${key}" must be >= 1 when specified (got ${raw}).` };
+  }
+  return { value: truncated };
+}
+
+function optionalSentinelStr(args: Record<string, unknown>, key: string): string {
+  const trimmed = str(args, key).trim();
+  if (!trimmed || /^none$/i.test(trimmed) || /^null$/i.test(trimmed)) return '';
+  return trimmed;
+}
+
+function optionalRangesArg(raw: unknown): { rawRanges?: unknown[]; error?: string } {
+  if (raw === undefined || raw === null) return {};
+  if (!Array.isArray(raw)) {
+    return { error: 'ranges must be an array of [from, to] pairs, e.g. [[1, 30], [395, 480]].' };
+  }
+  if (raw.length === 0) return {};
+  return { rawRanges: raw };
+}
+
 function readScopeKey(args: Record<string, unknown>): string {
+  const ranges = optionalRangesArg(args.ranges).rawRanges;
   return [
     str(args, 'mode').trim().toLowerCase() || 'window',
-    num(args, 'line') ?? '',
-    num(args, 'offsetLine') ?? '',
-    num(args, 'maxLines') ?? '',
-    num(args, 'maxDepth') ?? '',
-    str(args, 'continueFrom').trim(),
+    optionalPositiveInt(args, 'line').value ?? '',
+    optionalPositiveInt(args, 'offsetLine').value ?? '',
+    optionalPositiveInt(args, 'maxLines').value ?? '',
+    optionalPositiveInt(args, 'maxDepth').value ?? '',
+    optionalSentinelStr(args, 'continueFrom'),
     bool(args, 'showWhitespace') ? 'ws' : '',
-    Array.isArray(args.ranges) ? JSON.stringify(args.ranges) : '',
+    ranges ? JSON.stringify(ranges) : '',
   ].join('|');
 }
 
@@ -41,11 +70,11 @@ function readScopeKey(args: Record<string, unknown>): string {
 function readScopeLabel(args: Record<string, unknown>): string {
   const mode = str(args, 'mode').trim().toLowerCase();
   if (mode === 'outline' || mode === 'fold') return `mode "${mode}"`;
-  const single = num(args, 'line');
+  const single = optionalPositiveInt(args, 'line').value;
   if (single !== undefined) return `line ${single}`;
-  if (Array.isArray(args.ranges)) return 'the same ranges';
-  const offset = num(args, 'offsetLine') ?? 1;
-  const max = num(args, 'maxLines') ?? 400;
+  if (optionalRangesArg(args.ranges).rawRanges) return 'the same ranges';
+  const offset = optionalPositiveInt(args, 'offsetLine').value ?? 1;
+  const max = optionalPositiveInt(args, 'maxLines').value ?? 400;
   return `lines ${offset}–${offset + max - 1}`;
 }
 
@@ -360,7 +389,7 @@ export async function readFileTool(args: Record<string, unknown>, ctx: AgentTool
     );
   };
 
-  const lastHash = normalizeHashInput(str(args, 'lastHash'));
+  const lastHash = normalizeHashInput(optionalSentinelStr(args, 'lastHash'));
   if (lastHash && !refresh) {
     if (lastHash.length < 8) {
       return {
@@ -466,15 +495,18 @@ export async function readFileTool(args: Record<string, unknown>, ctx: AgentTool
   }
 
   if (mode === 'fold') {
+    const depthCheck = optionalPositiveInt(args, 'maxDepth');
+    if (depthCheck.error) return { ok: false, isError: true, text: depthCheck.error };
     markStructuralRead(ctx.sessionId, absolute);
-    const folded = foldModeResult(content, relative, args.maxDepth);
+    const folded = foldModeResult(content, relative, depthCheck.value);
     markScope();
     return folded;
   }
 
-  const singleLine = num(args, 'line');
-  if (singleLine !== undefined) {
-    const n = Math.min(Math.max(Math.trunc(singleLine), 1), Math.max(view.length, 1));
+  const lineArg = optionalPositiveInt(args, 'line');
+  if (lineArg.error) return { ok: false, isError: true, text: lineArg.error };
+  if (lineArg.value !== undefined) {
+    const n = Math.min(lineArg.value, Math.max(view.length, 1));
     const entry = recordRead(ctx.sessionId, absolute, content, stats.mtimeMs, n, n);
     markScope();
     return {
@@ -487,11 +519,10 @@ export async function readFileTool(args: Record<string, unknown>, ctx: AgentTool
     };
   }
 
-  const rawRanges = args.ranges;
-  if (rawRanges !== undefined) {
-    if (!Array.isArray(rawRanges) || rawRanges.length === 0) {
-      return { ok: false, isError: true, text: 'ranges must be an array of [from, to] pairs, e.g. [[1, 30], [395, 480]].' };
-    }
+  const rangesArg = optionalRangesArg(args.ranges);
+  if (rangesArg.error) return { ok: false, isError: true, text: rangesArg.error };
+  if (rangesArg.rawRanges !== undefined) {
+    const rawRanges = rangesArg.rawRanges;
     if (rawRanges.length > 6) {
       return { ok: false, isError: true, text: 'ranges accepts at most 6 ranges per call — split the exploration.' };
     }
@@ -556,9 +587,14 @@ export async function readFileTool(args: Record<string, unknown>, ctx: AgentTool
     return { ok: true, isError: false, text: truncateOutput(slices.join('\n')) };
   }
 
-  const offsetLine = Math.min(Math.max(num(args, 'offsetLine') ?? 1, 1), Math.max(view.length, 1));
-  const maxLines = Math.min(Math.max(num(args, 'maxLines') ?? 400, 1), 1000);
-  const continueFrom = str(args, 'continueFrom').trim();
+  const offsetArg = optionalPositiveInt(args, 'offsetLine');
+  if (offsetArg.error) return { ok: false, isError: true, text: offsetArg.error };
+  const maxArg = optionalPositiveInt(args, 'maxLines');
+  if (maxArg.error) return { ok: false, isError: true, text: maxArg.error };
+
+  const offsetLine = Math.min(offsetArg.value ?? 1, Math.max(view.length, 1));
+  const maxLines = Math.min(maxArg.value ?? 400, 1000);
+  const continueFrom = optionalSentinelStr(args, 'continueFrom');
   let startLine = offsetLine;
   let windowMax = maxLines;
   if (continueFrom) {

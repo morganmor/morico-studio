@@ -2,7 +2,11 @@
 import type { HarnessToolResult, AgentToolContext } from './shared.js';
 import { runPipeline, type PipelineCall } from '../pipeline.js';
 import { getAddonToolHandler } from '../../addons/registry.js';
-import { isSessionReadOnly } from '../harness-state.js';
+import {
+  isSessionReadOnly,
+  isToolDisabledForSession,
+  toolDisabledBlockedMessage,
+} from '../harness-state.js';
 
 import { listTool } from './list.js';
 import { grepTool } from './grep.js';
@@ -24,7 +28,6 @@ import { runTool, gitTool } from './terminal.js';
 import { askUserTool } from './ask.js';
 import { reviewUserTool } from './reviewUser.js';
 import { addonManageTool } from './addonManage.js';
-import { explainErrorTool } from './explain-error.js';
 import { visionTool, visionStatusTool } from './vision.js';
 import { imageTool, imageModelsTool } from './image.js';
 import { searchTool } from './search.js';
@@ -35,10 +38,7 @@ import { globTool } from './glob.js';
 import { typecheckTool } from './typecheck.js';
 import { testRunTool } from './test-run.js';
 import { spatialTool } from './spatial.js';
-import { layoutEditTool } from './layout-edit.js';
-import { backendTool } from './backend.js';
 import { taskStartTool, taskOutputTool, taskStopTool } from './bg-task.js';
-import { lspSymbolsTool } from './lsp.js';
 import { treeOutlineTool, treeRefreshTool } from './tree.js';
 import { renderVisualTool } from './visual.js';
 import { browserOpenTool, browserReadTool, browserScreenshotTool, browserWaitTool, browserEvalTool, browserUrlTool, browserClickTool, browserTypeTool, browserCursorMoveTool, browserScrollTool, browserHandoverTool, browserReleaseTool, browserTabsTool, browserSwitchTabTool, browserCloseTabTool, browserClearDataTool, browserDragTool, browserMouseDownTool, browserMouseUpTool, browserHoverTool, browserPressTool, browserBackTool, browserForwardTool, browserReloadTool, browserInspectTool, browserSemanticTool, browserFormTool, browserReadArticleTool, browserWatchTool, browserWatchResultTool, browserMetadataTool, browserSavePageTool, browserSaveImagesTool, browserUploadTool, browserDownloadTool, browserTableTool, browserPdfTool, browserCrawlTool, browserBlockRequestsTool, browserUnblockRequestsTool, browserAuditLogTool, browserRequestApprovalTool, browserPlanTool, browserDebugTool, browserInstallScriptTool, browserListScriptsTool, browserRemoveScriptTool, browserBaselineTool, browserVisualDiffTool, browserMergeTabsTool, browserFanOutTool, browserMarkTool, browserMarksTool, browserRecordTool, browserReplayTool, browserTouchTapTool, browserDialogTool, browserAnnotationsTool } from './browser.js';
@@ -73,6 +73,14 @@ export async function callAgentTool(
       text:
         `READ-ONLY MODE ACTIVE — ${wireName} was immediately blocked by live user control. ` +
         'All tools except agent__read_file have been revoked on the server. Nothing was written, edited, deleted, or executed.',
+    };
+  }
+  if (isToolDisabledForSession(ctx.sessionId, wireName)) {
+    return {
+      ok: false,
+      isError: true,
+      errorCode: 'tool_disabled',
+      text: toolDisabledBlockedMessage(wireName),
     };
   }
   if (ctx.webAccess === false && isWebTool(wireName)) {
@@ -183,8 +191,6 @@ export async function callAgentTool(
         return await imageTool(callArgs, callCtx);
       case 'image_models':
         return await imageModelsTool(callArgs, callCtx);
-      case 'explain_error':
-        return await explainErrorTool(callArgs, callCtx);
       case 'search':
         return searchTool(callArgs, callCtx);
       case 'batch_read':
@@ -205,18 +211,12 @@ export async function callAgentTool(
         return await testRunTool(callArgs, callCtx);
       case 'spatial':
         return await spatialTool(callArgs, callCtx);
-      case 'layout_edit':
-        return await layoutEditTool(callArgs, callCtx);
-      case 'backend':
-        return await backendTool(callArgs, callCtx);
       case 'task_start':
         return await taskStartTool(callArgs, callCtx);
       case 'task_output':
         return await taskOutputTool(callArgs, callCtx);
       case 'task_stop':
         return await taskStopTool(callArgs, callCtx);
-      case 'lsp_symbols':
-        return await lspSymbolsTool(callArgs, callCtx);
       case 'tree_outline':
         return treeOutlineTool(callArgs, callCtx);
       case 'tree_refresh':
@@ -387,10 +387,10 @@ export async function callAgentTool(
             'agent__enter_plan_mode, agent__exit_plan_mode, agent__plan_status, ' +
             'agent__fetch, agent__download, agent__vault_list, agent__vault_restore, agent__run, agent__git, ' +
             'agent__vision, agent__vision_status, ' +
-            'agent__explain_error, agent__search, agent__batch_read, agent__checkpoint, agent__undo, ' +
+            'agent__search, agent__batch_read, agent__checkpoint, agent__undo, ' +
             'agent__checkpoint_list, agent__apply_patch, agent__glob, ' +
-            'agent__typecheck, agent__test_run, agent__spatial, agent__layout_edit, agent__backend, agent__task_start, agent__task_output, agent__task_stop, ' +
-            'agent__lsp_symbols, agent__ask_user, agent__review_user, agent__tree_outline, agent__tree_refresh, agent__render_visual, agent__exec, ' +
+            'agent__typecheck, agent__test_run, agent__spatial, agent__task_start, agent__task_output, agent__task_stop, ' +
+            'agent__ask_user, agent__review_user, agent__tree_outline, agent__tree_refresh, agent__render_visual, agent__exec, ' +
             'agent__browser_open, agent__browser_read, agent__browser_screenshot, agent__browser_snapshot, agent__screenshot, agent__browser_wait, agent__browser_eval, agent__browser_url, ' +
             'agent__browser_click, agent__browser_type, agent__browser_cursor_move, agent__browser_scroll, ' +
             'agent__browser_handover, agent__browser_release, agent__browser_tabs, agent__browser_switch_tab, agent__browser_close_tab, agent__browser_clear_data, '

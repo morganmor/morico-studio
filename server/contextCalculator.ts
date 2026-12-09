@@ -85,8 +85,15 @@ function normalizeSettings(
     systemInstruction: typeof source.systemInstruction === 'string' ? source.systemInstruction : '',
     thinkingLevel: (source.thinkingLevel as ChatSettingsDTO['thinkingLevel']) ?? 'off',
     temperature: typeof source.temperature === 'number' ? source.temperature : 0.7,
+    ...(typeof source.temperatureEnabled === 'boolean'
+      ? { temperatureEnabled: source.temperatureEnabled }
+      : {}),
     maxOutputTokens: typeof source.maxOutputTokens === 'number' ? source.maxOutputTokens : null,
+    ...(typeof source.maxOutputTokensEnabled === 'boolean'
+      ? { maxOutputTokensEnabled: source.maxOutputTokensEnabled }
+      : {}),
     topP: typeof source.topP === 'number' ? source.topP : 1,
+    ...(typeof source.topPEnabled === 'boolean' ? { topPEnabled: source.topPEnabled } : {}),
     structuredOutputs: source.structuredOutputs === true,
     useMcp: source.useMcp !== false,
     agentMode: source.agentMode !== false,
@@ -180,7 +187,7 @@ export async function computeServerLiveContext(
       trust,
       undefined,
       capability,
-      { peekReminders: true, activeCheckpointNumber },
+      { peekReminders: true, activeCheckpointNumber, providerId: providerId || undefined },
     );
     const stable = settings.systemInstruction?.trim() ?? '';
     const volatile = injections

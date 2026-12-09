@@ -1,22 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs/promises';
-import os from 'node:os';
-import path from 'node:path';
-
 import {
   extractPrimaryToolError,
   formatToolArgsForDisplay,
   formatToolDisplayName,
   orderToolJsonString,
   sanitizeToolArgsForModelHistory,
-  toStrictWireSchema,
   toWireSchema,
 } from '../shared/toolWire.js';
 import { wireMessages } from '../shared/contextPlan.js';
 import { toGeminiDeclaration, toGeminiDeclarationLegacy } from '../server/adapters/geminiSchema.js';
-import { probeProviderStrictSupport } from '../server/providerStrictProbe.js';
-import { ProviderStore } from '../server/store.js';
 import { listAgentToolDefs } from '../server/agents/tools/catalogue.js';
 
 test('orderToolJsonString always places path first and heavy content last', () => {
@@ -34,7 +27,7 @@ test('orderToolJsonString always places path first and heavy content last', () =
   assert.ok(ordered.indexOf('"verify_syntax"') < ordered.indexOf('"content"'));
 });
 
-test('toWireSchema & toStrictWireSchema enforce snake_case, path-first order, and safe strict eligibility', () => {
+test('toWireSchema enforces snake_case and path-first ordering', () => {
   const writeSchema = {
     type: 'object',
     properties: {
@@ -55,28 +48,6 @@ test('toWireSchema & toStrictWireSchema enforce snake_case, path-first order, an
   ]);
   assert.deepEqual(wire.required, ['path', 'content']);
 
-  const strictified = toStrictWireSchema(writeSchema, true, true);
-  assert.equal(strictified.strict, true);
-  assert.equal(strictified.schema.additionalProperties, false);
-  assert.deepEqual(strictified.schema.required, ['path', 'dry_run', 'verify_syntax', 'content']);
-  const strictProps = strictified.schema.properties as Record<string, Record<string, unknown>>;
-  assert.equal(strictProps.path.type, 'string');
-  assert.deepEqual(strictProps.dry_run.type, ['boolean', 'null']);
-  assert.deepEqual(strictProps.verify_syntax.type, ['boolean', 'null']);
-  assert.equal(strictProps.content.type, 'string');
-
-  // Open dictionary schema (e.g. agent__backend spec/body) must fall back to strict: false
-  const openDictSchema = {
-    type: 'object',
-    properties: {
-      mode: { type: 'string' },
-      body: { type: 'object', description: 'Arbitrary JSON body' },
-    },
-    required: ['mode'],
-  };
-  const openStrict = toStrictWireSchema(openDictSchema, true, true);
-  assert.equal(openStrict.strict, false);
-  assert.equal(openStrict.schema.additionalProperties, undefined);
 });
 
 test('Gemini declarations preserve path-first ordering and propertyOrdering', () => {
@@ -96,69 +67,6 @@ test('Gemini declarations preserve path-first ordering and propertyOrdering', ()
   const legacy = toGeminiDeclarationLegacy({ wireName: 'agent__write', description: 'Write', inputSchema: wire });
   const legacyParams = legacy.parameters as { propertyOrdering: string[] };
   assert.deepEqual(legacyParams.propertyOrdering, ['path', 'content']);
-});
-
-test('probeProviderStrictSupport detects strict support and persists in providers.json', async () => {
-  const okFetch = (async () =>
-    new Response(JSON.stringify({ id: 'chatcmpl-1', choices: [] }), { status: 200 })) as typeof fetch;
-  const supported = await probeProviderStrictSupport({
-    kind: 'openai',
-    baseUrl: 'https://api.example.com/v1',
-    apiKey: 'sk-test',
-    models: ['gpt-test'],
-    fetchImpl: okFetch,
-  });
-  assert.equal(supported, true);
-
-  const rejectFetch = (async () =>
-    new Response(
-      JSON.stringify({ error: { message: 'Unknown field "strict" in tools[0].function' } }),
-      { status: 400 },
-    )) as typeof fetch;
-  const unsupported = await probeProviderStrictSupport({
-    kind: 'openai',
-    baseUrl: 'https://api.legacy.com/v1',
-    apiKey: 'sk-test',
-    models: ['legacy-model'],
-    fetchImpl: rejectFetch,
-  });
-  assert.equal(unsupported, false);
-
-  const geminiResult = await probeProviderStrictSupport({
-    kind: 'gemini',
-    baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
-    apiKey: 'gm-test',
-    models: ['gemini-2.5-pro'],
-  });
-  assert.equal(geminiResult, false);
-
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'moriko-strict-store-'));
-  try {
-    const store = new ProviderStore(tmpDir);
-    const saved = await store.upsert({
-      id: 'custom-strict',
-      label: 'Custom Strict',
-      kind: 'openai',
-      baseUrl: 'https://api.example.com/v1',
-      models: ['gpt-test'],
-      strictTools: supported,
-    });
-    assert.equal(saved.strictTools, true);
-
-    await store.setStrictTools('openai', false);
-    const reloaded = new ProviderStore(tmpDir);
-    assert.equal(await reloaded.getStrictTools('custom-strict'), true);
-    assert.equal(await reloaded.getStrictTools('openai'), false);
-
-    const rawFile = JSON.parse(await fs.readFile(path.join(tmpDir, 'providers.json'), 'utf8')) as {
-      providers: Array<{ id: string; strictTools?: boolean }>;
-      builtInStrictTools?: Record<string, boolean>;
-    };
-    assert.equal(rawFile.providers[0]?.strictTools, true);
-    assert.equal(rawFile.builtInStrictTools?.openai, false);
-  } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
-  }
 });
 
 test('failed tool calls strip broken JSON/code from model history while keeping valid tool_call_id & root error', () => {

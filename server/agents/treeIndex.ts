@@ -675,6 +675,7 @@ export function refreshTree(workspaceId: string): Promise<void> {
 
   const walking = new Promise<void>((resolve) => {
     setImmediate(() => {
+      let rebuildEvent: TreeChangeEvent | null = null;
       try {
         const budget = { nodes: 1 };
         tree.root = walkDir(workspace.path, '', 0, tree.rules, budget);
@@ -682,19 +683,24 @@ export function refreshTree(workspaceId: string): Promise<void> {
         tree.builtAt = Date.now();
         tree.version += 1;
         persistTree(tree);
-        const event: TreeChangeEvent = { workspaceId, version: tree.version, op: 'rebuild', relPath: '', kind: 'dir' };
-        for (const listener of tree.listeners) {
-          try {
-            listener(event);
-          } catch {
-          }
-        }
+        rebuildEvent = { workspaceId, version: tree.version, op: 'rebuild', relPath: '', kind: 'dir' };
       } catch (error) {
         console.error('[treeIndex] rebuild failed:', error);
       } finally {
+        // Clear walking BEFORE notifying listeners so any immediate /api/agent/tree
+        // fetch triggered by the rebuild event sees refreshing=false.
         tree.walking = null;
-        resolve();
       }
+      if (rebuildEvent) {
+        for (const listener of tree.listeners) {
+          try {
+            listener(rebuildEvent);
+          } catch (error) {
+            console.error('[treeIndex] rebuild listener failed:', error);
+          }
+        }
+      }
+      resolve();
     });
   });
   tree.walking = walking;

@@ -45,11 +45,17 @@ import {
 } from './treeIndex.js';
 import type { IgnoreRules } from './treeIndex.js';
 import {
+  getDisabledTools,
   getHarnessQueueSnapshot,
   normalizeHarnessPolicyMode,
+  normalizeToolWireName,
   setHarnessPolicyMode,
+  setSessionMuteOutput,
   setSessionReadOnly,
+  setSessionToolEnabled,
 } from './harness-state.js';
+import { patchConversationConfig } from '../conversationStore.js';
+import { broadcastConversationEvent } from '../streamRegistry.js';
 import { readReasoningRecon } from './reasoning-recon.js';
 
 
@@ -405,7 +411,12 @@ export function agentRouter(): Router {
     };
 
     const current = getTree(workspaceId);
-    write({ type: 'tree_hello', workspaceId, version: current?.version ?? 0 });
+    write({
+      type: 'tree_hello',
+      workspaceId,
+      version: current?.version ?? 0,
+      refreshing: current?.refreshing === true,
+    });
 
     const unsubscribe = subscribeTree(workspaceId, (event) => {
       write({ type: 'tree_delta', ...event });
@@ -414,10 +425,12 @@ export function agentRouter(): Router {
       if (!res.writableEnded) res.write(': ping\n\n');
     }, 20000);
 
-    req.on('close', () => {
+    const cleanup = (): void => {
       clearInterval(heartbeat);
       unsubscribe();
-    });
+    };
+    req.on('close', cleanup);
+    res.on('error', cleanup);
   });
 
   
@@ -572,14 +585,14 @@ export function agentRouter(): Router {
   router.post(
     '/gates/:id/decision',
     asyncRoute(async (req, res) => {
-      const body = req.body as { verdict?: unknown; reason?: unknown };
-      if (body?.verdict !== 'accept' && body?.verdict !== 'reject') {
+      const body = (req.body ?? {}) as { verdict?: unknown; reason?: unknown; updatedContract?: unknown };
+      if (body.verdict !== 'accept' && body.verdict !== 'reject') {
         throw new HttpError(400, 'A "verdict" of "accept" or "reject" is required.');
       }
       const reason = typeof body.reason === 'string' ? body.reason : '';
-      const applied = decideGate(req.params.id, body.verdict, reason);
-      if (!applied) {
-        throw new HttpError(404, 'Unknown or already-decided operator gate.');
+      const result = decideGate(req.params.id, body.verdict, reason, body.updatedContract);
+      if (!result.ok) {
+        throw new HttpError(result.status, result.error);
       }
       res.json({ ok: true, verdict: body.verdict });
     }),
@@ -777,6 +790,105 @@ export function agentRouter(): Router {
       }
       const snapshot = setSessionReadOnly(targetSession, body.readOnly);
       res.json({ ok: true, snapshot });
+    }),
+  );
+
+  router.post(
+    '/harness/mute-output',
+    asyncRoute(async (req, res) => {
+      const body = (req.body ?? {}) as { sessionId?: unknown; session?: unknown; muteOutput?: unknown };
+      const targetSession =
+        (typeof body.sessionId === 'string' && body.sessionId.trim()) ||
+        (typeof body.session === 'string' && body.session.trim()) ||
+        '';
+      if (!targetSession) {
+        throw new HttpError(400, 'A "sessionId" is required.');
+      }
+      if (typeof body.muteOutput !== 'boolean') {
+        throw new HttpError(400, 'A boolean "muteOutput" is required.');
+      }
+      const snapshot = setSessionMuteOutput(targetSession, body.muteOutput);
+      patchConversationConfig(targetSession, {
+        settings: { muteOutput: body.muteOutput },
+      });
+      res.json({ ok: true, snapshot });
+    }),
+  );
+
+  router.get('/tools-bucket', (req, res) => {
+    const session =
+      typeof req.query.session === 'string' && req.query.session.trim()
+        ? req.query.session.trim()
+        : typeof req.query.sessionId === 'string' && req.query.sessionId.trim()
+          ? req.query.sessionId.trim()
+          : '';
+    if (!session) {
+      throw new HttpError(400, 'A "session" query parameter is required.');
+    }
+    const disabledSet = new Set(getDisabledTools(session));
+    const seen = new Set<string>();
+    const tools = listAgentToolDefs()
+      .filter((def) => {
+        if (seen.has(def.wireName)) return false;
+        seen.add(def.wireName);
+        return true;
+      })
+      .map((def) => ({
+        wireName: def.wireName,
+        name: def.wireName.replace(/^agent__/, ''),
+        description: def.description,
+        enabled: !disabledSet.has(def.wireName),
+      }));
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ sessionId: session, disabledTools: [...disabledSet].sort(), tools });
+  });
+
+  router.post(
+    '/tools-bucket',
+    asyncRoute(async (req, res) => {
+      const body = (req.body ?? {}) as {
+        sessionId?: unknown;
+        session?: unknown;
+        wireName?: unknown;
+        tool?: unknown;
+        enabled?: unknown;
+      };
+      const targetSession =
+        (typeof body.sessionId === 'string' && body.sessionId.trim()) ||
+        (typeof body.session === 'string' && body.session.trim()) ||
+        '';
+      if (!targetSession) {
+        throw new HttpError(400, 'A "sessionId" is required.');
+      }
+      const rawTool =
+        typeof body.wireName === 'string' && body.wireName.trim()
+          ? body.wireName
+          : typeof body.tool === 'string' && body.tool.trim()
+            ? body.tool
+            : '';
+      const wireName = normalizeToolWireName(rawTool);
+      if (!wireName) {
+        throw new HttpError(400, 'A "wireName" is required.');
+      }
+      if (!listAgentToolDefs().some((def) => def.wireName === wireName)) {
+        throw new HttpError(400, `Unknown harness tool "${wireName}".`);
+      }
+      if (typeof body.enabled !== 'boolean') {
+        throw new HttpError(400, 'A boolean "enabled" is required.');
+      }
+      const snapshot = setSessionToolEnabled(targetSession, wireName, body.enabled);
+      broadcastConversationEvent(targetSession, {
+        type: 'tools_bucket_state',
+        sessionId: targetSession,
+        disabledTools: snapshot.disabledTools,
+      });
+      res.json({
+        ok: true,
+        sessionId: targetSession,
+        wireName,
+        enabled: body.enabled,
+        disabledTools: snapshot.disabledTools,
+      });
     }),
   );
 

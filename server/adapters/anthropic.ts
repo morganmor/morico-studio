@@ -19,11 +19,13 @@ import { drainInjections, injectionText } from '../addons/inject.js';
 import { buildSystemSegments } from './openai.js';
 import { gateToolImages, imageCapableFor, separateImageParts, IMAGE_OMITTED_NOTE } from './visionGate.js';
 import { ToolBuildTracker } from './toolCallProgress.js';
+import { createAdapterOutputGate } from './muteOutput.js';
 import {
   createLoopGuard,
   createTurnCompletionGate,
   executeCalls,
   prepareTools,
+  syncToolsBucketIfChanged,
   toolCallSignature,
   wrapUpInstruction,
   type CatalogueTool,
@@ -176,6 +178,7 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
     messages,
     contextLimit: params.contextLimit,
   });
+  const outputGate = createAdapterOutputGate(params, onEvent, meter);
   {
     const { stable, volatile } = buildSystemSegments(params);
     meter.addSystemSegments([stable, volatile].filter(Boolean).join('\n\n'));
@@ -187,12 +190,9 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
       name: tool.wireName,
       description: tool.description ?? '',
       input_schema: tool.inputSchema ?? { type: 'object', properties: {} },
-      ...(tool.strict ? { strict: true } : {}),
     }));
-  let strictActive = params.strictTools === true;
   let lastPreparedReadOnly = isSessionReadOnly(params.sessionId);
   let prepared = await prepareTools(settings, buildAnthropicTools, {
-    strictTools: strictActive,
     sessionId: params.sessionId,
     readOnly: lastPreparedReadOnly,
   });
@@ -349,7 +349,6 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
     const liveReadOnly = isSessionReadOnly(params.sessionId);
     if (liveReadOnly !== lastPreparedReadOnly) {
       prepared = await prepareTools(settings, buildAnthropicTools, {
-        strictTools: strictActive,
         sessionId: params.sessionId,
         readOnly: liveReadOnly,
       });
@@ -364,8 +363,17 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
         content: notice,
       });
       appendAnthropicUserNotice(notice);
+    } else {
+      prepared = await syncToolsBucketIfChanged(
+        prepared,
+        settings,
+        buildAnthropicTools,
+        { sessionId: params.sessionId, readOnly: liveReadOnly },
+        (chars) => onEvent({ type: 'context_tools', chars }),
+      );
     }
     readOnlyInterrupted = false;
+    outputGate.resetRound();
     let text = '';
     const streamIdle = idle(signal, STREAM_IDLE_MS, 'STREAM_IDLE');
     activeStreamIdle = streamIdle;
@@ -376,10 +384,16 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
       clearMessageCache(convo);
       if (cache) markMessageCache(convo);
       const system = systemBlocks(params, cache);
+      const effectiveMaxTokens =
+        settings.maxOutputTokensEnabled !== false &&
+        typeof settings.maxOutputTokens === 'number' &&
+        settings.maxOutputTokens > 0
+          ? settings.maxOutputTokens
+          : (params.capability?.maxOut ?? anthropicMaxOutput(model));
       const body: Record<string, unknown> = {
         model,
         stream: true,
-        max_tokens: settings.maxOutputTokens ?? anthropicMaxOutput(model),
+        max_tokens: effectiveMaxTokens,
         messages: convo,
         ...(prepared.defs && useTools
           ? {
@@ -394,32 +408,25 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
       if (thinking) {
         body.thinking = thinking;
         body.max_tokens = Math.max(
-          settings.maxOutputTokens ?? anthropicMaxOutput(model),
+          effectiveMaxTokens,
           thinking.budget_tokens + 1024,
         );
-      } else {
+      } else if (settings.temperatureEnabled !== false) {
         body.temperature = settings.temperature;
+      } else if (settings.topPEnabled !== false) {
+        body.top_p = settings.topP;
       }
       return body;
     };
 
     let cache = cacheControlSupported;
     let response = await post(buildBody(cache), streamIdle.signal);
-    if (!response.ok && (cache || (strictActive && useTools))) {
+    if (!response.ok && cache) {
       const detail = await response.text().catch(() => '');
       let shouldRetry = false;
-      if (cache && /cache_control/i.test(detail)) {
+      if (/cache_control/i.test(detail)) {
         cacheControlSupported = false;
         cache = false;
-        shouldRetry = true;
-      }
-      if (strictActive && useTools && /strict|additionalproperties|additional_properties|extra inputs|input_schema/i.test(detail)) {
-        strictActive = false;
-        prepared = await prepareTools(settings, buildAnthropicTools, {
-          strictTools: false,
-          sessionId: params.sessionId,
-          readOnly: lastPreparedReadOnly,
-        });
         shouldRetry = true;
       }
       if (shouldRetry) {
@@ -514,10 +521,7 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
                 reasoningBlocks.push(scrubbed.reasoning);
               }
               if (scrubbed.text) {
-                text += scrubbed.text;
-                meter.addOutputChars(scrubbed.text.length);
-                meter.maybeEmit(onEvent);
-                onEvent({ type: 'text', delta: scrubbed.text });
+                text += outputGate.emitText(scrubbed.text, { maybeEmitMeter: true });
               }
             }
           }
@@ -551,7 +555,6 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
       readOnlyInterrupted = false;
       const nowReadOnly = isSessionReadOnly(params.sessionId);
       prepared = await prepareTools(settings, buildAnthropicTools, {
-        strictTools: strictActive,
         sessionId: params.sessionId,
         readOnly: nowReadOnly,
       });
@@ -590,9 +593,7 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
     }
     const contentTail = flushThinkingScrub(contentScrub);
     if (contentTail) {
-      text += contentTail;
-      meter.addOutputChars(contentTail.length);
-      onEvent({ type: 'text', delta: contentTail });
+      text += outputGate.emitText(contentTail);
     }
 
     const roundUsage: RoundUsageInput | undefined = usage
@@ -860,7 +861,6 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
         reasoningBlocks.end();
         const nowReadOnly = isSessionReadOnly(params.sessionId);
         prepared = await prepareTools(settings, buildAnthropicTools, {
-          strictTools: strictActive,
           sessionId: params.sessionId,
           readOnly: nowReadOnly,
         });

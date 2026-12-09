@@ -5,6 +5,7 @@ import {
   ChevronDown,
   ChevronUp,
   Code2,
+  Download,
   Eye,
   Gauge,
   Globe,
@@ -23,6 +24,8 @@ import {
   Route,
   Trash2,
   ToyBrick,
+  Upload,
+  VolumeX,
   Wand2,
   X,
   Zap,
@@ -38,6 +41,7 @@ import {
   readStoredBrowserEngine,
   saveVisionConfig,
   setBrowserEngine,
+  setHarnessMuteOutputApi,
   updateBuiltInProvider,
   type AgentWorkflowDTO,
   type BrowserEngineMode,
@@ -177,16 +181,31 @@ export function SettingsPanel({ onOpenProviders, onNavigate, onClose, width }: S
   const modelMeta = useStore((state) => state.modelMeta);
   // P5 BUGFIX: the metadata was never loaded after P3 moved it off boot — the
   useEffect(() => {
-    void useStore.getState().ensureModelMeta();
-  }, []);
-  useEffect(() => {
-    if (Object.keys(modelMeta).length === 0) void useStore.getState().ensureModelMeta();
-  }, [modelMeta, model, providerId]);
-  const modelMetaInfo = model ? lookupModelMeta(modelMeta, model) : undefined;
+    if (Object.keys(useStore.getState().modelMeta).length === 0) {
+      void useStore.getState().ensureModelMeta();
+    }
+  }, [model, providerId]);
+  const effectiveChatProviderId = activeConversation?.providerId || providerId;
+  const effectiveChatModel = activeConversation?.model || model;
+  const effectiveCapability = useMemo(
+    () => resolveCapability(effectiveChatProviderId, effectiveChatModel),
+    [effectiveChatProviderId, effectiveChatModel, providers, modelMeta],
+  );
+  const modelMetaInfo = effectiveChatModel ? lookupModelMeta(modelMeta, effectiveChatModel) : undefined;
   
   const sliderCeiling = useMemo(
-    () => sliderCeilingFor(modelMetaInfo?.maxOut),
-    [modelMetaInfo?.maxOut],
+    () => sliderCeilingFor(effectiveCapability?.maxOut ?? modelMetaInfo?.maxOut),
+    [effectiveCapability?.maxOut, modelMetaInfo?.maxOut],
+  );
+  const temperatureEnabled = settings.temperatureEnabled !== false;
+  const topPEnabled = settings.topPEnabled !== false;
+  const maxOutputTokensEnabled =
+    typeof settings.maxOutputTokensEnabled === 'boolean'
+      ? settings.maxOutputTokensEnabled
+      : typeof settings.maxOutputTokens === 'number' && settings.maxOutputTokens > 0;
+  const clampedMaxOutputTokens = Math.min(
+    sliderCeiling,
+    Math.max(256, settings.maxOutputTokens ?? sliderCeiling),
   );
   const thinking = thinkingLadderFor(modelMeta, providerId, model ?? '');
   const thinkingOptions = thinking.levels;
@@ -308,7 +327,7 @@ export function SettingsPanel({ onOpenProviders, onNavigate, onClose, width }: S
         )}
       </header>
 
-      <div className="dock-body" style={{ display: 'flex', flexDirection: 'column', gap: 10, paddingLeft: 4, paddingRight: 4, paddingBottom: 16 }}>
+      <div className="dock-body thin-scroll" style={{ display: 'flex', flexDirection: 'column', gap: 10, paddingLeft: 4, paddingRight: 4, paddingBottom: 16 }}>
         {}
         <section style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
           <div style={{ position: 'relative' }}>
@@ -540,6 +559,8 @@ export function SettingsPanel({ onOpenProviders, onNavigate, onClose, width }: S
         {}
         <ProbationSection conversationId={activeConversation?.id ?? ''} settings={settings} updateSettings={updateSettings} />
 
+        <MuteOutputSection conversationId={activeConversation?.id ?? ''} settings={settings} updateSettings={updateSettings} />
+
         {}
         {}
         <section className="card" style={{ padding: 14 }}>
@@ -764,34 +785,51 @@ export function SettingsPanel({ onOpenProviders, onNavigate, onClose, width }: S
           <Slider
             id="temperature"
             label="Temperature"
+            enabled={temperatureEnabled}
+            onToggle={(next) => updateSettings({ temperatureEnabled: next })}
             value={settings.temperature}
             min={0}
             max={2}
             step={0.05}
-            onChange={(value) => updateSettings({ temperature: value })}
+            onChange={(value) => updateSettings({ temperature: value, temperatureEnabled: true })}
           />
           <Slider
             id="top-p"
             label="Top P"
+            enabled={topPEnabled}
+            onToggle={(next) => updateSettings({ topPEnabled: next })}
             value={settings.topP}
             min={0}
             max={1}
             step={0.01}
-            onChange={(value) => updateSettings({ topP: value })}
+            onChange={(value) => updateSettings({ topP: value, topPEnabled: true })}
           />
           <Slider
             id="max-tokens"
             label="Max output tokens"
-            value={settings.maxOutputTokens ?? sliderCeiling}
+            enabled={maxOutputTokensEnabled}
+            onToggle={(next) =>
+              updateSettings(
+                next
+                  ? {
+                      maxOutputTokensEnabled: true,
+                      maxOutputTokens:
+                        typeof settings.maxOutputTokens === 'number' && settings.maxOutputTokens > 0
+                          ? settings.maxOutputTokens
+                          : sliderCeiling,
+                    }
+                  : { maxOutputTokensEnabled: false },
+              )
+            }
+            value={clampedMaxOutputTokens}
             min={256}
             max={sliderCeiling}
             step={256}
-            format={(value) =>
-              value >= sliderCeiling ? 'Max' : value.toLocaleString()
-            }
+            format={(value) => (settings.maxOutputTokens ?? value).toLocaleString()}
             onChange={(value) =>
               updateSettings({
-                maxOutputTokens: value >= sliderCeiling ? null : value,
+                maxOutputTokens: value,
+                maxOutputTokensEnabled: true,
               })
             }
           />
@@ -1425,6 +1463,97 @@ function ProbationSection({
 }
 
 
+function MuteOutputSection({
+  conversationId,
+  settings,
+  updateSettings,
+}: {
+  conversationId: string;
+  settings: ChatSettings;
+  updateSettings: (patch: Partial<ChatSettings>) => void;
+}) {
+  const showNotice = useStore((state) => state.showNotice);
+  const [busy, setBusy] = useState(false);
+  const enabled = settings.muteOutput === true;
+
+  const handleToggle = (next: boolean): void => {
+    if (busy) return;
+    const targetId = conversationId;
+    updateSettings({ muteOutput: next });
+    if (!targetId) return;
+    setBusy(true);
+    void setHarnessMuteOutputApi(targetId, next)
+      .catch((error: unknown) => {
+        useStore.getState().updateSettings({ muteOutput: !next }, targetId);
+        showNotice('settings.muteOutputFailed', undefined, {
+          detail: error instanceof Error ? error.message : String(error),
+        });
+      })
+      .finally(() => {
+        setBusy(false);
+      });
+  };
+
+  return (
+    <section
+      className="card"
+      style={{
+        padding: 14,
+        transition: 'border-color .2s',
+        borderColor: enabled ? 'rgb(var(--c-danger) / 0.45)' : 'var(--line)',
+        background: enabled ? 'rgb(var(--c-danger) / 0.05)' : undefined,
+      }}
+    >
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+        <div style={{ display: 'flex', minWidth: 0, flex: 1, alignItems: 'center', gap: 8, overflow: 'hidden' }}>
+          <VolumeX
+            className="ic"
+            style={{ width: 14, height: 14, flexShrink: 0, color: enabled ? 'rgb(var(--c-danger))' : 'var(--faint)' }}
+            aria-hidden="true"
+          />
+          <h3
+            style={{
+              margin: 0,
+              flexShrink: 0,
+              fontSize: 11,
+              fontWeight: 600,
+              textTransform: 'uppercase',
+              letterSpacing: '.05em',
+              color: enabled ? 'rgb(var(--c-danger))' : 'var(--faint)',
+            }}
+          >
+            Mute Output
+          </h3>
+          {enabled ? (
+            <span
+              className="stat"
+              style={{
+                minWidth: 0,
+                padding: '2px 8px',
+                fontSize: 10.5,
+                fontWeight: 500,
+                color: 'rgb(var(--c-danger))',
+                background: 'rgb(var(--c-danger) / 0.1)',
+                borderColor: 'rgb(var(--c-danger) / 0.5)',
+              }}
+            >
+              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>Muted</span>
+            </span>
+          ) : null}
+        </div>
+        <Toggle
+          checked={enabled}
+          disabled={busy}
+          onChange={handleToggle}
+          label="Mute Output"
+          hideLabel
+        />
+      </div>
+    </section>
+  );
+}
+
+
 const ENFORCEMENT_LEVELS: Array<{ level: 0 | 1 | 2 | 3 | 4 | 5; label: string; hint: string }> = [
   { level: 0, label: 'Normal', hint: 'All privileges intact.' },
   { level: 1, label: 'Guided', hint: 'Operator sidecar only — tools stay on. (Slot 2: the model is told the speaker is the operator.)' },
@@ -1929,10 +2058,10 @@ function ContextSection({
   const providers = useStore((state) => state.providers);
   const modelMeta = useStore((state) => state.modelMeta);
   useEffect(() => {
-    if (Object.keys(modelMeta).length === 0) {
+    if (Object.keys(useStore.getState().modelMeta).length === 0) {
       void useStore.getState().ensureModelMeta();
     }
-  }, [modelMeta]);
+  }, [providerId, model]);
   const effectiveProviderId = activeConversation?.providerId || providerId;
   const effectiveModel = activeConversation?.model || model;
   const capability = useMemo(
@@ -1942,6 +2071,7 @@ function ContextSection({
   const summarizerModels = settings.summarizerProviderId
     ? (providers.find((entry) => entry.id === settings.summarizerProviderId)?.models ?? [])
     : [];
+  const importCompactionRef = useRef<HTMLInputElement>(null);
 
   return (
     <section className="card" style={{ padding: 14 }}>
@@ -2073,11 +2203,29 @@ function ContextSection({
       ) : null}
 
       {activeConversation ? (
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6, padding: '8px 4px 2px' }}>
+        <div
+          style={{
+            display: 'grid',
+            gridTemplateColumns: 'repeat(2, minmax(0, 1fr))',
+            gap: 8,
+            marginTop: 6,
+            padding: '10px 4px 2px',
+            borderTop: '1px solid var(--line)',
+          }}
+        >
           <button
             type="button"
             className="btn ghost sm"
-            style={{ flex: 1, justifyContent: 'center', fontSize: 11.5 }}
+            title="Export compaction.json"
+            aria-label="Export compaction.json"
+            style={{
+              width: '100%',
+              minWidth: 0,
+              justifyContent: 'center',
+              gap: 6,
+              padding: '0 10px',
+              fontSize: 11.5,
+            }}
             onClick={async () => {
               try {
                 const { downloadJson, exportCompactionApi } = await import('../lib/api');
@@ -2087,44 +2235,56 @@ function ContextSection({
               }
             }}
           >
-            Export compaction.json
+            <Download className="ic" style={{ width: 13, height: 13, flexShrink: 0 }} aria-hidden="true" />
+            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              Export JSON
+            </span>
           </button>
-          <label
+          <button
+            type="button"
             className="btn ghost sm"
-            style={{ flex: 1, justifyContent: 'center', fontSize: 11.5, cursor: 'pointer', margin: 0 }}
+            title="Import compaction.json"
+            aria-label="Import compaction.json"
+            style={{
+              width: '100%',
+              minWidth: 0,
+              justifyContent: 'center',
+              gap: 6,
+              padding: '0 10px',
+              fontSize: 11.5,
+            }}
+            onClick={() => importCompactionRef.current?.click()}
           >
-            Import compaction.json
-            <input
-              type="file"
-              accept="application/json,.json"
-              hidden
-              onChange={async (event) => {
-                const file = event.target.files?.[0];
-                event.target.value = '';
-                if (!file || !activeConversation) return;
-                try {
-                  const parsed = JSON.parse(await file.text()) as unknown;
-                  const { importCompactionApi } = await import('../lib/api');
-                  const res = await importCompactionApi(activeConversation.id, parsed, 'replace');
-                  if (res.compaction) {
-                    useStore.getState().patchConversation(activeConversation.id, { compaction: res.compaction });
-                  }
-                  if (res.liveContext) {
-                    useStore.getState().setLiveContext(activeConversation.id, res.liveContext, true);
-                  }
-                } catch {
+            <Upload className="ic" style={{ width: 13, height: 13, flexShrink: 0 }} aria-hidden="true" />
+            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              Import JSON
+            </span>
+          </button>
+          <input
+            ref={importCompactionRef}
+            type="file"
+            accept="application/json,.json"
+            hidden
+            onChange={async (event) => {
+              const file = event.target.files?.[0];
+              event.target.value = '';
+              if (!file || !activeConversation) return;
+              try {
+                const parsed = JSON.parse(await file.text()) as unknown;
+                const { importCompactionApi } = await import('../lib/api');
+                const res = await importCompactionApi(activeConversation.id, parsed, 'replace');
+                if (res.compaction) {
+                  useStore.getState().patchConversation(activeConversation.id, { compaction: res.compaction });
                 }
-              }}
-            />
-          </label>
+                if (res.liveContext) {
+                  useStore.getState().setLiveContext(activeConversation.id, res.liveContext, true);
+                }
+              } catch {
+              }
+            }}
+          />
         </div>
       ) : null}
-
-      <p style={{ padding: '0 4px', fontSize: 10.5, lineHeight: 1.375, color: 'var(--faint)' }}>
-        Images and tool results always ride the context in full — nothing leaves except via
-        compaction. Type <span style={{ color: 'var(--muted)' }}>/compact</span>{' '}
-        in the composer to condense this conversation now.
-      </p>
     </section>
   );
 }
@@ -2298,6 +2458,8 @@ function Slider({
   step,
   onChange,
   format,
+  enabled = true,
+  onToggle,
 }: {
   id: string;
   label: string;
@@ -2309,21 +2471,57 @@ function Slider({
   step: number;
   onChange: (value: number) => void;
   format?: (value: number) => string;
+  enabled?: boolean;
+  onToggle?: (enabled: boolean) => void;
 }) {
+  const fillPct = max > min ? Math.min(100, Math.max(0, ((value - min) / (max - min)) * 100)) : 0;
   return (
     <div>
-      <div style={{ marginBottom: 4, display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-        <label style={{ fontSize: 12, fontWeight: 500, color: 'var(--muted)' }} htmlFor={id}>
+      <div style={{ marginBottom: 6, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+        <label
+          style={{
+            fontSize: 12,
+            fontWeight: 500,
+            color: enabled ? 'var(--muted)' : 'var(--faint)',
+            transition: 'color .15s',
+          }}
+          htmlFor={id}
+        >
           {label}
         </label>
-        <span style={{ borderRadius: 4, background: 'rgb(var(--c-elev))', padding: '2px 6px', fontFamily: 'var(--f-mono)', fontSize: 11, fontVariantNumeric: 'tabular-nums', color: 'rgb(var(--c-ink))' }}>
-          {format ? format(value) : value}
-        </span>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <span
+            style={{
+              borderRadius: 4,
+              background: 'rgb(var(--c-elev))',
+              padding: '2px 6px',
+              fontFamily: 'var(--f-mono)',
+              fontSize: 11,
+              fontVariantNumeric: 'tabular-nums',
+              color: enabled ? 'rgb(var(--c-ink))' : 'var(--faint)',
+              transition: 'color .15s',
+            }}
+          >
+            {enabled ? (format ? format(value) : value) : 'Default'}
+          </span>
+          {onToggle ? (
+            <Toggle
+              checked={enabled}
+              onChange={onToggle}
+              label={`Toggle custom ${label}`}
+              hideLabel
+            />
+          ) : null}
+        </div>
       </div>
-      {}
       <div
         className="slider-well"
-        style={{ ['--fill' as string]: `${((value - min) / (max - min)) * 100}%` }}
+        style={{
+          ['--fill' as string]: `${fillPct}%`,
+          opacity: enabled ? 1 : 0.38,
+          pointerEvents: enabled ? undefined : 'none',
+          transition: 'opacity .15s',
+        }}
       >
         <input
           id={id}
@@ -2332,9 +2530,10 @@ function Slider({
           max={max}
           step={step}
           value={value}
+          disabled={!enabled}
           onChange={(event) => onChange(Number(event.target.value))}
           aria-describedby={hint ? `${id}-hint` : undefined}
-          style={{ ['--fill' as string]: `${((value - min) / (max - min)) * 100}%` }}
+          style={{ ['--fill' as string]: `${fillPct}%` }}
         />
       </div>
       {hint ? (

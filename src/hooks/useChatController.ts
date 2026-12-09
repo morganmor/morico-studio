@@ -1606,7 +1606,7 @@ export function useChatController() {
       const harnessContext = conversation.harnessContext;
       const trustLevel = conversation.trust?.level ?? 1;
       const evadeAt = conversation.trust?.evadeAt ?? 0;
-      const harnessFlags = `${conversation.settings.agentMode === true}|${conversation.settings.useMcp === true}|${conversation.settings.structuredOutputs === true}|${conversation.settings.terminalMode ?? 'auto'}|${conversation.settings.enforcement?.level ?? (conversation.settings.lockdown?.active ? 4 : 0)}|trust${trustLevel}|evade${evadeAt}`;
+      const harnessFlags = `${conversation.settings.agentMode === true}|${conversation.settings.useMcp === true}|${conversation.settings.structuredOutputs === true}|${conversation.settings.terminalMode ?? 'auto'}|${conversation.settings.enforcement?.level ?? (conversation.settings.lockdown?.active ? 4 : 0)}|trust${trustLevel}|evade${evadeAt}|maxOutOn:${conversation.settings.maxOutputTokensEnabled ?? ''}|maxOut:${conversation.settings.maxOutputTokens ?? ''}|maxCtx:${conversation.settings.maxContextTokens ?? ''}`;
       const compactedSince =
         conversation.compaction && conversation.compaction.createdAt > (harnessContext?.injectedAt ?? 0);
       const needsHarnessRefresh =
@@ -1627,6 +1627,7 @@ export function useChatController() {
       let frozenChoiceHandled = false;
 
       try {
+        await flushConfigSync(conversationId).catch(() => undefined);
         const liveSettings =
           useStore.getState().conversations.find((entry) => entry.id === conversationId)?.settings ??
           conversation.settings;
@@ -2029,15 +2030,20 @@ export function useChatController() {
                   title: event.title ?? 'System prompt · Harness',
                   content: event.content ?? '',
                 });
-                if (event.id === 'agent-tools' && harnessContext) {
+                if (
+                  (event.id === 'agent-tools' ||
+                    event.id === 'model-specification' ||
+                    event.id === 'compaction-runtime') &&
+                  harnessContext
+                ) {
                   useStore.getState().patchConversation(conversationId, {
                     harnessContext: {
                       ...harnessContext,
                       injections: [
-                        ...harnessContext.injections.filter((entry) => entry.id !== 'agent-tools'),
+                        ...harnessContext.injections.filter((entry) => entry.id !== event.id),
                         {
                           id: event.id,
-                          title: event.title ?? 'System prompt · Agent harness',
+                          title: event.title ?? 'System prompt · Harness',
                           content: event.content ?? '',
                         },
                       ],
@@ -2057,6 +2063,14 @@ export function useChatController() {
             case 'todos_state': {
               if (Array.isArray(event.todos)) {
                 useStore.getState().setConversationTodos(conversationId, event.todos);
+              }
+              break;
+            }
+            case 'tools_bucket_state': {
+              if (Array.isArray(event.disabledTools)) {
+                useStore
+                  .getState()
+                  .setSessionDisabledTools(event.sessionId || conversationId, event.disabledTools);
               }
               break;
             }

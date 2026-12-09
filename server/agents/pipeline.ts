@@ -10,6 +10,8 @@ import { markTouched } from './diagnostics-ledger.js';
 import * as ts from 'typescript';
 import { getActiveWorkspace } from './workspace.js';
 import { planGateDenial } from './plan-mode.js';
+import { describeToolMutation, evaluateForceTodoLock } from './mutationTools.js';
+import { listActiveForcedTodos } from '../todos/store.js';
 import {
   diagnosticSignature, ledgerFiles, recordFileDiagnostics, type UnresolvedDiagnostic,
 } from './diagnostics-ledger.js';
@@ -322,25 +324,23 @@ function checkSchema(call: PipelineCall, schema: Record<string, unknown>): strin
 const UI_FILE_RE = /\.(css|tsx|jsx)$/i;
 
 
+const GATE_TRACKED_TOOLS = new Set([
+  'edit_file',
+  'write',
+  'overwrite',
+  'multi_edit',
+  'edit_lines',
+  'edit_between',
+  'insert_at_line',
+  'apply_patch',
+]);
+
 function collectGateFiles(call: PipelineCall): string[] | null {
-  if (
-    call.name === 'edit_file' || call.name === 'write' || call.name === 'overwrite' ||
-    call.name === 'multi_edit' ||
-    call.name === 'edit_lines' || call.name === 'edit_between' || call.name === 'insert_at_line'
-  ) {
-    const p = typeof call.args.path === 'string' ? call.args.path.trim().replace(/\\/g, '/') : '';
-    return p ? [p] : null;
-  }
-  if (call.name === 'apply_patch') {
-    const patch = typeof call.args.patch === 'string' ? call.args.patch : '';
-    const files = new Set<string>();
-    for (const m of patch.matchAll(/^[-+]{3} [ab]\/(.+)$/gm)) {
-      const f = m[1].trim().replace(/\\/g, '/');
-      if (f && f !== '/dev/null') files.add(f);
-    }
-    return [...files];
-  }
-  return null;
+  if (!GATE_TRACKED_TOOLS.has(call.name)) return null;
+  const ws = getActiveWorkspace(call.ctx.sessionId);
+  const targets = describeToolMutation(call.name, call.args, ws?.path ?? null).targets;
+  const files = targets.map((t) => t.relative).filter(Boolean);
+  return files.length > 0 ? files : null;
 }
 
 function gateUiFiles(call: PipelineCall): string[] | null {
@@ -465,6 +465,19 @@ const hooks: ToolHook[] = [
           );
         }
       }
+      return null;
+    },
+    postExecute() {
+    },
+  },
+  {
+    name: 'todoForceGuard',
+    async preExecute(call) {
+      const forced = listActiveForcedTodos(call.ctx.sessionId);
+      if (forced.length === 0) return null;
+      const ws = getActiveWorkspace(call.ctx.sessionId);
+      const denial = evaluateForceTodoLock(call.name, call.args, ws?.path ?? null, forced);
+      if (denial) return new ToolPipelineError(denial, 'todo_force_blocked');
       return null;
     },
     postExecute() {

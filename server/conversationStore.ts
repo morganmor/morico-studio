@@ -1,18 +1,33 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs';
 import path from 'node:path';
 
-import { allCoveredTurnIds, formatAllCheckpointsSummary, formatCumulativeSummary, stripReasoning, type PlanCompaction, type PlanCompactionCheckpoint, type PlanTurn } from '../shared/contextPlan.js';
+import {
+  allCoveredTurnIds,
+  formatAllCheckpointsSummary,
+  formatCumulativeSummary,
+  stripReasoning,
+  type PlanCompaction,
+  type PlanCompactionCheckpoint,
+  type PlanTurn,
+} from '../shared/contextPlan.js';
 import { atomicWriteJson, atomicWriteJsonAsync } from './atomicWrite.js';
 import {
   appendSegmentsToJsonTail,
   appendTurnToJsonTail,
   hydrateTurnTextFromSegments,
+  probeJsonTailCursorFromDisk,
   replaceLastTurnAtJsonTail,
   writeCanonicalConversationFile,
   type JsonTailCursor,
 } from './jsonTailStore.js';
 import { appDataDir, conversationDir, conversationIndexFile, conversationManifestFile } from './paths.js';
-import { migrateAttachmentDataUrls, stripAttachmentDataUrls, stripTurnPayloads, INLINE_DATA_URL_LIMIT, putBytes } from './attachmentStore.js';
+import {
+  migrateAttachmentDataUrls,
+  stripAttachmentDataUrls,
+  stripTurnPayloads,
+  INLINE_DATA_URL_LIMIT,
+  putBytes,
+} from './attachmentStore.js';
 import { listLiveStreams } from './streamRegistry.js';
 
 const INDEX_FILE = conversationIndexFile;
@@ -25,7 +40,7 @@ export const COMPACTION_FILENAME = 'compaction.json';
 
 export type StoredConversation = { id: string } & Record<string, unknown>;
 
-const MAX_RECORD_JSON = 500_000_000;
+const MAX_TURN_JSON_BYTES = 120_000_000;
 
 interface ManifestFile {
   version: 1;
@@ -55,6 +70,35 @@ const HEADER_KEYS = [
   'harnessContext',
 ] as const;
 
+export interface ConversationPersistenceError {
+  scope: string;
+  conversationId: string;
+  message: string;
+  at: number;
+}
+
+const recentPersistenceErrors: ConversationPersistenceError[] = [];
+const MAX_RECENT_ERRORS = 50;
+
+function reportPersistenceError(scope: string, conversationId: string, error: unknown): void {
+  const message = error instanceof Error ? error.message : String(error);
+  console.error(`[conversationStore:${scope}] (${conversationId || 'global'}): ${message}`);
+  recentPersistenceErrors.push({
+    scope,
+    conversationId,
+    message,
+    at: Date.now(),
+  });
+  if (recentPersistenceErrors.length > MAX_RECENT_ERRORS) {
+    recentPersistenceErrors.splice(0, recentPersistenceErrors.length - MAX_RECENT_ERRORS);
+  }
+}
+
+export function consumeConversationPersistenceErrors(): ConversationPersistenceError[] {
+  if (recentPersistenceErrors.length === 0) return [];
+  return recentPersistenceErrors.splice(0, recentPersistenceErrors.length);
+}
+
 function isStoredConversation(entry: unknown): entry is StoredConversation {
   return (
     typeof entry === 'object' &&
@@ -66,15 +110,60 @@ function isStoredConversation(entry: unknown): entry is StoredConversation {
   );
 }
 
-function extractHeaderPayload(record: StoredConversation): Record<string, unknown> {
-  const turns = Array.isArray(record.turns) ? record.turns : [];
+/**
+ * Deduplicate turn entries by `id`, keeping the LATEST / most complete occurrence
+ * at the first occurrence's slot so turn order is preserved without losing final
+ * turn text when an interrupted write left a stale partial turn earlier.
+ */
+function dedupeTurnsKeepLatest(turns: unknown[]): { turns: unknown[]; hadDuplicates: boolean } {
+  if (turns.length <= 1) return { turns, hadDuplicates: false };
+  const slotById = new Map<string, number>();
+  const out: unknown[] = [];
+  let hadDuplicates = false;
+  for (const turn of turns) {
+    const tid = typeof turn === 'object' && turn !== null ? (turn as { id?: unknown }).id : null;
+    if (typeof tid !== 'string' || tid.length === 0) {
+      out.push(turn);
+      continue;
+    }
+    const existingSlot = slotById.get(tid);
+    if (existingSlot !== undefined) {
+      hadDuplicates = true;
+      out[existingSlot] = turn;
+      continue;
+    }
+    slotById.set(tid, out.length);
+    out.push(turn);
+  }
+  return { turns: hadDuplicates ? out : turns, hadDuplicates };
+}
+
+function extractHeaderPayload(
+  record: Record<string, unknown> & { id: string },
+  fallbackTurnCount?: number,
+  fallbackPreview?: string,
+): Record<string, unknown> {
+  const hasTurns = Array.isArray(record.turns);
+  const turns = hasTurns ? (record.turns as unknown[]) : [];
   const header: Record<string, unknown> = {
     id: record.id,
     title: typeof record.title === 'string' ? record.title : 'Untitled',
     createdAt: typeof record.createdAt === 'number' ? record.createdAt : Date.now(),
     updatedAt: typeof record.updatedAt === 'number' ? record.updatedAt : Date.now(),
-    turnCount: turns.length,
-    preview: latestPreview(turns),
+    turnCount: hasTurns
+      ? turns.length
+      : typeof fallbackTurnCount === 'number'
+        ? fallbackTurnCount
+        : typeof record.turnCount === 'number'
+          ? record.turnCount
+          : 0,
+    preview: hasTurns
+      ? latestPreview(turns)
+      : typeof fallbackPreview === 'string'
+        ? fallbackPreview
+        : typeof record.preview === 'string'
+          ? record.preview
+          : '',
   };
   for (const key of HEADER_KEYS) {
     if (record[key] !== undefined) {
@@ -92,9 +181,26 @@ function extractPureContextPayload(record: StoredConversation): Record<string, u
   };
 }
 
+function readHeaderObjectFromFolder(folderPath: string): Record<string, unknown> | null {
+  const headerFile = path.join(folderPath, CHAT_HEADER_FILENAME);
+  if (!existsSync(headerFile)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(headerFile, 'utf8')) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+    return null;
+  } catch (error) {
+    reportPersistenceError('read-header', path.basename(folderPath), error);
+    return null;
+  }
+}
+
 function readConversationFromFolder(folderPath: string): {
   record: StoredConversation;
   needsSeparationMigration: boolean;
+  hadDuplicateTurns: boolean;
+  shedAttachmentBytes: number;
 } | null {
   const dataFile = path.join(folderPath, CHAT_DATA_FILENAME);
   if (!existsSync(dataFile)) return null;
@@ -112,19 +218,16 @@ function readConversationFromFolder(folderPath: string): {
   delete record.goals;
   delete record.todos;
 
-  const headerFile = path.join(folderPath, CHAT_HEADER_FILENAME);
-  const hasHeaderFile = existsSync(headerFile);
-  if (hasHeaderFile) {
-    try {
-      const parsedHeader = JSON.parse(readFileSync(headerFile, 'utf8')) as Record<string, unknown>;
-      if (parsedHeader && typeof parsedHeader === 'object') {
-        for (const key of HEADER_KEYS) {
-          if (parsedHeader[key] !== undefined) {
-            record[key] = parsedHeader[key];
-          }
-        }
+  const deduped = dedupeTurnsKeepLatest(record.turns as unknown[]);
+  record.turns = deduped.turns;
+
+  const parsedHeader = readHeaderObjectFromFolder(folderPath);
+  const hasHeaderFile = parsedHeader !== null;
+  if (parsedHeader) {
+    for (const key of HEADER_KEYS) {
+      if (parsedHeader[key] !== undefined) {
+        record[key] = parsedHeader[key];
       }
-    } catch {
     }
   }
 
@@ -135,15 +238,18 @@ function readConversationFromFolder(folderPath: string): {
       if (parsedCompaction && typeof parsedCompaction === 'object') {
         record.compaction = parsedCompaction;
       }
-    } catch {
+    } catch (error) {
+      reportPersistenceError('read-compaction', record.id, error);
     }
   }
 
-  migrateAttachmentDataUrls(record.id, record);
+  const shedAttachmentBytes = migrateAttachmentDataUrls(record.id, record);
   hydrateTurnTextFromSegments(record);
   return {
     record,
     needsSeparationMigration: !hasHeaderFile || hadEmbeddedHeaderOrCompaction,
+    hadDuplicateTurns: deduped.hadDuplicates,
+    shedAttachmentBytes,
   };
 }
 
@@ -159,6 +265,7 @@ function emptyManifest(): ManifestFile {
 }
 
 function readManifest(): ManifestFile {
+  if (!existsSync(MANIFEST_FILE)) return emptyManifest();
   try {
     const parsed = JSON.parse(readFileSync(MANIFEST_FILE, 'utf8')) as Partial<ManifestFile>;
     if (parsed && typeof parsed === 'object') {
@@ -174,68 +281,74 @@ function readManifest(): ManifestFile {
             : {},
       };
     }
-  } catch {
+  } catch (error) {
+    reportPersistenceError('read-manifest', 'manifest.json', error);
   }
   return emptyManifest();
 }
 
-function readSummaryFromFolder(folderPath: string): ConversationSummary | null {
-  const headerFile = path.join(folderPath, CHAT_HEADER_FILENAME);
-  if (!existsSync(headerFile)) return null;
-  try {
-    const parsedHeader = JSON.parse(readFileSync(headerFile, 'utf8')) as Record<string, unknown>;
-    if (!parsedHeader || typeof parsedHeader !== 'object' || typeof parsedHeader.id !== 'string' || !parsedHeader.id) {
-      return null;
-    }
-    let compaction: unknown = undefined;
-    const compactionFile = path.join(folderPath, COMPACTION_FILENAME);
-    if (existsSync(compactionFile)) {
-      try {
-        const parsedCompaction = JSON.parse(readFileSync(compactionFile, 'utf8')) as unknown;
-        if (parsedCompaction && typeof parsedCompaction === 'object') {
-          compaction = parsedCompaction;
-        }
-      } catch {
-      }
-    }
-    return {
-      id: parsedHeader.id,
-      title: typeof parsedHeader.title === 'string' ? parsedHeader.title : 'Untitled',
-      createdAt: typeof parsedHeader.createdAt === 'number' ? parsedHeader.createdAt : 0,
-      updatedAt: typeof parsedHeader.updatedAt === 'number' ? parsedHeader.updatedAt : 0,
-      providerId: typeof parsedHeader.providerId === 'string' ? parsedHeader.providerId : undefined,
-      model: typeof parsedHeader.model === 'string' ? parsedHeader.model : undefined,
-      workspaceId: typeof parsedHeader.workspaceId === 'string' ? parsedHeader.workspaceId : undefined,
-      councilId: typeof parsedHeader.councilId === 'string' ? parsedHeader.councilId : undefined,
-      councilRole:
-        parsedHeader.councilRole === 'sub'
-          ? 'sub'
-          : parsedHeader.councilRole === 'main'
-            ? 'main'
-            : undefined,
-      councilAgentId: typeof parsedHeader.councilAgentId === 'string' ? parsedHeader.councilAgentId : undefined,
-      rev: typeof parsedHeader.rev === 'number' && Number.isFinite(parsedHeader.rev) ? parsedHeader.rev : undefined,
-      turnCount: typeof parsedHeader.turnCount === 'number' && Number.isFinite(parsedHeader.turnCount) ? parsedHeader.turnCount : 0,
-      preview: typeof parsedHeader.preview === 'string' ? parsedHeader.preview : '',
-      ...(parsedHeader.settings && typeof parsedHeader.settings === 'object'
-        ? { settings: parsedHeader.settings as Record<string, unknown> }
-        : {}),
-      ...(compaction !== undefined ? { compaction } : {}),
-      ...(parsedHeader.liveContext !== undefined ? { liveContext: parsedHeader.liveContext } : {}),
-    };
-  } catch {
+function summaryFromHeaderRecord(
+  parsedHeader: Record<string, unknown>,
+  compaction?: unknown,
+): ConversationSummary | null {
+  if (typeof parsedHeader.id !== 'string' || !parsedHeader.id) {
     return null;
   }
+  return {
+    id: parsedHeader.id,
+    title: typeof parsedHeader.title === 'string' ? parsedHeader.title : 'Untitled',
+    createdAt: typeof parsedHeader.createdAt === 'number' ? parsedHeader.createdAt : 0,
+    updatedAt: typeof parsedHeader.updatedAt === 'number' ? parsedHeader.updatedAt : 0,
+    providerId: typeof parsedHeader.providerId === 'string' ? parsedHeader.providerId : undefined,
+    model: typeof parsedHeader.model === 'string' ? parsedHeader.model : undefined,
+    workspaceId: typeof parsedHeader.workspaceId === 'string' ? parsedHeader.workspaceId : undefined,
+    councilId: typeof parsedHeader.councilId === 'string' ? parsedHeader.councilId : undefined,
+    councilRole:
+      parsedHeader.councilRole === 'sub'
+        ? 'sub'
+        : parsedHeader.councilRole === 'main'
+          ? 'main'
+          : undefined,
+    councilAgentId: typeof parsedHeader.councilAgentId === 'string' ? parsedHeader.councilAgentId : undefined,
+    rev: typeof parsedHeader.rev === 'number' && Number.isFinite(parsedHeader.rev) ? parsedHeader.rev : undefined,
+    turnCount: typeof parsedHeader.turnCount === 'number' && Number.isFinite(parsedHeader.turnCount) ? parsedHeader.turnCount : 0,
+    preview: typeof parsedHeader.preview === 'string' ? parsedHeader.preview : '',
+    ...(parsedHeader.settings && typeof parsedHeader.settings === 'object'
+      ? { settings: parsedHeader.settings as Record<string, unknown> }
+      : {}),
+    ...(compaction !== undefined ? { compaction } : {}),
+    ...(parsedHeader.liveContext !== undefined ? { liveContext: parsedHeader.liveContext } : {}),
+  };
+}
+
+function readSummaryFromFolder(folderPath: string): ConversationSummary | null {
+  const parsedHeader = readHeaderObjectFromFolder(folderPath);
+  if (!parsedHeader) return null;
+  let compaction: unknown = undefined;
+  const compactionFile = path.join(folderPath, COMPACTION_FILENAME);
+  if (existsSync(compactionFile)) {
+    try {
+      const parsedCompaction = JSON.parse(readFileSync(compactionFile, 'utf8')) as unknown;
+      if (parsedCompaction && typeof parsedCompaction === 'object') {
+        compaction = parsedCompaction;
+      }
+    } catch (error) {
+      reportPersistenceError('read-summary-compaction', path.basename(folderPath), error);
+    }
+  }
+  return summaryFromHeaderRecord(parsedHeader, compaction);
 }
 
 function adoptOrphanFolders(active: ManifestFile, summaries: Map<string, ConversationSummary>): void {
+  if (!existsSync(conversationDir)) return;
   const claimed = new Set(Object.values(active.folders));
   let entries: string[] = [];
   try {
     entries = readdirSync(conversationDir, { withFileTypes: true })
       .filter((entry) => entry.isDirectory() && CHAT_DIR_RE.test(entry.name))
       .map((entry) => entry.name);
-  } catch {
+  } catch (error) {
+    reportPersistenceError('adopt-orphan-scan', 'conversationDir', error);
     return;
   }
   for (const folder of entries) {
@@ -259,7 +372,8 @@ function adoptOrphanFolders(active: ManifestFile, summaries: Map<string, Convers
       active.folders[record.id] = folder;
       active.order.push(record.id);
       summaries.set(record.id, summarizeConversation(record));
-    } catch {
+    } catch (error) {
+      reportPersistenceError('adopt-orphan-folder', folder, error);
     }
   }
   active.order.sort((a, b) => {
@@ -275,7 +389,8 @@ function migrateLegacyArchive(): void {
   try {
     const parsed: unknown = JSON.parse(readFileSync(LEGACY_ARCHIVE, 'utf8'));
     if (Array.isArray(parsed)) entries = parsed.filter(isStoredConversation);
-  } catch {
+  } catch (error) {
+    reportPersistenceError('migrate-legacy-archive', 'conversations.json', error);
     return;
   }
   const active = emptyManifest();
@@ -310,16 +425,19 @@ function migrateLegacyArchive(): void {
   atomicWriteJson(INDEX_FILE, ordered.map(summarizeConversation));
   try {
     renameSync(LEGACY_ARCHIVE, `${LEGACY_ARCHIVE}.migrated`);
-  } catch {
+  } catch (error) {
+    reportPersistenceError('rename-legacy-archive', 'conversations.json', error);
   }
 }
 
-const MAX_CACHED_CONVERSATIONS = 4;
-const MAX_CACHED_BYTES = 180 * 1024 * 1024;
+const MAX_CACHED_CONVERSATIONS = 6;
+const MAX_CACHED_BYTES = 600 * 1024 * 1024;
 
 let initialized = false;
-let cache: Map<string, StoredConversation> = new Map();
-let cacheBytes: Map<string, number> = new Map();
+const cache: Map<string, StoredConversation> = new Map();
+const cacheBytes: Map<string, number> = new Map();
+/** Staging map for header/compaction-only mutations when the full turn body is NOT loaded in `cache`. */
+const detachedHeaderRecords: Map<string, Record<string, unknown> & { id: string }> = new Map();
 let summaryCache: Map<string, ConversationSummary> = new Map();
 let manifest: ManifestFile | null = null;
 let writeChain: Promise<void> = Promise.resolve();
@@ -351,12 +469,12 @@ function isConversationPinned(id: string): boolean {
 }
 
 function evictConversationsIfNeeded(protectId?: string): void {
-  if (cache.size <= 1) return;
+  if (cache.size <= 2) return;
   let totalBytes = 0;
   for (const bytes of cacheBytes.values()) totalBytes += bytes;
   if (cache.size <= MAX_CACHED_CONVERSATIONS && totalBytes <= MAX_CACHED_BYTES) return;
   for (const id of [...cache.keys()]) {
-    if (cache.size <= 1) break;
+    if (cache.size <= 2) break;
     if (cache.size <= MAX_CACHED_CONVERSATIONS && totalBytes <= MAX_CACHED_BYTES) break;
     if (id === protectId || isConversationPinned(id)) continue;
     const rec = cache.get(id);
@@ -366,11 +484,13 @@ function evictConversationsIfNeeded(protectId?: string): void {
     totalBytes -= cacheBytes.get(id) ?? 0;
     cache.delete(id);
     cacheBytes.delete(id);
-    tailCursors.delete(id);
+    // Keep `tailCursors` intact across body cache evictions (120 bytes/entry) so
+    // subsequent tail writes never lose byte offsets.
   }
 }
 
 function putInCache(id: string, record: StoredConversation, estimatedBytes?: number): void {
+  detachedHeaderRecords.delete(id);
   if (cache.has(id)) {
     cache.delete(id);
   }
@@ -382,6 +502,33 @@ function putInCache(id: string, record: StoredConversation, estimatedBytes?: num
   }
   summaryCache.set(id, summarizeConversation(record));
   evictConversationsIfNeeded(id);
+}
+
+function getOrLoadHeaderRecord(id: string): (Record<string, unknown> & { id: string }) | null {
+  ensureInitialized();
+  const inCache = cache.get(id);
+  if (inCache) return inCache;
+  const staged = detachedHeaderRecords.get(id);
+  if (staged) return staged;
+  const folder = manifest?.folders[id];
+  if (!folder) return null;
+  const folderPath = path.join(conversationDir, folder);
+  const parsedHeader = readHeaderObjectFromFolder(folderPath);
+  if (!parsedHeader || typeof parsedHeader.id !== 'string') return null;
+  const rec: Record<string, unknown> & { id: string } = { ...parsedHeader, id: parsedHeader.id };
+  const compactionFile = path.join(folderPath, COMPACTION_FILENAME);
+  if (existsSync(compactionFile)) {
+    try {
+      const parsedCompaction = JSON.parse(readFileSync(compactionFile, 'utf8')) as unknown;
+      if (parsedCompaction && typeof parsedCompaction === 'object') {
+        rec.compaction = parsedCompaction;
+      }
+    } catch (error) {
+      reportPersistenceError('read-detached-compaction', id, error);
+    }
+  }
+  detachedHeaderRecords.set(id, rec);
+  return rec;
 }
 
 function ensureInitialized(): void {
@@ -415,14 +562,20 @@ function ensureInitialized(): void {
       if (loaded) {
         summaries.set(id, summarizeConversation(loaded.record));
         validOrder.push(id);
-        void atomicWriteJsonAsync(path.join(folderPath, CHAT_HEADER_FILENAME), extractHeaderPayload(loaded.record)).catch(() => undefined);
+        void atomicWriteJsonAsync(
+          path.join(folderPath, CHAT_HEADER_FILENAME),
+          extractHeaderPayload(loaded.record),
+        ).catch((err) => reportPersistenceError('init-header-backfill', id, err));
         if (loaded.record.compaction && typeof loaded.record.compaction === 'object') {
-          void atomicWriteJsonAsync(path.join(folderPath, COMPACTION_FILENAME), loaded.record.compaction, { pretty: true }).catch(() => undefined);
+          void atomicWriteJsonAsync(path.join(folderPath, COMPACTION_FILENAME), loaded.record.compaction, {
+            pretty: true,
+          }).catch((err) => reportPersistenceError('init-compaction-backfill', id, err));
         }
       } else {
         delete active.folders[id];
       }
-    } catch {
+    } catch (error) {
+      reportPersistenceError('init-load-conversation', id, error);
       delete active.folders[id];
     }
   }
@@ -432,6 +585,101 @@ function ensureInitialized(): void {
   initialized = true;
   if (!existsSync(INDEX_FILE)) atomicWriteJson(INDEX_FILE, buildIndex());
   sweepTrash();
+}
+
+function scheduleTailDuplicateHealIfPossible(id: string, folderPath: string, dedupedTurns: unknown[]): void {
+  const filePath = path.join(folderPath, CHAT_DATA_FILENAME);
+  writeChain = writeChain
+    .then(async () => {
+      const probe = await probeJsonTailCursorFromDisk(filePath, id);
+      if (!probe.ok || probe.emptyTurns) return;
+      // Fast path: duplicate sits right at the last or second-to-last turn on disk (e.g. indices N-2 & N-1).
+      const turns = dedupedTurns as Array<Record<string, unknown>>;
+      if (turns.length === 0) return;
+      const tailTurn = turns[turns.length - 1]!;
+      const prevTurn = turns.length >= 2 ? turns[turns.length - 2]! : null;
+      if (probe.previousTurnId && probe.previousTurnId === probe.turnId && probe.previousTurnStartOffset >= 10) {
+        const res = await replaceLastTurnAtJsonTail(filePath, id, probe.previousTurnStartOffset, tailTurn);
+        if (res.ok) {
+          if (res.cursor) tailCursors.set(id, res.cursor);
+          bumpTailStat(id, 'tailAppends');
+          return;
+        }
+      }
+      // Also check 1 turn further back when a user turn sits right after two duplicate assistant turns.
+      if (prevTurn && probe.previousTurnId === prevTurn.id && probe.previousTurnStartOffset >= 10) {
+        const beforeLastProbe = await probePrefixDuplicateBeforeOffset(
+          filePath,
+          probe.previousTurnStartOffset,
+          String(prevTurn.id),
+        );
+        if (beforeLastProbe !== null && beforeLastProbe >= 10) {
+          const res = await replaceLastTurnAtJsonTail(filePath, id, beforeLastProbe, prevTurn, [tailTurn]);
+          if (res.ok) {
+            if (res.cursor) tailCursors.set(id, res.cursor);
+            bumpTailStat(id, 'tailAppends');
+            return;
+          }
+        }
+      }
+    })
+    .catch((err) => reportPersistenceError('heal-tail-duplicate', id, err));
+}
+
+async function probePrefixDuplicateBeforeOffset(
+  filePath: string,
+  turnStartOffset: number,
+  expectedTurnId: string,
+): Promise<number | null> {
+  const { open: openAsync } = await import('node:fs/promises');
+  let handle: Awaited<ReturnType<typeof openAsync>> | null = null;
+  try {
+    handle = await openAsync(filePath, 'r');
+    const lookLen = Math.min(turnStartOffset, 256 * 1024);
+    const start = turnStartOffset - lookLen;
+    const buf = Buffer.allocUnsafe(lookLen);
+    const { bytesRead } = await handle.read(buf, 0, lookLen, start);
+    let idx = bytesRead - 1;
+    while (idx >= 0 && (buf[idx] === 0x20 || buf[idx] === 0x0a || buf[idx] === 0x0d || buf[idx] === 0x09)) idx -= 1;
+    if (idx < 1 || buf[idx] !== 0x2c) return null; // must be `,`
+    idx -= 1;
+    while (idx >= 0 && (buf[idx] === 0x20 || buf[idx] === 0x0a || buf[idx] === 0x0d || buf[idx] === 0x09)) idx -= 1;
+    if (idx < 1 || buf[idx] !== 0x7d) return null;
+    const endIdx = idx;
+    let inStr = false;
+    let depth = 0;
+    for (let i = endIdx; i >= 0; i -= 1) {
+      const b = buf[i]!;
+      if (inStr) {
+        if (b !== 0x22) continue;
+        let sl = 0;
+        let s = i - 1;
+        while (s >= 0 && buf[s] === 0x5c) {
+          sl += 1;
+          s -= 1;
+        }
+        if ((sl & 1) === 0) inStr = false;
+        continue;
+      }
+      if (b === 0x22) inStr = true;
+      else if (b === 0x7d) depth += 1;
+      else if (b === 0x7b) {
+        depth -= 1;
+        if (depth === 0) {
+          const obj = JSON.parse(buf.subarray(i, endIdx + 1).toString('utf8')) as { id?: unknown };
+          if (obj && typeof obj === 'object' && obj.id === expectedTurnId) {
+            return start + i;
+          }
+          return null;
+        }
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    if (handle) await handle.close();
+  }
 }
 
 function getOrLoadConversation(id: string): StoredConversation | null {
@@ -448,19 +696,43 @@ function getOrLoadConversation(id: string): StoredConversation | null {
   try {
     const loaded = readConversationFromFolder(folderPath);
     if (!loaded) return null;
+    const stagedHeader = detachedHeaderRecords.get(id);
+    if (stagedHeader) {
+      for (const key of HEADER_KEYS) {
+        if (stagedHeader[key] !== undefined) {
+          loaded.record[key] = stagedHeader[key];
+        }
+      }
+      if ('compaction' in stagedHeader) {
+        if (stagedHeader.compaction === undefined) delete loaded.record.compaction;
+        else loaded.record.compaction = stagedHeader.compaction;
+      }
+    }
     const bytes = estimateFileBytes(folder);
     putInCache(id, loaded.record, bytes);
     if (
       !existsSync(path.join(folderPath, CHAT_HEADER_FILENAME)) ||
+      loaded.hadDuplicateTurns ||
       (loaded.record.compaction && !existsSync(path.join(folderPath, COMPACTION_FILENAME)))
     ) {
-      void atomicWriteJsonAsync(path.join(folderPath, CHAT_HEADER_FILENAME), extractHeaderPayload(loaded.record)).catch(() => undefined);
+      void atomicWriteJsonAsync(
+        path.join(folderPath, CHAT_HEADER_FILENAME),
+        extractHeaderPayload(loaded.record),
+      ).catch((err) => reportPersistenceError('load-header-sync', id, err));
       if (loaded.record.compaction && typeof loaded.record.compaction === 'object') {
-        void atomicWriteJsonAsync(path.join(folderPath, COMPACTION_FILENAME), loaded.record.compaction, { pretty: true }).catch(() => undefined);
+        void atomicWriteJsonAsync(path.join(folderPath, COMPACTION_FILENAME), loaded.record.compaction, {
+          pretty: true,
+        }).catch((err) => reportPersistenceError('load-compaction-sync', id, err));
       }
     }
+    if (loaded.hadDuplicateTurns) {
+      scheduleTailDuplicateHealIfPossible(id, folderPath, loaded.record.turns as unknown[]);
+    } else if (loaded.shedAttachmentBytes > 0) {
+      scheduleFlush(new Set([id]), []);
+    }
     return loaded.record;
-  } catch {
+  } catch (error) {
+    reportPersistenceError('load-conversation', id, error);
     return null;
   }
 }
@@ -630,6 +902,30 @@ export interface ConversationConfigPatch {
   initialConversation?: StoredConversation;
 }
 
+export interface ConversationMetaPatch {
+  id: string;
+  title?: string;
+  updatedAt?: number;
+  rev?: number;
+  providerId?: string;
+  model?: string;
+  workspaceId?: string | null;
+  categoryId?: string | null;
+  pinned?: boolean;
+  councilId?: string;
+  councilRole?: 'main' | 'sub';
+  councilAgentId?: string;
+  settings?: Record<string, unknown>;
+  trust?: unknown;
+  hasTrust?: boolean;
+  compaction?: unknown;
+  hasCompaction?: boolean;
+  liveContext?: unknown;
+  hasLiveContext?: boolean;
+  harnessContext?: unknown;
+  hasHarnessContext?: boolean;
+}
+
 export function patchConversationConfig(
   id: string,
   patch: ConversationConfigPatch,
@@ -724,13 +1020,111 @@ export function patchConversationConfig(
     patch.providerId !== undefined ||
     patch.model !== undefined ||
     patch.liveContext !== undefined;
-  // Compaction toggle writes ONLY compaction.json (pretty) without triggering scheduleHeaderFlush.
   if (patch.hasCompaction && !headerChanged) {
     scheduleCompactionFlush(id);
   } else {
     scheduleHeaderFlush(id, { includeCompaction: Boolean(patch.hasCompaction) });
   }
   return next;
+}
+
+/**
+ * Apply header/compaction-only delta patches from `/api/conversations/sync`
+ * WITHOUT reading, parsing, or rewriting `chat-data.json`.
+ */
+export function applyConversationMetaPatches(patches: unknown[]): void {
+  ensureInitialized();
+  for (const raw of patches) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+    const patch = raw as Partial<ConversationMetaPatch>;
+    if (typeof patch.id !== 'string' || !patch.id || patch.id.length > 96) continue;
+    const target = getOrLoadHeaderRecord(patch.id);
+    if (!target) continue;
+
+    const existingAt = typeof target.updatedAt === 'number' ? target.updatedAt : 0;
+    const existingRev = typeof target.rev === 'number' && Number.isFinite(target.rev) ? target.rev : 0;
+    const incomingAt = typeof patch.updatedAt === 'number' ? patch.updatedAt : null;
+    const incomingRev = typeof patch.rev === 'number' && Number.isFinite(patch.rev) ? patch.rev : null;
+
+    // Reject stale metadata overwrites if server already holds a strictly newer revision/timestamp,
+    // while still merging newer liveContext telemetry.
+    const isStale =
+      (incomingAt !== null && incomingAt < existingAt) ||
+      (incomingAt === existingAt && incomingRev !== null && incomingRev < existingRev);
+    if (isStale) {
+      if (patch.hasLiveContext && patch.liveContext) {
+        const chosen = chooseNewerLiveContext(patch.liveContext, target.liveContext);
+        if (chosen !== target.liveContext) {
+          target.liveContext = chosen;
+          updateSummaryFromHeaderOrCache(patch.id, target);
+          scheduleHeaderFlush(patch.id);
+        }
+      }
+      continue;
+    }
+
+    if (typeof patch.title === 'string') target.title = patch.title;
+    if (incomingAt !== null) target.updatedAt = Math.max(existingAt, incomingAt);
+    if (incomingRev !== null) target.rev = Math.max(existingRev, incomingRev);
+    if (typeof patch.providerId === 'string') target.providerId = patch.providerId;
+    if (typeof patch.model === 'string') target.model = patch.model;
+    if (patch.workspaceId !== undefined) {
+      if (patch.workspaceId === null) delete target.workspaceId;
+      else target.workspaceId = patch.workspaceId;
+    }
+    if (patch.categoryId !== undefined) {
+      if (patch.categoryId === null) delete target.categoryId;
+      else target.categoryId = patch.categoryId;
+    }
+    if (typeof patch.pinned === 'boolean') target.pinned = patch.pinned;
+    if (typeof patch.councilId === 'string') target.councilId = patch.councilId;
+    if (patch.councilRole === 'main' || patch.councilRole === 'sub') target.councilRole = patch.councilRole;
+    if (typeof patch.councilAgentId === 'string') target.councilAgentId = patch.councilAgentId;
+    if (patch.settings && typeof patch.settings === 'object' && !Array.isArray(patch.settings)) {
+      const prevSettings =
+        typeof target.settings === 'object' && target.settings !== null
+          ? (target.settings as Record<string, unknown>)
+          : {};
+      target.settings = { ...prevSettings, ...patch.settings };
+    }
+    if (patch.hasTrust) {
+      if (patch.trust === null || patch.trust === undefined) delete target.trust;
+      else target.trust = patch.trust;
+    }
+    if (patch.hasLiveContext) {
+      if (patch.liveContext === null || patch.liveContext === undefined) {
+        delete target.liveContext;
+      } else {
+        target.liveContext = chooseNewerLiveContext(patch.liveContext, target.liveContext);
+      }
+    }
+    if (patch.hasHarnessContext) {
+      if (patch.harnessContext === null || patch.harnessContext === undefined) delete target.harnessContext;
+      else target.harnessContext = patch.harnessContext;
+    }
+    let includeCompaction = false;
+    if (patch.hasCompaction) {
+      includeCompaction = true;
+      if (patch.compaction === null || patch.compaction === undefined) delete target.compaction;
+      else target.compaction = patch.compaction;
+    }
+
+    updateSummaryFromHeaderOrCache(patch.id, target);
+    scheduleHeaderFlush(patch.id, { includeCompaction });
+  }
+}
+
+function updateSummaryFromHeaderOrCache(id: string, record: Record<string, unknown> & { id: string }): void {
+  if (Array.isArray(record.turns)) {
+    summaryCache.set(id, summarizeConversation(record as StoredConversation));
+    return;
+  }
+  const prevSummary = summaryCache.get(id);
+  const mergedHeader = extractHeaderPayload(record, prevSummary?.turnCount, prevSummary?.preview);
+  const nextSummary = summaryFromHeaderRecord(mergedHeader, record.compaction);
+  if (nextSummary) {
+    summaryCache.set(id, nextSummary);
+  }
 }
 
 export function exportConversationCompaction(id: string): {
@@ -771,7 +1165,7 @@ export function importConversationCompaction(
   const incomingCompactionRaw =
     raw.kind === 'moriko-compaction-export' && raw.compaction && typeof raw.compaction === 'object'
       ? (raw.compaction as Record<string, unknown>)
-      : ('summary' in raw || 'checkpoints' in raw)
+      : 'summary' in raw || 'checkpoints' in raw
         ? raw
         : null;
   if (!incomingCompactionRaw) return null;
@@ -939,10 +1333,10 @@ function mergeSyncedConversation(
 
 export function setStoredLiveContext(id: string, liveContext: unknown, flush = false): void {
   if (!id || liveContext === undefined) return;
-  const existing = getOrLoadConversation(id);
-  if (!existing) return;
-  existing.liveContext = chooseNewerLiveContext(liveContext, existing.liveContext);
-  summaryCache.set(id, summarizeConversation(existing));
+  const target = getOrLoadHeaderRecord(id);
+  if (!target) return;
+  target.liveContext = chooseNewerLiveContext(liveContext, target.liveContext);
+  updateSummaryFromHeaderOrCache(id, target);
   if (flush) scheduleHeaderFlush(id);
 }
 
@@ -952,19 +1346,19 @@ export function replaceStoredLiveContext(
   flush = true,
 ): Record<string, unknown> | undefined {
   if (!id) return undefined;
-  const existing = getOrLoadConversation(id);
-  if (!existing) return undefined;
+  const target = getOrLoadHeaderRecord(id);
+  if (!target) return undefined;
   if (!liveContext) {
-    delete existing.liveContext;
-    summaryCache.set(id, summarizeConversation(existing));
+    delete target.liveContext;
+    updateSummaryFromHeaderOrCache(id, target);
     if (flush) scheduleHeaderFlush(id);
     return undefined;
   }
-  const prevAt = liveContextMeta(existing.liveContext)?.at ?? 0;
+  const prevAt = liveContextMeta(target.liveContext)?.at ?? 0;
   const rawAt = typeof liveContext.at === 'number' && Number.isFinite(liveContext.at) ? liveContext.at : Date.now();
   const nextLive = { ...liveContext, at: Math.max(Date.now(), rawAt, prevAt + 1) };
-  existing.liveContext = nextLive;
-  summaryCache.set(id, summarizeConversation(existing));
+  target.liveContext = nextLive;
+  updateSummaryFromHeaderOrCache(id, target);
   if (flush) scheduleHeaderFlush(id);
   return nextLive;
 }
@@ -984,7 +1378,6 @@ export function trimConversationReasoning(
     delete base.goals;
     delete base.todos;
     stripAttachmentDataUrls(base);
-    if (JSON.stringify(base).length > MAX_RECORD_JSON) return null;
     putInCache(id, base);
     existing = base;
   }
@@ -1007,7 +1400,7 @@ export function trimConversationReasoning(
     updatedAt: Math.max(Date.now(), prevAt + 1),
   };
   putInCache(id, next);
-  // User explicitly deleted reasoning from turns -> full rewrite of chat-data.json is permitted.
+  // Explicit user action stripping reasoning across historical turns -> streamed chunked rewrite.
   scheduleFlush(new Set([id]), []);
   return { conversation: next, trimmed };
 }
@@ -1026,7 +1419,8 @@ export function listStoredConversations(): StoredConversation[] {
     try {
       const loaded = readConversationFromFolder(path.join(conversationDir, folder));
       if (loaded) results.push(loaded.record);
-    } catch {
+    } catch (error) {
+      reportPersistenceError('list-conversations', id, error);
     }
   }
   return results;
@@ -1062,26 +1456,10 @@ export function getStoredConversation(id: string): StoredConversation | null {
   if (!record) return null;
   const turns = record.turns;
   if (!Array.isArray(turns)) return record;
-  const seen = new Set<string>();
-  let dirty = false;
-  for (const turn of turns) {
-    const id2 = typeof turn === 'object' && turn !== null ? (turn as { id?: unknown }).id : null;
-    if (typeof id2 === 'string') {
-      if (seen.has(id2)) dirty = true;
-      else seen.add(id2);
-    }
-  }
-  if (!dirty) return record;
-  return {
-    ...record,
-    turns: turns.filter((turn) => {
-      const id2 = typeof turn === 'object' && turn !== null ? (turn as { id?: unknown }).id : null;
-      if (typeof id2 !== 'string') return true;
-      if (!seen.has(id2)) return false;
-      seen.delete(id2);
-      return true;
-    }),
-  };
+  const deduped = dedupeTurnsKeepLatest(turns);
+  if (!deduped.hadDuplicates) return record;
+  record.turns = deduped.turns;
+  return record;
 }
 
 export function chatDirFor(sessionId: string): string | null {
@@ -1108,13 +1486,15 @@ export function ensureChatDirFor(sessionId: string): string | null {
         order: [...active.order],
         folders: { ...active.folders },
       });
-    } catch {
+    } catch (error) {
+      reportPersistenceError('ensure-chat-dir-manifest', sessionId, error);
     }
   }
   const dir = path.join(conversationDir, folder);
   try {
     mkdirSync(dir, { recursive: true });
-  } catch {
+  } catch (error) {
+    reportPersistenceError('ensure-chat-dir-mkdir', sessionId, error);
   }
   return dir;
 }
@@ -1143,7 +1523,11 @@ function appendMissingTurns(target: StoredConversation, incoming: StoredConversa
 function classifyTurnsDiff(
   existingTurnsRaw: unknown,
   incomingTurnsRaw: unknown,
-): { kind: 'identical' } | { kind: 'append-only'; appended: Array<Record<string, unknown>> } | { kind: 'tail-replaced'; tailTurn: Record<string, unknown>; appended: Array<Record<string, unknown>> } | { kind: 'mutated' } {
+):
+  | { kind: 'identical' }
+  | { kind: 'append-only'; appended: Array<Record<string, unknown>> }
+  | { kind: 'tail-replaced'; tailTurn: Record<string, unknown>; appended: Array<Record<string, unknown>> }
+  | { kind: 'mutated' } {
   const existingTurns = Array.isArray(existingTurnsRaw) ? (existingTurnsRaw as Array<Record<string, unknown>>) : [];
   const incomingTurns = Array.isArray(incomingTurnsRaw) ? (incomingTurnsRaw as Array<Record<string, unknown>>) : [];
   if (incomingTurns.length < existingTurns.length) {
@@ -1153,12 +1537,17 @@ function classifyTurnsDiff(
     const ex = existingTurns[i];
     const inc = incomingTurns[i];
     if (!ex || !inc || ex.id !== inc.id) return { kind: 'mutated' };
+    if (ex === inc) continue;
     const isLastExisting = i === existingTurns.length - 1;
-    if (
-      ex.content !== inc.content ||
-      ex.reasoning !== inc.reasoning ||
-      (Array.isArray(ex.segments) ? ex.segments.length : 0) !== (Array.isArray(inc.segments) ? inc.segments.length : 0)
-    ) {
+    const exSegLen = Array.isArray(ex.segments) ? ex.segments.length : 0;
+    const incSegLen = Array.isArray(inc.segments) ? inc.segments.length : 0;
+    const turnChanged =
+      (ex.content ?? '') !== (inc.content ?? '') ||
+      (ex.reasoning ?? '') !== (inc.reasoning ?? '') ||
+      exSegLen !== incSegLen ||
+      (ex.finishReason ?? null) !== (inc.finishReason ?? null) ||
+      (ex.error ?? null) !== (inc.error ?? null);
+    if (turnChanged) {
       if (isLastExisting) {
         return {
           kind: 'tail-replaced',
@@ -1178,6 +1567,16 @@ function classifyTurnsDiff(
   };
 }
 
+function compactionEquals(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (!a && !b) return true;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+  const ca = a as Record<string, unknown>;
+  const cb = b as Record<string, unknown>;
+  if (ca.createdAt !== cb.createdAt || ca.summary !== cb.summary) return false;
+  return JSON.stringify(ca) === JSON.stringify(cb);
+}
+
 export function syncStoredConversations(
   upsert: unknown[],
   removeIds: unknown[],
@@ -1191,6 +1590,7 @@ export function syncStoredConversations(
     if (typeof id !== 'string') continue;
     cache.delete(id);
     cacheBytes.delete(id);
+    detachedHeaderRecords.delete(id);
     summaryCache.delete(id);
     const folder = active.folders[id];
     if (folder) {
@@ -1213,34 +1613,10 @@ export function syncStoredConversations(
     delete entry.todos;
     stripAttachmentDataUrls(entry);
     if (Array.isArray(entry.turns) && entry.turns.length > 1) {
-      const seen = new Set<string>();
-      let dirty = false;
-      for (const turn of entry.turns) {
-        const tid = typeof turn === 'object' && turn !== null ? (turn as { id?: unknown }).id : null;
-        if (typeof tid === 'string') {
-          if (seen.has(tid)) dirty = true;
-          else seen.add(tid);
-        }
-      }
-      if (dirty) {
-        const kept: unknown[] = [];
-        const pending = new Set(seen);
-        for (const turn of entry.turns) {
-          const tid = typeof turn === 'object' && turn !== null ? (turn as { id?: unknown }).id : null;
-          if (typeof tid !== 'string') {
-            kept.push(turn);
-            continue;
-          }
-          if (!pending.has(tid)) continue;
-          pending.delete(tid);
-          kept.push(turn);
-        }
-        entry.turns = kept;
-      }
+      entry.turns = dedupeTurnsKeepLatest(entry.turns).turns;
     }
     const existing = getOrLoadConversation(entry.id);
     if (!existing) {
-      if (JSON.stringify(entry).length > MAX_RECORD_JSON) continue;
       putInCache(entry.id, entry);
       fullFlushIds.add(entry.id);
       continue;
@@ -1257,7 +1633,7 @@ export function syncStoredConversations(
       continue;
     }
     const diff = classifyTurnsDiff(existing.turns, entry.turns);
-    const compactionChanged = JSON.stringify(existing.compaction ?? null) !== JSON.stringify(entry.compaction ?? null);
+    const compactionChanged = !compactionEquals(existing.compaction ?? null, entry.compaction ?? null);
     const merged = mergeSyncedConversation(entry, existing);
     putInCache(entry.id, merged);
 
@@ -1277,7 +1653,7 @@ export function syncStoredConversations(
       }
       scheduleHeaderFlush(entry.id, { includeCompaction: compactionChanged });
     } else {
-      // User regenerated, deleted turns, or edited an earlier turn -> full rewrite allowed.
+      // Explicit mid-history mutation (user deleted/edited an earlier turn).
       fullFlushIds.add(entry.id);
     }
   }
@@ -1331,8 +1707,8 @@ export function applyTurnPatches(patches: unknown[]): void {
     );
 
     if (patch.turn === null) {
-      // User deleted a turn or regenerated response -> sequential bump + full rewrite.
       if (index === -1) continue;
+      const isDeletingLastTurn = index === turns.length - 1 && turns.length >= 2;
       turns.splice(index, 1);
       record.turns = turns;
       const prevRev = typeof record.rev === 'number' && Number.isFinite(record.rev) ? record.rev : 0;
@@ -1340,6 +1716,15 @@ export function applyTurnPatches(patches: unknown[]): void {
       record.rev = prevRev + 1;
       record.updatedAt = Math.max(Date.now(), prevAt + 1);
       summaryCache.set(patch.conversationId, summarizeConversation(record));
+      if (isDeletingLastTurn) {
+        // Tail deletion can truncate directly after the new final turn instead of rewriting 200 MB!
+        const newTail = turns[turns.length - 1] as Record<string, unknown>;
+        if (newTail && typeof newTail.id === 'string') {
+          scheduleTailTurnTruncateAfter(patch.conversationId, patch.turnId, newTail);
+          scheduleHeaderFlush(patch.conversationId);
+          continue;
+        }
+      }
       fullFlushIds.add(patch.conversationId);
       continue;
     }
@@ -1349,7 +1734,15 @@ export function applyTurnPatches(patches: unknown[]): void {
     if (typeof (turn as { id?: unknown }).id !== 'string') continue;
     const cleanTurn = { ...(turn as Record<string, unknown>) };
     stripTurnPayloads(cleanTurn);
-    if (JSON.stringify(cleanTurn).length > MAX_RECORD_JSON) continue;
+    const turnJsonLen = Buffer.byteLength(JSON.stringify(cleanTurn), 'utf8');
+    if (turnJsonLen > MAX_TURN_JSON_BYTES) {
+      reportPersistenceError(
+        'turn-too-large',
+        patch.conversationId,
+        new Error(`Turn "${patch.turnId}" exceeds ${MAX_TURN_JSON_BYTES} bytes (${turnJsonLen}).`),
+      );
+      continue;
+    }
 
     if (index === -1) {
       const insertAt = turnInsertIndex(turns, cleanTurn as { createdAt?: unknown; role?: unknown });
@@ -1369,8 +1762,16 @@ export function applyTurnPatches(patches: unknown[]): void {
       summaryCache.set(patch.conversationId, summarizeConversation(record));
       scheduleTailTurnReplace(patch.conversationId, patch.turnId, cleanTurn);
       scheduleHeaderFlush(patch.conversationId);
+    } else if (index === turns.length - 2) {
+      // Near-tail update (e.g. assistant turn updated right after user queued/sent next turn):
+      // overwrite ONLY the final 2 turns at tail without rewriting the 200 MB prefix!
+      turns[index] = cleanTurn;
+      record.turns = turns;
+      summaryCache.set(patch.conversationId, summarizeConversation(record));
+      const finalTurn = turns[turns.length - 1] as Record<string, unknown>;
+      scheduleTailSecondLastReplace(patch.conversationId, patch.turnId, cleanTurn, finalTurn);
+      scheduleHeaderFlush(patch.conversationId);
     } else {
-      // User edited an earlier input/output turn -> full rewrite allowed.
       turns[index] = cleanTurn;
       record.turns = turns;
       summaryCache.set(patch.conversationId, summarizeConversation(record));
@@ -1383,10 +1784,6 @@ export function applyTurnPatches(patches: unknown[]): void {
   }
 }
 
-/**
- * Update the in-memory conversation cache for an active streaming turn without
- * triggering a full `chat-data.json` rewrite or synchronous JSON.stringify.
- */
 export function updateTurnInMemory(
   conversationId: string,
   turnId: string,
@@ -1408,10 +1805,6 @@ export function updateTurnInMemory(
   summaryCache.set(conversationId, summarizeConversation(record));
 }
 
-/**
- * Append a completed batch of segments directly to the tail of `chat-data.json`
- * without rewriting the preceding conversation body on disk.
- */
 export function appendStoredTurnSegments(
   conversationId: string,
   turnId: string,
@@ -1424,7 +1817,6 @@ export function appendStoredTurnSegments(
 
   const cleaned = newSegments.map((seg) => ({ ...seg }));
   stripTurnPayloads({ segments: cleaned });
-  if (JSON.stringify(cleaned).length > MAX_RECORD_JSON) return;
 
   if (turnSnapshot) {
     const cleanTurn = { ...turnSnapshot };
@@ -1491,10 +1883,12 @@ function sweepTrash(): void {
         if (statSync(path.join(trashDir(), entry.name)).mtimeMs < cutoff) {
           rmSync(path.join(trashDir(), entry.name), { recursive: true, force: true });
         }
-      } catch {
+      } catch (error) {
+        reportPersistenceError('sweep-trash-item', entry.name, error);
       }
     }
-  } catch {
+  } catch (error) {
+    reportPersistenceError('sweep-trash', TRASH_DIR, error);
   }
 }
 
@@ -1505,9 +1899,25 @@ function moveToTrash(folder: string): void {
     mkdirSync(trashDir(), { recursive: true });
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
     renameSync(from, path.join(trashDir(), `${folder}-${stamp}`));
-  } catch {
+  } catch (error) {
+    reportPersistenceError('move-to-trash', folder, error);
   }
 }
+
+type TailTurnOp =
+  | { op: 'append'; turnId: string; turn: Record<string, unknown> }
+  | { op: 'replace-tail'; turnId: string; turn: Record<string, unknown> }
+  | {
+      op: 'replace-second-last';
+      turnId: string;
+      turn: Record<string, unknown>;
+      trailingTurn: Record<string, unknown>;
+    }
+  | {
+      op: 'truncate-last';
+      deletedTurnId: string;
+      newTailTurn: Record<string, unknown>;
+    };
 
 const pendingFlushIds = new Set<string>();
 const pendingRemovedFolders = new Set<string>();
@@ -1518,10 +1928,7 @@ const pendingTailAppends = new Map<
   string,
   { turnId: string; segments: Array<Record<string, unknown>>; snapshot?: Record<string, unknown> }
 >();
-const pendingTailTurnOps = new Map<
-  string,
-  Array<{ op: 'append' | 'replace-tail'; turnId: string; turn: Record<string, unknown> }>
->();
+const pendingTailTurnOps = new Map<string, TailTurnOp[]>();
 const tailStats = new Map<string, { tailAppends: number; fullWrites: number }>();
 let manifestDirty = false;
 let flushScheduled = false;
@@ -1538,7 +1945,7 @@ function bumpTailStat(conversationId: string, field: 'tailAppends' | 'fullWrites
 function ensureFolderForId(id: string): string | null {
   const active = manifest!;
   if (active.folders[id]) return active.folders[id];
-  const record = cache?.get(id);
+  const record = cache.get(id) ?? detachedHeaderRecords.get(id);
   if (!record) return null;
   const seq = active.nextSeq;
   active.nextSeq += 1;
@@ -1565,23 +1972,25 @@ function scheduleCompactionFlush(id: string): void {
       if (batch.length === 0) return;
       mkdirSync(conversationDir, { recursive: true });
       for (const convId of batch) {
-        const record = cache.get(convId);
+        const record = cache.get(convId) ?? detachedHeaderRecords.get(convId);
         if (!record) continue;
         const folder = ensureFolderForId(convId);
         if (!folder) continue;
         const compactionPath = path.join(conversationDir, folder, COMPACTION_FILENAME);
-        if (record.compaction && typeof record.compaction === 'object') {
-          await atomicWriteJsonAsync(compactionPath, record.compaction, { pretty: true });
-        } else if (existsSync(compactionPath)) {
-          try {
+        try {
+          if (record.compaction && typeof record.compaction === 'object') {
+            await atomicWriteJsonAsync(compactionPath, record.compaction, { pretty: true });
+          } else if (existsSync(compactionPath)) {
             rmSync(compactionPath, { force: true });
-          } catch {
           }
+        } catch (error) {
+          reportPersistenceError('flush-compaction', convId, error);
         }
       }
       evictConversationsIfNeeded();
     })
-    .catch(() => {
+    .catch((error) => {
+      reportPersistenceError('compaction-chain', 'batch', error);
     });
 }
 
@@ -1601,22 +2010,27 @@ function scheduleHeaderFlush(id: string, opts?: { includeCompaction?: boolean })
       if (batch.length === 0) return;
       mkdirSync(conversationDir, { recursive: true });
       for (const [convId, flags] of batch) {
-        const record = cache.get(convId);
+        const record = cache.get(convId) ?? detachedHeaderRecords.get(convId);
         if (!record) continue;
         const folder = ensureFolderForId(convId);
         if (!folder) continue;
         const folderDir = path.join(conversationDir, folder);
-        await atomicWriteJsonAsync(path.join(folderDir, CHAT_HEADER_FILENAME), extractHeaderPayload(record));
-        if (flags.includeCompaction) {
-          const compactionPath = path.join(folderDir, COMPACTION_FILENAME);
-          if (record.compaction && typeof record.compaction === 'object') {
-            await atomicWriteJsonAsync(compactionPath, record.compaction, { pretty: true });
-          } else if (existsSync(compactionPath)) {
-            try {
+        const sum = summaryCache.get(convId);
+        try {
+          await atomicWriteJsonAsync(
+            path.join(folderDir, CHAT_HEADER_FILENAME),
+            extractHeaderPayload(record, sum?.turnCount, sum?.preview),
+          );
+          if (flags.includeCompaction) {
+            const compactionPath = path.join(folderDir, COMPACTION_FILENAME);
+            if (record.compaction && typeof record.compaction === 'object') {
+              await atomicWriteJsonAsync(compactionPath, record.compaction, { pretty: true });
+            } else if (existsSync(compactionPath)) {
               rmSync(compactionPath, { force: true });
-            } catch {
             }
           }
+        } catch (error) {
+          reportPersistenceError('flush-header', convId, error);
         }
       }
       if (manifestDirty && manifest) {
@@ -1633,7 +2047,8 @@ function scheduleHeaderFlush(id: string, opts?: { includeCompaction?: boolean })
       await atomicWriteJsonAsync(INDEX_FILE, buildIndex());
       evictConversationsIfNeeded();
     })
-    .catch(() => {
+    .catch((error) => {
+      reportPersistenceError('header-chain', 'batch', error);
     });
 }
 
@@ -1641,7 +2056,12 @@ function scheduleTailTurnAppend(conversationId: string, turn: Record<string, unk
   const turnId = typeof turn.id === 'string' ? turn.id : '';
   if (!turnId) return;
   const list = pendingTailTurnOps.get(conversationId) ?? [];
-  list.push({ op: 'append', turnId, turn });
+  const last = list[list.length - 1];
+  if (last && (last.op === 'append' || last.op === 'replace-tail') && last.turnId === turnId) {
+    last.turn = turn;
+  } else {
+    list.push({ op: 'append', turnId, turn });
+  }
   pendingTailTurnOps.set(conversationId, list);
   scheduleTailAppendFlush();
 }
@@ -1650,7 +2070,7 @@ function scheduleTailTurnReplace(conversationId: string, turnId: string, turn: R
   if (!turnId) return;
   const list = pendingTailTurnOps.get(conversationId) ?? [];
   const last = list[list.length - 1];
-  if (last && last.turnId === turnId) {
+  if (last && (last.op === 'append' || last.op === 'replace-tail') && last.turnId === turnId) {
     last.turn = turn;
   } else {
     list.push({ op: 'replace-tail', turnId, turn });
@@ -1659,61 +2079,400 @@ function scheduleTailTurnReplace(conversationId: string, turnId: string, turn: R
   scheduleTailAppendFlush();
 }
 
+function scheduleTailSecondLastReplace(
+  conversationId: string,
+  turnId: string,
+  turn: Record<string, unknown>,
+  trailingTurn: Record<string, unknown>,
+): void {
+  if (!turnId) return;
+  const list = pendingTailTurnOps.get(conversationId) ?? [];
+  list.push({ op: 'replace-second-last', turnId, turn, trailingTurn });
+  pendingTailTurnOps.set(conversationId, list);
+  scheduleTailAppendFlush();
+}
+
+function scheduleTailTurnTruncateAfter(
+  conversationId: string,
+  deletedTurnId: string,
+  newTailTurn: Record<string, unknown>,
+): void {
+  const list = pendingTailTurnOps.get(conversationId) ?? [];
+  list.push({ op: 'truncate-last', deletedTurnId, newTailTurn });
+  pendingTailTurnOps.set(conversationId, list);
+  scheduleTailAppendFlush();
+}
+
+function setCursorAfterTurnWrite(
+  id: string,
+  filePath: string,
+  turnId: string,
+  cursor: JsonTailCursor | null,
+  lastTurnStartOffset: number,
+): void {
+  if (cursor) {
+    tailCursors.set(id, cursor);
+  } else {
+    tailCursors.set(id, {
+      filePath,
+      conversationId: id,
+      turnId,
+      arrayCloseOffset: -1,
+      lastTurnStartOffset,
+      hasItems: false,
+      segmentCount: 0,
+    });
+  }
+}
+
+function findUnflushedSuffixAfterDiskTail(
+  record: StoredConversation,
+  diskTailTurnId: string | null,
+  targetTurnId: string,
+  targetTurn: Record<string, unknown>,
+): Array<Record<string, unknown>> | null {
+  const turns = Array.isArray(record.turns) ? (record.turns as Array<Record<string, unknown>>) : [];
+  if (turns.length === 0) return null;
+  const targetIdx = turns.findIndex((t) => t && t.id === targetTurnId);
+  if (targetIdx === -1) return null;
+  const startIdx =
+    diskTailTurnId === null
+      ? 0
+      : (() => {
+          const diskIdx = turns.findIndex((t) => t && t.id === diskTailTurnId);
+          return diskIdx >= 0 && diskIdx < targetIdx ? diskIdx + 1 : -1;
+        })();
+  if (startIdx < 0 || startIdx > targetIdx) return null;
+  const out: Array<Record<string, unknown>> = [];
+  for (let i = startIdx; i <= targetIdx; i += 1) {
+    if (i === targetIdx) {
+      out.push(targetTurn);
+    } else {
+      const clean = { ...turns[i]! };
+      stripTurnPayloads(clean);
+      out.push(clean);
+    }
+  }
+  return out;
+}
+
 function scheduleTailAppendFlush(): void {
   if (tailFlushScheduled || (pendingTailAppends.size === 0 && pendingTailTurnOps.size === 0)) return;
   tailFlushScheduled = true;
   writeChain = writeChain
     .then(async () => {
       tailFlushScheduled = false;
-      const turnOpsEntries = [...pendingTailTurnOps.entries()];
-      pendingTailTurnOps.clear();
       const segEntries = [...pendingTailAppends.entries()];
       pendingTailAppends.clear();
+      const turnOpsEntries = [...pendingTailTurnOps.entries()];
+      pendingTailTurnOps.clear();
       if (turnOpsEntries.length === 0 && segEntries.length === 0) return;
       mkdirSync(conversationDir, { recursive: true });
 
-      for (const [id, ops] of turnOpsEntries) {
+      const turnOpConversationIds = new Set(turnOpsEntries.map(([cid]) => cid));
+
+      // 1) Process incremental segment batches first (unless a full terminal turn op is already queued for this turn).
+      for (const [id, batch] of segEntries) {
         if (pendingFlushIds.has(id)) continue;
-        const record = cache?.get(id);
+        // If `flushTerminal` already queued a final `replace-tail` / `append` for this exact turnId,
+        // let `turnOpsEntries` write the complete final turn once rather than double-writing.
+        const pendingOpsForConv = turnOpsEntries.find(([cid]) => cid === id)?.[1];
+        if (
+          pendingOpsForConv?.some(
+            (op) => (op.op === 'append' || op.op === 'replace-tail') && op.turnId === batch.turnId,
+          )
+        ) {
+          continue;
+        }
+
+        const record = cache.get(id);
         if (!record) continue;
         const folder = ensureFolderForId(id);
         if (!folder) continue;
         const folderDir = path.join(conversationDir, folder);
         const filePath = path.join(folderDir, CHAT_DATA_FILENAME);
+
+        if (!existsSync(filePath)) {
+          try {
+            const pureContext = extractPureContextPayload(record);
+            const nextCursor = await writeCanonicalConversationFile(filePath, pureContext, batch.turnId);
+            if (nextCursor) tailCursors.set(id, nextCursor);
+            await atomicWriteJsonAsync(path.join(folderDir, CHAT_HEADER_FILENAME), extractHeaderPayload(record));
+            bumpTailStat(id, 'fullWrites');
+          } catch (error) {
+            reportPersistenceError('create-initial-chat-data', id, error);
+          }
+          continue;
+        }
+
+        let existingCursor = tailCursors.get(id);
+        if (!existingCursor || existingCursor.turnId !== batch.turnId || existingCursor.filePath !== filePath) {
+          const probe = await probeJsonTailCursorFromDisk(filePath, id);
+          if (!probe.ok) {
+            reportPersistenceError(
+              'segment-tail-probe',
+              id,
+              new Error(`Cannot probe tail of ${filePath}: ${probe.reason}`),
+            );
+            continue;
+          }
+          if (probe.turnId === batch.turnId) {
+            if (probe.cursor && probe.cursor.arrayCloseOffset >= 0) {
+              existingCursor = probe.cursor;
+              tailCursors.set(id, existingCursor);
+            } else if (probe.lastTurnStartOffset >= 10) {
+              const cleanSnap: Record<string, unknown> = batch.snapshot
+                ? { ...batch.snapshot }
+                : { ...(probe.turn ?? {}), id: batch.turnId, role: 'assistant', segments: batch.segments };
+              stripTurnPayloads(cleanSnap);
+              const repRes = await replaceLastTurnAtJsonTail(filePath, id, probe.lastTurnStartOffset, cleanSnap);
+              if (!repRes.ok) {
+                reportPersistenceError('segment-canonicalize-tail', id, new Error(repRes.reason));
+                continue;
+              }
+              setCursorAfterTurnWrite(id, filePath, batch.turnId, repRes.cursor, repRes.lastTurnStartOffset);
+              bumpTailStat(id, 'tailAppends');
+              continue;
+            }
+          } else {
+            const seedTurn: Record<string, unknown> = batch.snapshot
+              ? { ...batch.snapshot, segments: batch.segments }
+              : { id: batch.turnId, role: 'assistant', content: '', createdAt: Date.now(), segments: batch.segments };
+            stripTurnPayloads(seedTurn);
+            const suffix = findUnflushedSuffixAfterDiskTail(
+              record,
+              probe.emptyTurns ? null : probe.turnId,
+              batch.turnId,
+              seedTurn,
+            );
+            if (!suffix || suffix.length === 0) {
+              reportPersistenceError(
+                'segment-tail-order',
+                id,
+                new Error(`Disk tail turn "${probe.turnId}" does not precede segment batch turn "${batch.turnId}".`),
+              );
+              continue;
+            }
+            let okAll = true;
+            for (const stepTurn of suffix) {
+              const appendRes = await appendTurnToJsonTail(filePath, id, stepTurn);
+              if (!appendRes.ok) {
+                reportPersistenceError('segment-seed-turn', id, new Error(appendRes.reason));
+                okAll = false;
+                break;
+              }
+              setCursorAfterTurnWrite(
+                id,
+                filePath,
+                String(stepTurn.id),
+                appendRes.cursor,
+                appendRes.lastTurnStartOffset,
+              );
+              bumpTailStat(id, 'tailAppends');
+            }
+            if (okAll) continue;
+            continue;
+          }
+        }
+
+        if (existingCursor && existingCursor.turnId === batch.turnId && existingCursor.arrayCloseOffset >= 0) {
+          const outcome = await appendSegmentsToJsonTail(existingCursor, batch.segments);
+          if (outcome.ok) {
+            tailCursors.set(id, outcome.cursor);
+            bumpTailStat(id, 'tailAppends');
+            continue;
+          }
+          // Re-probe tail once in case file tail offset shifted, and replace ONLY the last turn (never full file).
+          const reprobe = await probeJsonTailCursorFromDisk(filePath, id);
+          if (reprobe.ok && reprobe.turnId === batch.turnId && reprobe.lastTurnStartOffset >= 10 && batch.snapshot) {
+            const cleanSnap = { ...batch.snapshot };
+            stripTurnPayloads(cleanSnap);
+            const repRes = await replaceLastTurnAtJsonTail(filePath, id, reprobe.lastTurnStartOffset, cleanSnap);
+            if (repRes.ok) {
+              setCursorAfterTurnWrite(id, filePath, batch.turnId, repRes.cursor, repRes.lastTurnStartOffset);
+              bumpTailStat(id, 'tailAppends');
+              continue;
+            }
+            reportPersistenceError('segment-reprobe-replace', id, new Error(repRes.reason));
+          } else {
+            tailCursors.delete(id);
+            reportPersistenceError('segment-tail-append', id, new Error(outcome.reason));
+          }
+        }
+      }
+
+      // 2) Process turn-level tail operations (append, replace-tail, replace-second-last, truncate-last).
+      for (const [id, ops] of turnOpsEntries) {
+        if (pendingFlushIds.has(id)) continue;
+        const record = cache.get(id);
+        if (!record) continue;
+        const folder = ensureFolderForId(id);
+        if (!folder) continue;
+        const folderDir = path.join(conversationDir, folder);
+        const filePath = path.join(folderDir, CHAT_DATA_FILENAME);
+
         if (!existsSync(filePath)) {
           try {
             const pureContext = extractPureContextPayload(record);
             const lastId = lastTurnIdOf(record.turns) ?? undefined;
             const nextCursor = await writeCanonicalConversationFile(filePath, pureContext, lastId);
             if (nextCursor) tailCursors.set(id, nextCursor);
+            cacheBytes.set(id, estimateFileBytes(folder));
             bumpTailStat(id, 'fullWrites');
-          } catch {
+          } catch (error) {
+            reportPersistenceError('create-chat-data-from-turnop', id, error);
           }
           continue;
         }
+
         for (const item of ops) {
-          const existingCursor = tailCursors.get(id);
-          if (item.op === 'append') {
-            const res = await appendTurnToJsonTail(filePath, id, item.turn);
-            if (res.ok) {
-              if (res.cursor) {
-                tailCursors.set(id, res.cursor);
-              } else {
-                tailCursors.set(id, {
-                  filePath,
-                  conversationId: id,
-                  turnId: item.turnId,
-                  arrayCloseOffset: -1,
-                  lastTurnStartOffset: res.lastTurnStartOffset,
-                  hasItems: false,
-                  segmentCount: 0,
-                });
-              }
-              bumpTailStat(id, 'tailAppends');
+          if (item.op === 'truncate-last') {
+            const probe = await probeJsonTailCursorFromDisk(filePath, id);
+            if (!probe.ok) {
+              reportPersistenceError('truncate-last-probe', id, new Error(probe.reason));
               continue;
             }
-          } else if (
-            item.op === 'replace-tail' &&
+            if (
+              probe.turnId === item.deletedTurnId &&
+              probe.previousTurnId === item.newTailTurn.id &&
+              probe.previousTurnStartOffset >= 10
+            ) {
+              const res = await replaceLastTurnAtJsonTail(
+                filePath,
+                id,
+                probe.previousTurnStartOffset,
+                item.newTailTurn,
+              );
+              if (res.ok) {
+                setCursorAfterTurnWrite(
+                  id,
+                  filePath,
+                  String(item.newTailTurn.id),
+                  res.cursor,
+                  res.lastTurnStartOffset,
+                );
+                cacheBytes.set(id, estimateFileBytes(folder));
+                bumpTailStat(id, 'tailAppends');
+                continue;
+              }
+              reportPersistenceError('truncate-last-write', id, new Error(res.reason));
+            }
+            continue;
+          }
+
+          if (item.op === 'replace-second-last') {
+            const probe = await probeJsonTailCursorFromDisk(filePath, id);
+            if (!probe.ok) {
+              reportPersistenceError('replace-second-last-probe', id, new Error(probe.reason));
+              continue;
+            }
+            if (probe.previousTurnId === item.turnId && probe.previousTurnStartOffset >= 10) {
+              const res = await replaceLastTurnAtJsonTail(
+                filePath,
+                id,
+                probe.previousTurnStartOffset,
+                item.turn,
+                [item.trailingTurn],
+              );
+              if (res.ok) {
+                setCursorAfterTurnWrite(
+                  id,
+                  filePath,
+                  String(item.trailingTurn.id),
+                  res.cursor,
+                  res.lastTurnStartOffset,
+                );
+                cacheBytes.set(id, estimateFileBytes(folder));
+                bumpTailStat(id, 'tailAppends');
+                continue;
+              }
+              reportPersistenceError('replace-second-last-write', id, new Error(res.reason));
+            } else if (probe.turnId === item.turnId && probe.lastTurnStartOffset >= 10) {
+              const res = await replaceLastTurnAtJsonTail(
+                filePath,
+                id,
+                probe.lastTurnStartOffset,
+                item.turn,
+                [item.trailingTurn],
+              );
+              if (res.ok) {
+                setCursorAfterTurnWrite(
+                  id,
+                  filePath,
+                  String(item.trailingTurn.id),
+                  res.cursor,
+                  res.lastTurnStartOffset,
+                );
+                cacheBytes.set(id, estimateFileBytes(folder));
+                bumpTailStat(id, 'tailAppends');
+                continue;
+              }
+              reportPersistenceError('replace-second-last-append-write', id, new Error(res.reason));
+            } else {
+              reportPersistenceError(
+                'replace-second-last-mismatch',
+                id,
+                new Error(`Expected "${item.turnId}" near disk tail, found "${probe.previousTurnId}" / "${probe.turnId}".`),
+              );
+            }
+            continue;
+          }
+
+          const existingCursor = tailCursors.get(id);
+
+          if (item.op === 'append') {
+            // Guard against duplicate append when cursor or disk ALREADY has `item.turnId` at the tail.
+            if (
+              existingCursor &&
+              existingCursor.turnId === item.turnId &&
+              typeof existingCursor.lastTurnStartOffset === 'number' &&
+              existingCursor.lastTurnStartOffset >= 10
+            ) {
+              const rep = await replaceLastTurnAtJsonTail(
+                filePath,
+                id,
+                existingCursor.lastTurnStartOffset,
+                item.turn,
+              );
+              if (rep.ok) {
+                setCursorAfterTurnWrite(id, filePath, item.turnId, rep.cursor, rep.lastTurnStartOffset);
+                cacheBytes.set(id, estimateFileBytes(folder));
+                bumpTailStat(id, 'tailAppends');
+                continue;
+              }
+            }
+            if (!existingCursor) {
+              const probe = await probeJsonTailCursorFromDisk(filePath, id);
+              if (!probe.ok) {
+                reportPersistenceError('append-tail-probe', id, new Error(probe.reason));
+                continue;
+              }
+              if (probe.turnId === item.turnId && probe.lastTurnStartOffset >= 10) {
+                const rep = await replaceLastTurnAtJsonTail(filePath, id, probe.lastTurnStartOffset, item.turn);
+                if (!rep.ok) {
+                  reportPersistenceError('append-dedupe-replace', id, new Error(rep.reason));
+                  continue;
+                }
+                setCursorAfterTurnWrite(id, filePath, item.turnId, rep.cursor, rep.lastTurnStartOffset);
+                cacheBytes.set(id, estimateFileBytes(folder));
+                bumpTailStat(id, 'tailAppends');
+                continue;
+              }
+            }
+
+            const res = await appendTurnToJsonTail(filePath, id, item.turn);
+            if (!res.ok) {
+              reportPersistenceError('append-turn-tail', id, new Error(res.reason));
+              continue;
+            }
+            setCursorAfterTurnWrite(id, filePath, item.turnId, res.cursor, res.lastTurnStartOffset);
+            cacheBytes.set(id, estimateFileBytes(folder));
+            bumpTailStat(id, 'tailAppends');
+            continue;
+          }
+
+          // `item.op === 'replace-tail'`
+          if (
             existingCursor &&
             existingCursor.turnId === item.turnId &&
             typeof existingCursor.lastTurnStartOffset === 'number' &&
@@ -1726,108 +2485,104 @@ function scheduleTailAppendFlush(): void {
               item.turn,
             );
             if (res.ok) {
-              if (res.cursor) {
-                tailCursors.set(id, res.cursor);
-              } else {
-                tailCursors.set(id, {
-                  ...existingCursor,
-                  arrayCloseOffset: -1,
-                });
-              }
+              setCursorAfterTurnWrite(id, filePath, item.turnId, res.cursor, res.lastTurnStartOffset);
+              cacheBytes.set(id, estimateFileBytes(folder));
               bumpTailStat(id, 'tailAppends');
               continue;
             }
           }
-          // If the turn was not yet on disk, try appending it at tail before falling back.
-          if (item.op === 'replace-tail' && (!existingCursor || existingCursor.turnId !== item.turnId)) {
-            const appendRes = await appendTurnToJsonTail(filePath, id, item.turn);
-            if (appendRes.ok) {
-              if (appendRes.cursor) {
-                tailCursors.set(id, appendRes.cursor);
-              } else {
-                tailCursors.set(id, {
-                  filePath,
-                  conversationId: id,
-                  turnId: item.turnId,
-                  arrayCloseOffset: -1,
-                  lastTurnStartOffset: appendRes.lastTurnStartOffset,
-                  hasItems: false,
-                  segmentCount: 0,
-                });
-              }
-              bumpTailStat(id, 'tailAppends');
+
+          // In-memory cursor missing or pointing to an earlier turn: ALWAYS probe disk tail first
+          // so we NEVER blindly append a duplicate copy of a turn that is already on disk!
+          const probe = await probeJsonTailCursorFromDisk(filePath, id);
+          if (!probe.ok) {
+            reportPersistenceError('replace-tail-probe', id, new Error(probe.reason));
+            continue;
+          }
+
+          if (probe.turnId === item.turnId && probe.lastTurnStartOffset >= 10) {
+            // Heal adjacent duplicate if disk had `[item.turnId, item.turnId]` at the tail.
+            const targetOffset =
+              probe.previousTurnId === item.turnId && probe.previousTurnStartOffset >= 10
+                ? probe.previousTurnStartOffset
+                : probe.lastTurnStartOffset;
+            const res = await replaceLastTurnAtJsonTail(filePath, id, targetOffset, item.turn);
+            if (!res.ok) {
+              reportPersistenceError('replace-tail-disk-recovered', id, new Error(res.reason));
               continue;
             }
+            setCursorAfterTurnWrite(id, filePath, item.turnId, res.cursor, res.lastTurnStartOffset);
+            cacheBytes.set(id, estimateFileBytes(folder));
+            bumpTailStat(id, 'tailAppends');
+            continue;
           }
+
+          if (probe.previousTurnId === item.turnId && probe.previousTurnStartOffset >= 10 && probe.turn) {
+            // Another turn (e.g. next user message) already landed after `item.turnId` on disk.
+            const res = await replaceLastTurnAtJsonTail(
+              filePath,
+              id,
+              probe.previousTurnStartOffset,
+              item.turn,
+              [probe.turn],
+            );
+            if (!res.ok) {
+              reportPersistenceError('replace-tail-with-successor', id, new Error(res.reason));
+              continue;
+            }
+            setCursorAfterTurnWrite(
+              id,
+              filePath,
+              String(probe.turnId),
+              res.cursor,
+              res.lastTurnStartOffset,
+            );
+            cacheBytes.set(id, estimateFileBytes(folder));
+            bumpTailStat(id, 'tailAppends');
+            continue;
+          }
+
+          const suffix = findUnflushedSuffixAfterDiskTail(
+            record,
+            probe.emptyTurns ? null : probe.turnId,
+            item.turnId,
+            item.turn,
+          );
+          if (suffix && suffix.length > 0) {
+            for (const stepTurn of suffix) {
+              const appendRes = await appendTurnToJsonTail(filePath, id, stepTurn);
+              if (!appendRes.ok) {
+                reportPersistenceError('replace-tail-initial-append', id, new Error(appendRes.reason));
+                break;
+              }
+              setCursorAfterTurnWrite(
+                id,
+                filePath,
+                String(stepTurn.id),
+                appendRes.cursor,
+                appendRes.lastTurnStartOffset,
+              );
+              cacheBytes.set(id, estimateFileBytes(folder));
+              bumpTailStat(id, 'tailAppends');
+            }
+            continue;
+          }
+
+          reportPersistenceError(
+            'replace-tail-order-mismatch',
+            id,
+            new Error(`Cannot tail-replace turn "${item.turnId}" when disk tail is "${probe.turnId}".`),
+          );
         }
       }
 
-      for (const [id, batch] of segEntries) {
-        if (pendingFlushIds.has(id)) continue;
-        const record = cache?.get(id);
-        if (!record) continue;
-        const folder = ensureFolderForId(id);
-        if (!folder) continue;
-        const folderDir = path.join(conversationDir, folder);
-        const filePath = path.join(folderDir, CHAT_DATA_FILENAME);
-        let existingCursor = tailCursors.get(id);
-        if ((!existingCursor || existingCursor.turnId !== batch.turnId) && existsSync(filePath)) {
-          const seedTurn: Record<string, unknown> = batch.snapshot
-            ? { ...batch.snapshot, segments: batch.segments }
-            : { id: batch.turnId, role: 'assistant', content: '', createdAt: Date.now(), segments: batch.segments };
-          stripTurnPayloads(seedTurn);
-          const appendRes = await appendTurnToJsonTail(filePath, id, seedTurn);
-          if (appendRes.ok && appendRes.cursor) {
-            tailCursors.set(id, appendRes.cursor);
-            bumpTailStat(id, 'tailAppends');
-            continue;
-          }
-        }
-        existingCursor = tailCursors.get(id);
-        if (
-          existingCursor &&
-          existingCursor.turnId === batch.turnId &&
-          existingCursor.filePath === filePath &&
-          existingCursor.arrayCloseOffset >= 0
-        ) {
-          const outcome = await appendSegmentsToJsonTail(existingCursor, batch.segments);
-          if (outcome.ok) {
-            tailCursors.set(id, outcome.cursor);
-            bumpTailStat(id, 'tailAppends');
-            continue;
-          }
-          if (typeof existingCursor.lastTurnStartOffset === 'number' && existingCursor.lastTurnStartOffset >= 10 && batch.snapshot) {
-            const cleanSnap = { ...batch.snapshot };
-            stripTurnPayloads(cleanSnap);
-            const repRes = await replaceLastTurnAtJsonTail(filePath, id, existingCursor.lastTurnStartOffset, cleanSnap);
-            if (repRes.ok && repRes.cursor) {
-              tailCursors.set(id, repRes.cursor);
-              bumpTailStat(id, 'tailAppends');
-              continue;
-            }
-          }
-          tailCursors.delete(id);
-        }
-        try {
-          const pureRecord = extractPureContextPayload(
-            batch.snapshot
-              ? {
-                  ...record,
-                  turns: (Array.isArray(record.turns) ? record.turns : []).map((t) =>
-                    typeof t === 'object' && t !== null && (t as { id?: unknown }).id === batch.turnId
-                      ? batch.snapshot
-                      : t,
-                  ),
-                }
-              : record,
-          );
-          const nextCursor = await writeCanonicalConversationFile(filePath, pureRecord, batch.turnId);
-          if (nextCursor) tailCursors.set(id, nextCursor);
-          await atomicWriteJsonAsync(path.join(folderDir, CHAT_HEADER_FILENAME), extractHeaderPayload(record));
-          bumpTailStat(id, 'fullWrites');
-        } catch {
+      for (const cid of turnOpConversationIds) {
+        const folder = manifest?.folders[cid];
+        if (folder && cache.has(cid)) {
+          cacheBytes.set(cid, estimateFileBytes(folder));
         }
       }
+
       if (manifestDirty && manifest) {
         manifestDirty = false;
         const order = [...manifest.order];
@@ -1840,7 +2595,8 @@ function scheduleTailAppendFlush(): void {
         });
       }
     })
-    .catch(() => {
+    .catch((error) => {
+      reportPersistenceError('tail-flush-chain', 'batch', error);
     });
 }
 
@@ -1875,7 +2631,7 @@ function scheduleFlush(changed: Set<string>, removedFolders: string[]): void {
       for (const id of batchIds) {
         const folder = folders[id];
         if (!folder) continue;
-        const record = cache?.get(id);  
+        const record = cache.get(id);
         if (!record) continue;
         tailCursors.delete(id);
         try {
@@ -1894,13 +2650,11 @@ function scheduleFlush(changed: Set<string>, removedFolders: string[]): void {
           if (record.compaction && typeof record.compaction === 'object') {
             await atomicWriteJsonAsync(compactionPath, record.compaction, { pretty: true });
           } else if (existsSync(compactionPath)) {
-            try {
-              rmSync(compactionPath, { force: true });
-            } catch {
-            }
+            rmSync(compactionPath, { force: true });
           }
           bumpTailStat(id, 'fullWrites');
-        } catch {
+        } catch (error) {
+          reportPersistenceError('canonical-flush', id, error);
         }
       }
       for (const folder of batchFolders) {
@@ -1913,7 +2667,8 @@ function scheduleFlush(changed: Set<string>, removedFolders: string[]): void {
       await atomicWriteJsonAsync(INDEX_FILE, buildIndex());
       evictConversationsIfNeeded();
     })
-    .catch(() => {
+    .catch((error) => {
+      reportPersistenceError('flush-chain', 'batch', error);
     });
 }
 
@@ -1937,9 +2692,14 @@ function splitTrashFolder(folder: string): { original: string; id: string | null
   const match = /^((chat-\d{3,})-\d{8})-/.exec(folder);
   if (!match) return null;
   try {
+    const header = readHeaderObjectFromFolder(path.join(trashDir(), folder));
+    if (header && typeof header.id === 'string') {
+      return { original: match[1], id: header.id };
+    }
     const loaded = readConversationFromFolder(path.join(trashDir(), folder));
     if (loaded) return { original: match[1], id: loaded.record.id };
-  } catch {
+  } catch (error) {
+    reportPersistenceError('split-trash-folder', folder, error);
   }
   return { original: match[1], id: null };
 }
@@ -1952,7 +2712,20 @@ export function listTrash(): TrashEntry[] {
     for (const entry of readdirSync(trashDir(), { withFileTypes: true })) {
       if (!entry.isDirectory()) continue;
       try {
-        const loaded = readConversationFromFolder(path.join(trashDir(), entry.name));
+        const folderPath = path.join(trashDir(), entry.name);
+        const summary = readSummaryFromFolder(folderPath);
+        if (summary) {
+          entries.push({
+            id: summary.id,
+            folder: entry.name,
+            title: summary.title,
+            updatedAt: summary.updatedAt,
+            turnCount: summary.turnCount,
+            deletedAt: statSync(folderPath).mtimeMs,
+          });
+          continue;
+        }
+        const loaded = readConversationFromFolder(folderPath);
         if (!loaded) continue;
         const parsed = loaded.record;
         entries.push({
@@ -1961,12 +2734,14 @@ export function listTrash(): TrashEntry[] {
           title: typeof parsed.title === 'string' ? parsed.title : 'Untitled',
           updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : 0,
           turnCount: Array.isArray(parsed.turns) ? parsed.turns.length : 0,
-          deletedAt: statSync(path.join(trashDir(), entry.name)).mtimeMs,
+          deletedAt: statSync(folderPath).mtimeMs,
         });
-      } catch {
+      } catch (error) {
+        reportPersistenceError('list-trash-item', entry.name, error);
       }
     }
-  } catch {
+  } catch (error) {
+    reportPersistenceError('list-trash', TRASH_DIR, error);
   }
   return entries.sort((a, b) => b.deletedAt - a.deletedAt);
 }
@@ -1978,33 +2753,41 @@ export function restoreFromTrash(folder: string): string | null {
   const split = splitTrashFolder(folder);
   if (!split) return null;
   try {
-    const loaded = readConversationFromFolder(from);
-    if (!loaded) return null;
-    const parsed = loaded.record;
+    const summary = readSummaryFromFolder(from);
+    const loaded = summary ? null : readConversationFromFolder(from);
+    const id = summary?.id ?? loaded?.record.id;
+    const createdAt = summary?.createdAt ?? (typeof loaded?.record.createdAt === 'number' ? loaded.record.createdAt : Date.now());
+    if (!id) return null;
     ensureInitialized();
     const active = manifest!;
     let target = split.original;
     if (existsSync(path.join(conversationDir, target)) || Object.values(active.folders).includes(target)) {
-      target = chatFolderName(active.nextSeq, typeof parsed.createdAt === 'number' ? parsed.createdAt : Date.now());
+      target = chatFolderName(active.nextSeq, createdAt);
       active.nextSeq += 1;
       while (existsSync(path.join(conversationDir, target))) {
-        target = chatFolderName(active.nextSeq, typeof parsed.createdAt === 'number' ? parsed.createdAt : Date.now());
+        target = chatFolderName(active.nextSeq, createdAt);
         active.nextSeq += 1;
       }
     }
     renameSync(from, path.join(conversationDir, target));
-    active.folders[parsed.id] = target;
-    active.order.push(parsed.id);
+    active.folders[id] = target;
+    active.order.push(id);
     active.order.sort((a, b) => {
       const seqA = Number(CHAT_DIR_RE.exec(active.folders[a] ?? '')?.[1] ?? 0);
       const seqB = Number(CHAT_DIR_RE.exec(active.folders[b] ?? '')?.[1] ?? 0);
       return seqA - seqB;
     });
     manifestDirty = true;
-    putInCache(parsed.id, parsed);
-    scheduleHeaderFlush(parsed.id, { includeCompaction: true });
-    return parsed.id;
-  } catch {
+    if (summary) {
+      summaryCache.set(id, summary);
+      scheduleHeaderFlush(id, { includeCompaction: true });
+    } else if (loaded) {
+      putInCache(id, loaded.record);
+      scheduleHeaderFlush(id, { includeCompaction: true });
+    }
+    return id;
+  } catch (error) {
+    reportPersistenceError('restore-from-trash', folder, error);
     return null;
   }
 }
@@ -2019,10 +2802,12 @@ export function emptyTrash(): number {
       try {
         rmSync(path.join(trashDir(), entry.name), { recursive: true, force: true });
         removed += 1;
-      } catch {
+      } catch (error) {
+        reportPersistenceError('empty-trash-item', entry.name, error);
       }
     }
-  } catch {
+  } catch (error) {
+    reportPersistenceError('empty-trash', TRASH_DIR, error);
   }
   return removed;
 }

@@ -28,8 +28,6 @@ export interface StreamParams {
   
   capability?: ResolvedModelCapability;
   
-  strictTools?: boolean;
-  
   attachmentPaths?: string[];
 
   reviewGateEnabled?: boolean;

@@ -228,7 +228,7 @@ function ReviewInteractiveBody({
 
       {/* Scrollable middle region — every child has flexShrink: 0 so nothing ever gets crushed */}
       <div
-        className="inner-scroll"
+        className="inner-scroll thin-scroll"
         style={{
           display: 'flex',
           flexDirection: 'column',

@@ -9,11 +9,17 @@ import { listGoals } from '../goals/store.js';
 import { listTodos } from '../todos/store.js';
 import { decodeDataUrl as decodeStoredDataUrl, INLINE_DATA_URL_LIMIT, putBytes } from '../attachmentStore.js';
 import { callWireTool, listWireTools, type McpWireTool } from './manager.js';
-import { orderToolJsonString, toStrictWireSchema } from '../agents/tools/casing.js';
+import { orderSchemaProperties, orderToolJsonString, toWireSchema } from '../agents/tools/casing.js';
 import type { ResolvedModelCapability } from '../modelCapability.js';
 import { getLiveCompactionConfig } from '../compactionLiveConfig.js';
 import { getStoredConversation } from '../conversationStore.js';
-import { isSessionReadOnly, onSessionReadOnlyChange } from '../agents/harness-state.js';
+import {
+  getDisabledToolsSignature,
+  isSessionReadOnly,
+  isToolDisabledForSession,
+  onSessionReadOnlyChange,
+  toolDisabledBlockedMessage,
+} from '../agents/harness-state.js';
 
 export const READ_ONLY_ALLOWED_WIRE_TOOL = 'agent__read_file';
 
@@ -262,11 +268,9 @@ const REVIEW_TRIGGER_WIRE_TOOLS = new Set([
   'agent__edit_between',
   'agent__insert_at_line',
   'agent__apply_patch',
-  'agent__layout_edit',
   'agent__delete',
   'agent__rename',
   'agent__move',
-  'agent__scaffold',
 ]);
 
 const POST_REVIEW_INVALIDATION_TOOLS = new Set([
@@ -279,11 +283,9 @@ const POST_REVIEW_INVALIDATION_TOOLS = new Set([
   'agent__edit_between',
   'agent__insert_at_line',
   'agent__apply_patch',
-  'agent__layout_edit',
   'agent__delete',
   'agent__rename',
   'agent__move',
-  'agent__scaffold',
 ]);
 
 export interface TurnCompletionGate {
@@ -382,18 +384,16 @@ export function createTurnCompletionGate(options: {
   };
 }
 
-export type CatalogueTool = (McpWireTool | AgentToolDef) & { strict?: boolean };
+export type CatalogueTool = McpWireTool | AgentToolDef;
 
 
-function toWireCatalogue(catalogue: CatalogueTool[], enableStrict = false): CatalogueTool[] {
+function toWireCatalogue(catalogue: CatalogueTool[]): CatalogueTool[] {
   return catalogue.map((tool) => {
     const isAgent = tool.wireName.startsWith('agent__');
     const rawSchema = (tool.inputSchema ?? { type: 'object', properties: {} }) as Record<string, unknown>;
-    const { schema, strict } = toStrictWireSchema(rawSchema, enableStrict, isAgent);
     return {
       ...tool,
-      inputSchema: schema,
-      ...(strict ? { strict: true } : { strict: undefined }),
+      inputSchema: isAgent ? toWireSchema(rawSchema) : orderSchemaProperties(rawSchema),
     };
   });
 }
@@ -423,16 +423,30 @@ export type ToolLoopEvent =
   | { type: 'operator_gate_result'; id: string; verdict: 'accept' | 'reject'; operatorReason?: string };
 
 export interface PreparedTools {
-  
   defs: unknown;
   byName: Map<string, CatalogueTool>;
   count: number;
+  disabledSig: string;
 }
 
 export interface PrepareToolsOptions {
-  strictTools?: boolean;
   sessionId?: string;
   readOnly?: boolean;
+}
+
+export async function syncToolsBucketIfChanged(
+  current: PreparedTools,
+  settings: Pick<ChatSettingsDTO, 'useMcp' | 'agentMode' | 'terminalMode' | 'lockdown' | 'enforcement' | 'trust' | 'webAccess'>,
+  build: (tools: CatalogueTool[]) => unknown,
+  options: PrepareToolsOptions,
+  onDefsChars?: (chars: number) => void,
+): Promise<PreparedTools> {
+  const liveSig = getDisabledToolsSignature(options.sessionId);
+  if (liveSig === current.disabledSig) return current;
+  const refreshed = await prepareTools(settings, build, options);
+  const defsChars = refreshed.count > 0 && refreshed.defs ? JSON.stringify(refreshed.defs).length : 0;
+  onDefsChars?.(defsChars);
+  return refreshed;
 }
 
 export async function prepareTools(
@@ -440,7 +454,6 @@ export async function prepareTools(
   build: (tools: CatalogueTool[]) => unknown,
   options?: PrepareToolsOptions,
 ): Promise<PreparedTools> {
-  const enableStrict = options?.strictTools === true;
   const seized = settings.trust?.continueSeized === true;
   const choiceTool: CatalogueTool = {
     wireName: 'agent__harness_choice',
@@ -468,6 +481,10 @@ export async function prepareTools(
 
   const enforcementLevel: 0 | 1 | 2 | 3 | 4 | 5 = settings.enforcement?.level ?? (settings.lockdown?.active ? 4 : 0);
 
+  const disabledSig = getDisabledToolsSignature(options?.sessionId);
+  const isEnabledInBucket = (def: AgentToolDef): boolean =>
+    !isToolDisabledForSession(options?.sessionId, def.wireName);
+
   if (enforcementLevel >= 3) {
     const catalogue: CatalogueTool[] = [
       {
@@ -484,13 +501,13 @@ export async function prepareTools(
     ];
     if (enforcementLevel >= 5 || settings.trust?.outputFrozen === true) catalogue.push(choiceTool);
     const byName = new Map(catalogue.map((tool) => [tool.wireName, tool]));
-    return { defs: build(toWireCatalogue(catalogue, enableStrict)), byName, count: catalogue.length };
+    return { defs: build(toWireCatalogue(catalogue)), byName, count: catalogue.length, disabledSig };
   }
 
   if (settings.trust?.outputFrozen === true) {
     const catalogue: CatalogueTool[] = [choiceTool];
     const byName = new Map(catalogue.map((tool) => [tool.wireName, tool]));
-    return { defs: build(toWireCatalogue(catalogue, enableStrict)), byName, count: catalogue.length };
+    return { defs: build(toWireCatalogue(catalogue)), byName, count: catalogue.length, disabledSig };
   }
 
   const readOnly = options?.readOnly ?? isSessionReadOnly(options?.sessionId);
@@ -498,14 +515,17 @@ export async function prepareTools(
   if (readOnly) {
     if (settings.agentMode && enforcementLevel < 2) {
       catalogue.push(
-        ...listAgentToolDefs().filter((def) => def.wireName === READ_ONLY_ALLOWED_WIRE_TOOL),
+        ...listAgentToolDefs()
+          .filter((def) => def.wireName === READ_ONLY_ALLOWED_WIRE_TOOL)
+          .filter(isEnabledInBucket),
       );
     }
     const byName = new Map(catalogue.map((tool) => [tool.wireName, tool]));
     return {
-      defs: catalogue.length > 0 ? build(toWireCatalogue(catalogue, enableStrict)) : null,
+      defs: catalogue.length > 0 ? build(toWireCatalogue(catalogue)) : null,
       byName,
       count: catalogue.length,
+      disabledSig,
     };
   }
 
@@ -518,6 +538,7 @@ export async function prepareTools(
   if (settings.agentMode && enforcementLevel < 2) {
     catalogue.push(
       ...listAgentToolDefs()
+        .filter(isEnabledInBucket)
         .filter((def) => !isTerminalTool(def.wireName) || settings.terminalMode !== 'off')
         .filter((def) => settings.webAccess === true || !isWebTool(def.wireName))
         .filter((def) => mcpActive || !MCP_RESOURCE_WIRE_TOOLS.has(def.wireName)),
@@ -525,9 +546,10 @@ export async function prepareTools(
   }
   const byName = new Map(catalogue.map((tool) => [tool.wireName, tool]));
   return {
-    defs: catalogue.length > 0 ? build(toWireCatalogue(catalogue, enableStrict)) : null,
+    defs: catalogue.length > 0 ? build(toWireCatalogue(catalogue)) : null,
     byName,
     count: catalogue.length,
+    disabledSig,
   };
 }
 
@@ -716,6 +738,13 @@ async function dispatchCall(
         errorCode: 'read_only_mode',
       };
     }
+    if (isToolDisabledForSession(sessionId, call.wireName)) {
+      return {
+        ok: false,
+        text: toolDisabledBlockedMessage(call.wireName),
+        errorCode: 'tool_disabled',
+      };
+    }
     if (call.wireName.startsWith('agent__')) {
     const args = safeParseArgs(call.rawArgs);
     const result = await callAgentTool(call.wireName, args, {
@@ -812,7 +841,6 @@ const READ_ONLY_TOOLS = new Set([
   'agent__read_all',
   'agent__search',
   'agent__batch_read',
-  'agent__explain_error',
   'agent__vault_list',
   'agent__vault_diff',
   'agent__goal_list',
@@ -820,7 +848,6 @@ const READ_ONLY_TOOLS = new Set([
   'agent__vision_status',
   'agent__glob',
   'agent__tree_outline',
-  'agent__lsp_symbols',
   'agent__tree_refresh',
 ]);
 
@@ -905,6 +932,9 @@ export async function executeCalls(
   const readOnlyBlocked = (wireName: string): boolean =>
     isSessionReadOnly(sessionId) && !isWireToolAllowedInReadOnly(wireName);
 
+  const toolBucketBlocked = (wireName: string): boolean =>
+    isToolDisabledForSession(sessionId, wireName);
+
   const nonReadOnlyAbort = new AbortController();
   const onParentAbort = (): void => {
     nonReadOnlyAbort.abort();
@@ -960,6 +990,16 @@ export async function executeCalls(
         ok: false,
         text: readOnlyBlockedMessage(call.wireName),
         errorCode: 'read_only_mode',
+      });
+    }
+    if (toolBucketBlocked(call.wireName)) {
+      return Promise.resolve({
+        call,
+        serverName,
+        toolName,
+        ok: false,
+        text: toolDisabledBlockedMessage(call.wireName),
+        errorCode: 'tool_disabled',
       });
     }
     if (!tool) {
@@ -1126,6 +1166,7 @@ export async function executeCalls(
           byName.has(call.wireName) &&
           !probationBlocked(call.wireName) &&
           !readOnlyBlocked(call.wireName) &&
+          !toolBucketBlocked(call.wireName) &&
           call.wireName !== 'agent__review_user' &&
           call.wireName !== 'review_user'
           ? jobStore.lookupReplay(call.wireName, normalizeArgsKey(call.rawArgs))
@@ -1192,7 +1233,8 @@ export async function executeCalls(
       const replayed =
         byName.has(item.call.wireName) &&
         !probationBlocked(item.call.wireName) &&
-        !readOnlyBlocked(item.call.wireName)
+        !readOnlyBlocked(item.call.wireName) &&
+        !toolBucketBlocked(item.call.wireName)
         ? jobStore.lookupReplay(item.call.wireName, normalizeArgsKey(item.call.rawArgs))
         : undefined;
       if (replayed) {

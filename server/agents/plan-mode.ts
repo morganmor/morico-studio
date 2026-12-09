@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 
 import { getActiveWorkspace } from './workspace.js';
+import { mutationReasonForPlanMode } from './mutationTools.js';
 
 export interface PlanModeState {
   active: boolean;
@@ -107,59 +108,9 @@ function readRsatLock(root: string): RsatLock | null {
 
 
 
-const FILE_MUTATION_TOOLS = new Set([
-  'edit_file', 'multi_edit', 'edit_lines', 'edit_between', 'insert_at_line',
-  'write', 'overwrite', 'apply_patch', 'layout_edit',
-  'rename', 'move', 'copy', 'delete',
-  'vault_restore',
-  'undo',
-]);
-
-
-const EXECUTION_TOOLS = new Set([
-  'run', 'exec', 'task_start', 'task_stop', 'task_output',
-]);
-
-
-const READONLY_GIT = new Set([
-  'status', 'diff', 'log', 'show', 'blame', 'rev-parse', 'ls-files',
-  'describe', 'shortlog',
-]);
-
-
-const READONLY_ADDON_ACTIONS = new Set(['list', 'read']);
-
-
-function mutationReason(name: string, args: Record<string, unknown>): string | null {
-  if (FILE_MUTATION_TOOLS.has(name)) return 'it writes files';
-  if (EXECUTION_TOOLS.has(name)) return 'it runs commands or mutates the harness runtime';
-
-  if (name === 'git') {
-    const rawSub = typeof args.subcommand === 'string' ? args.subcommand : '';
-    const rawCmd = typeof args.command === 'string' ? args.command : '';
-    const raw = rawSub || rawCmd;
-    const head = raw.trim().toLowerCase().split(/\s+/)[0];
-    const sub = head === undefined ? '' : head;
-    if (!READONLY_GIT.has(sub)) {
-      return 'it runs a mutating git command (' + (sub || 'unknown') + ')';
-    }
-    return null;
-  }
-
-  if (name === 'addon_manage') {
-    const action = typeof args.action === 'string' ? args.action.trim().toLowerCase() : '';
-    if (!READONLY_ADDON_ACTIONS.has(action)) {
-      return 'it writes addon source files (' + (action || 'unknown') + ')';
-    }
-    return null;
-  }
-
-  return null;
-}
-
 const ALLOWED_NOW =
-  'Allowed now: exploration (read_file, batch_read, grep, glob, read_symbol, context_pack, ' +
-  'lsp_symbols, tree_outline, list), ask_user, adr, todo_*, and the rsat_* planning tools.';
+  'Allowed now: exploration (read_file, batch_read, grep, glob, read_symbol, ' +
+  'tree_outline, list), ask_user, todo_*, and the rsat_* planning tools.';
 
 
 export function planGateDenial(
@@ -167,7 +118,7 @@ export function planGateDenial(
   args: Record<string, unknown>,
   sessionId: string | undefined,
 ): string | null {
-  const why = mutationReason(name, args);
+  const why = mutationReasonForPlanMode(name, args);
   if (!why) return null;
   const tool = 'agent__' + name;
 

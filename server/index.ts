@@ -40,6 +40,7 @@ import { subscribeTree } from './agents/treeIndex.js';
 import {
   buildHarnessInjections,
   compactionRuntimeInjection,
+  modelSpecificationInjection,
   readOnlyModeInjection,
   ladderReminderInjection,
   operatorDirectiveInjection,
@@ -55,7 +56,7 @@ import {
   stripCompactionInjections,
 } from '../shared/compactionChain.js';
 import type { PlanCompaction } from '../shared/contextPlan.js';
-import { isSessionReadOnly, takeStreamReprimands } from './agents/harness-state.js';
+import { isSessionReadOnly, setSessionMuteOutput, takeStreamReprimands } from './agents/harness-state.js';
 import { attachmentsInjection } from './agents/systemPrompt.js';
 import { jobStore, withRun } from './agents/journal.js';
 import {
@@ -90,7 +91,9 @@ import {
 import { getUiState, patchUiState } from './uiState.js';
 import { getStorageLocation, setStorageLocation } from './storageLocation.js';
 import {
+  applyConversationMetaPatches,
   applyTurnPatches,
+  consumeConversationPersistenceErrors,
   emptyTrash,
   flushConversationWrites,
   getStoredConversation,
@@ -152,11 +155,6 @@ import {
   hintsFromListing,
   probeProviderModels,
 } from './providerModels.js';
-import {
-  probeAllProvidersStrictOnStartup,
-  probeAndPersistProviderStrict,
-  probeProviderStrictSupport,
-} from './providerStrictProbe.js';
 import { resolveModelCapability, type ResolvedModelCapability } from './modelCapability.js';
 import { MODEL_CAPABILITY_FLAGS, PINNABLE_FIELDS, type ProviderModelConfig, type ProviderModelHint } from './contracts.js';
 import { UpstreamError, type StreamHandler, type StreamParams } from './sse.js';
@@ -243,7 +241,6 @@ async function listProviders(): Promise<ProviderPublic[]> {
       models: provider.models,
       modelConfigs: provider.modelConfigs,
       modelHints: provider.modelHints,
-      ...(typeof provider.strictTools === 'boolean' ? { strictTools: provider.strictTools } : {}),
       hasServerKey: Boolean(await store.getKey(provider.id)),
       userSuppliedKey: Boolean(await store.getKey(provider.id)),
       builtIn: false,
@@ -267,7 +264,6 @@ async function listProviders(): Promise<ProviderPublic[]> {
         const liveModels = await store.getBuiltInLiveModels(definition.id);
         const modelConfigs = await store.getBuiltInModelConfigs(definition.id);
         const modelHints = await store.getBuiltInModelHints(definition.id);
-        const strictTools = await store.getStrictTools(definition.id);
         const catalogue = liveModels.length > 0
           ? [...liveModels, ...userModels]
           : [...resolved.models, ...userModels];
@@ -276,7 +272,6 @@ async function listProviders(): Promise<ProviderPublic[]> {
           models: catalogue,
           modelConfigs: Object.keys(modelConfigs).length > 0 ? modelConfigs : undefined,
           modelHints: Object.keys(modelHints).length > 0 ? modelHints : undefined,
-          ...(typeof strictTools === 'boolean' ? { strictTools } : {}),
           hasServerKey: Boolean(envKey) || Boolean(storedKey) || resolved.hasServerKey,
           userSuppliedKey: !envKey && Boolean(storedKey),
           imageCapabilities: imageCapabilitiesOrNull(
@@ -351,16 +346,9 @@ app.post(
       apiKey: input.apiKey === undefined ? undefined : input.apiKey.trim(),
       models: (input.models ?? []).map((model) => model.trim()).filter(Boolean),
       modelConfigs: input.modelConfigs,
-      strictTools: input.strictTools,
       imageAdapter: input.imageAdapter?.trim() || undefined,
       imageConfig: input.imageConfig,
     });
-
-    const probedStrict = await probeAndPersistProviderStrict(store, saved.id, {
-      apiKey: input.apiKey?.trim() || undefined,
-      models: saved.models,
-    });
-    const effectiveStrict = typeof probedStrict === 'boolean' ? probedStrict : saved.strictTools;
 
     res.status(201).json({
       provider: {
@@ -371,7 +359,6 @@ app.post(
         models: saved.models,
         modelConfigs: saved.modelConfigs,
         modelHints: saved.modelHints,
-        ...(typeof effectiveStrict === 'boolean' ? { strictTools: effectiveStrict } : {}),
         hasServerKey: Boolean(await store.getKey(saved.id)),
         userSuppliedKey: Boolean(await store.getKey(saved.id)),
         builtIn: false,
@@ -448,10 +435,6 @@ app.put(
     const combinedModels = liveModels.length > 0
       ? [...liveModels, ...userModels]
       : [...builtIn.models, ...userModels];
-    const strictTools =
-      typeof input?.apiKey === 'string' || Array.isArray(input?.setModels) || Array.isArray(input?.addModels)
-        ? await probeAndPersistProviderStrict(store, builtIn.id, { models: combinedModels })
-        : await store.getStrictTools(builtIn.id);
     res.json({
       ok: true,
       hasServerKey: Boolean(envKey) || Boolean(stored),
@@ -460,7 +443,6 @@ app.put(
       userModels,
       liveModels,
       modelHints: await store.getBuiltInModelHints(builtIn.id),
-      ...(typeof strictTools === 'boolean' ? { strictTools } : {}),
     });
   }),
 );
@@ -580,8 +562,7 @@ app.get(
     const base = credentials.baseUrl.replace(/\/+$/, '');
 
     if (await isComfyui(base)) {
-      await store.setStrictTools(req.params.id, false);
-      res.json({ models: await probeComfyuiModels(base), entries: [], hints: {}, family: 'opaque', strictTools: false });
+      res.json({ models: await probeComfyuiModels(base), entries: [], hints: {}, family: 'opaque' });
       return;
     }
 
@@ -599,15 +580,8 @@ app.get(
     }
 
     const payload = modelListPayload(probe);
-    const strictTools = await probeAndPersistProviderStrict(store, req.params.id, {
-      apiKey: credentials.apiKey,
-      models: payload.models,
-    });
 
-    res.json({
-      ...payload,
-      ...(typeof strictTools === 'boolean' ? { strictTools } : {}),
-    });
+    res.json(payload);
   }),
 );
 
@@ -633,22 +607,13 @@ app.post(
               : 'openai';
 
     if (await isComfyui(baseUrl)) {
-      res.json({ models: await probeComfyuiModels(baseUrl), entries: [], hints: {}, family: 'opaque', strictTools: false });
+      res.json({ models: await probeComfyuiModels(baseUrl), entries: [], hints: {}, family: 'opaque' });
       return;
     }
 
     const probe = await probeProviderModels({ baseUrl, apiKey, kind });
     const payload = modelListPayload(probe);
-    const strictTools = await probeProviderStrictSupport({
-      kind,
-      baseUrl,
-      apiKey: apiKey || undefined,
-      models: payload.models,
-    });
-    res.json({
-      ...payload,
-      ...(typeof strictTools === 'boolean' ? { strictTools } : {}),
-    });
+    res.json(payload);
   }),
 );
 
@@ -752,7 +717,10 @@ app.post(
             ...(body.settings?.webAccess === false ? { webAccess: false } : {}),
             thinkingLevel: body.settings?.thinkingLevel ?? 'off',
             temperature: body.settings?.temperature ?? 0.2,
+            temperatureEnabled: body.settings?.temperatureEnabled ?? true,
             topP: body.settings?.topP ?? 0.9,
+            topPEnabled: body.settings?.topPEnabled ?? true,
+            maxOutputTokensEnabled: body.settings?.maxOutputTokensEnabled ?? false,
             structuredOutputs: body.settings?.structuredOutputs ?? false,
           }
         : {}),
@@ -938,7 +906,6 @@ app.post(
 
     
     const capability = await resolveCapabilityFor(body.providerId, body.model);
-    const strictTools = await store.getStrictTools(body.providerId);
 
     const harnessSessionId = typeof body.harness?.sessionId === 'string' ? body.harness.sessionId : undefined;
     const harnessContextId =
@@ -980,7 +947,7 @@ app.post(
           ? body.operatorDirective
           : undefined,
         capability,
-        { activeCheckpointNumber },
+        { activeCheckpointNumber, providerId: body.providerId },
       );
       for (const injection of fresh) {
         send({
@@ -992,6 +959,29 @@ app.post(
       }
       harnessInjections = fresh;
     } else if (harnessSessionId) {
+      if (!isCompactionRequest) {
+        const freshModelSpec = modelSpecificationInjection(
+          settings,
+          typeof body.model === 'string' ? body.model : undefined,
+          capability,
+          body.providerId,
+          harnessSessionId,
+        );
+        const oldModelSpec = harnessInjections.find((entry) => entry.id === 'model-specification');
+        if (freshModelSpec && (!oldModelSpec || oldModelSpec.content !== freshModelSpec.content)) {
+          send({
+            type: 'harness_injection',
+            id: freshModelSpec.id,
+            title: freshModelSpec.title,
+            content: freshModelSpec.content,
+          });
+          harnessInjections = oldModelSpec
+            ? harnessInjections.map((entry) =>
+                entry.id === 'model-specification' ? freshModelSpec : entry,
+              )
+            : [freshModelSpec, ...harnessInjections];
+        }
+      }
       if (settings.agentMode) {
         const freshAgent = agentHarnessInjection(settings.terminalMode ?? 'auto', harnessSessionId, settings.webAccess === true);
         const oldAgent = harnessInjections.find((entry) => entry.id === 'agent-tools');
@@ -1188,7 +1178,6 @@ app.post(
             : null,
       },
       capability,
-      strictTools,
       reviewGateEnabled: Boolean(
         !isCompactionRequest &&
           harnessSessionId &&
@@ -1270,7 +1259,9 @@ app.post(
           if (purged.removed > 0) {
             send({ type: 'todos_state', sessionId: harnessSessionId, todos: purged.todos });
           }
-        } catch {  }
+        } catch (error) {
+          console.error('[todos] Failed to purge completed todos at turn end:', error);
+        }
       }
       send({ type: 'done', finishReason: lastFinishReason });
       turnMirror?.flushFinal();
@@ -2269,9 +2260,7 @@ app.get(
   }),
 );
 
-app.patch(
-  '/api/conversations/:id/config',
-  asyncRoute(async (req, res) => {
+const handlePatchConversationConfig = asyncRoute(async (req, res) => {
     const conversationId = String(req.params.id ?? '').trim();
     const body = (req.body ?? {}) as {
       settings?: unknown;
@@ -2333,6 +2322,15 @@ app.patch(
           ? mergedSettings.maxContextTokens
           : null,
     });
+    if (
+      body.settings &&
+      typeof body.settings === 'object' &&
+      !Array.isArray(body.settings) &&
+      'muteOutput' in (body.settings as Record<string, unknown>) &&
+      typeof mergedSettings.muteOutput === 'boolean'
+    ) {
+      setSessionMuteOutput(conversationId, mergedSettings.muteOutput);
+    }
     const isCompactionOnlyToggle =
       (body.hasCompaction === true || 'compaction' in body) &&
       !body.settings &&
@@ -2369,8 +2367,10 @@ app.patch(
       summary: summarizeConversation(latest),
       liveContext: latest.liveContext,
     });
-  }),
-);
+  });
+
+app.patch('/api/conversations/:id/config', handlePatchConversationConfig);
+app.post('/api/conversations/:id/config', handlePatchConversationConfig);
 
 app.post(
   '/api/conversations/:id/trim-reasoning',
@@ -2510,21 +2510,36 @@ app.post(
 app.post(
   '/api/conversations/sync',
   asyncRoute(async (req, res) => {
-    const body = (req.body ?? {}) as { upsert?: unknown; removeIds?: unknown; turnPatches?: unknown };
-    await syncStoredConversations(
-      Array.isArray(body.upsert) ? body.upsert : [],
-      Array.isArray(body.removeIds) ? body.removeIds : [],
-    );
+    const body = (req.body ?? {}) as {
+      upsert?: unknown;
+      removeIds?: unknown;
+      turnPatches?: unknown;
+      metaPatches?: unknown;
+    };
+    const upsertList = Array.isArray(body.upsert) ? body.upsert : [];
+    const removeList = Array.isArray(body.removeIds) ? body.removeIds : [];
+    const metaList = Array.isArray(body.metaPatches) ? body.metaPatches : [];
     const patches = Array.isArray(body.turnPatches) ? body.turnPatches : [];
-    const hasTurnDeletion = patches.some(
-      (patch) => typeof patch === 'object' && patch !== null && (patch as { turn?: unknown }).turn === null,
-    );
-    if (patches.length > 0) applyTurnPatches(patches);
-    if (hasTurnDeletion) {
+
+    if (upsertList.length > 0 || removeList.length > 0) {
+      syncStoredConversations(upsertList, removeList);
+    }
+    if (patches.length > 0) {
+      applyTurnPatches(patches);
+    }
+    if (metaList.length > 0) {
+      applyConversationMetaPatches(metaList);
+    }
+    if (upsertList.length > 0 || removeList.length > 0 || metaList.length > 0 || patches.length > 0) {
       await flushConversationWrites();
     }
+    const persistenceErrors = consumeConversationPersistenceErrors();
     const summaries = listStoredConversationSummaries();
-    res.json({ ok: true, conversations: summaries });
+    res.json({
+      ok: persistenceErrors.length === 0,
+      conversations: summaries,
+      ...(persistenceErrors.length > 0 ? { persistenceErrors } : {}),
+    });
   }),
 );
 
@@ -2599,18 +2614,6 @@ const httpServer = app.listen(PORT, () => {
       const { emitPoint } = await import('./addons/points.js');
       await emitPoint('harness.start', { at: Date.now() });
     } catch {  }
-    try {
-      const strictSummary = await probeAllProvidersStrictOnStartup(store);
-      const strictEntries = Object.entries(strictSummary);
-      if (strictEntries.length > 0) {
-        const formatted = strictEntries
-          .map(([id, ok]) => `${id}:${ok ? 'strict' : 'optional'}`)
-          .join(', ');
-        console.log(`  [providers] strict schema support (${formatted}) saved to providers.json`);
-      }
-    } catch (error) {
-      console.error('  [providers] strict schema startup probe failed:', error);
-    }
     console.log(`  [mcp-bridge] POST /mcp/${bridgeToken()} (actor: council Main Session ${resolveMainSessionId() ?? 'pending'})`);
   })();
 

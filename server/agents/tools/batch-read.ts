@@ -22,9 +22,10 @@ const MAX_RANGE_SPAN = 2000;
 
 function parseRanges(raw: unknown): { ranges?: BatchRange[]; problem?: string } {
   if (raw === undefined || raw === null) return {};
-  if (!Array.isArray(raw) || raw.length === 0) {
-    return { problem: 'ranges must be a non-empty array of [from, to] pairs, e.g. [[81, 105]].' };
+  if (!Array.isArray(raw)) {
+    return { problem: 'ranges must be an array of [from, to] pairs, e.g. [[81, 105]].' };
   }
+  if (raw.length === 0) return {};
   if (raw.length > MAX_BATCH_RANGES) {
     return { problem: `ranges accepts at most ${MAX_BATCH_RANGES} ranges per file — split the call.` };
   }

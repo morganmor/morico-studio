@@ -25,6 +25,7 @@ import {
   createTurnCompletionGate,
   executeCalls,
   prepareTools,
+  syncToolsBucketIfChanged,
   toolCallSignature,
   wrapUpInstruction,
   type CatalogueTool,
@@ -51,6 +52,7 @@ import {
   VIDEO_OMITTED_NOTE,
 } from './visionGate.js';
 import { ToolBuildTracker } from './toolCallProgress.js';
+import { createAdapterOutputGate, type AdapterOutputGate } from './muteOutput.js';
 import { isSessionReadOnly, onSessionReadOnlyChange } from '../agents/harness-state.js';
 import { LIVE_READ_ONLY_ACTIVATED_NOTICE, LIVE_READ_ONLY_RELEASED_NOTICE } from '../agents/systemPrompt.js';
 
@@ -317,12 +319,14 @@ export function createNineRouterStreamProcessor(params: {
   onEvent: StreamHandler;
   meter: ContextMeter;
   reasoningBlocks: ReasoningBlockEmitter;
+  outputGate?: AdapterOutputGate;
 }): NineRouterStreamProcessor {
-  const { onEvent, meter, reasoningBlocks } = params;
+  const { onEvent, meter, reasoningBlocks, outputGate } = params;
   const contentScrub: ThinkingScrubState = createThinkingScrubState('response');
   const nativeScrub: ThinkingScrubState = createThinkingScrubState('native');
 
   let text = '';
+  let sawText = false;
   let turnReasoning = '';
   let aliasTail = '';
   let nlTail = '';
@@ -339,6 +343,12 @@ export function createNineRouterStreamProcessor(params: {
 
   const commitText = (piece: string): void => {
     if (!piece) return;
+    sawText = true;
+    if (outputGate) {
+      const emitted = outputGate.emitText(piece, { maybeEmitMeter: true });
+      if (emitted) text += emitted;
+      return;
+    }
     text += piece;
     meter.addOutputChars(piece.length);
     meter.maybeEmit(onEvent);
@@ -470,6 +480,7 @@ export function createNineRouterStreamProcessor(params: {
         !readOnlyInterrupted &&
         !violation &&
         !wantsTools &&
+        !sawText &&
         text === '' &&
         finishReason !== 'length';
 
@@ -602,8 +613,6 @@ function stringifyToolArgsFragment(raw: unknown): string | null {
 }
 
 interface DowngradeState {
-  strictActive: boolean;
-  useTools: boolean;
   strippedEffort: boolean;
   strippedStreamOptions: boolean;
   strippedThinkingKwargs: boolean;
@@ -614,11 +623,7 @@ function downgradeRejectedOptionalField(
   body: Record<string, unknown>,
   detail: string,
   state: DowngradeState,
-): 'rebuild-non-strict' | 'retry-body' | 'none' {
-  if (state.strictActive && state.useTools && /strict|additionalproperties|additional_properties|structured_outputs|json_schema/i.test(detail)) {
-    state.strictActive = false;
-    return 'rebuild-non-strict';
-  }
+): 'retry-body' | 'none' {
   if (
     !state.strippedEffort &&
     body.reasoning_effort !== undefined &&
@@ -680,14 +685,11 @@ export async function streamNineRouter(
         name: tool.wireName,
         description: tool.description ?? '',
         parameters: tool.inputSchema ?? { type: 'object', properties: {} },
-        ...(tool.strict ? { strict: true } : {}),
       },
     }));
 
-  let strictActive = params.strictTools === true;
   let lastPreparedReadOnly = isSessionReadOnly(params.sessionId);
   let prepared: PreparedTools = await prepareTools(settings, buildTools, {
-    strictTools: strictActive,
     sessionId: params.sessionId,
     readOnly: lastPreparedReadOnly,
   });
@@ -716,6 +718,7 @@ export async function streamNineRouter(
     replayReasoning,
     contextLimit: params.contextLimit,
   });
+  const outputGate = createAdapterOutputGate(params, onEvent, meter);
 
   const omitSampling = thinkingSuppressesSampling(
     params.settings.thinkingLevel,
@@ -852,7 +855,6 @@ export async function streamNineRouter(
       const liveReadOnly = isSessionReadOnly(params.sessionId);
       if (liveReadOnly !== lastPreparedReadOnly) {
         prepared = await prepareTools(settings, buildTools, {
-          strictTools: strictActive,
           sessionId: params.sessionId,
           readOnly: liveReadOnly,
         });
@@ -868,9 +870,18 @@ export async function streamNineRouter(
         });
         meter.addInputChars(notice.length);
         convo.push({ role: 'user', content: notice });
+      } else {
+        prepared = await syncToolsBucketIfChanged(
+          prepared,
+          settings,
+          buildTools,
+          { sessionId: params.sessionId, readOnly: liveReadOnly },
+          (chars) => onEvent({ type: 'context_tools', chars }),
+        );
       }
 
       readOnlyInterrupted = false;
+      outputGate.resetRound();
       const streamIdle = idle(signal, STREAM_IDLE_MS, 'STREAM_IDLE');
       activeStreamIdle = streamIdle;
 
@@ -878,6 +889,7 @@ export async function streamNineRouter(
         onEvent,
         meter,
         reasoningBlocks,
+        outputGate,
       });
 
       try {
@@ -887,8 +899,15 @@ export async function streamNineRouter(
           stream: true,
           ...(strippedStreamOptions ? {} : { stream_options: { include_usage: true } }),
           messages: convo,
-          ...(omitSampling ? {} : { temperature: settings.temperature, top_p: settings.topP }),
-          ...(settings.maxOutputTokens !== null ? { max_tokens: settings.maxOutputTokens } : {}),
+          ...(!omitSampling && settings.temperatureEnabled !== false
+            ? { temperature: settings.temperature }
+            : {}),
+          ...(!omitSampling && settings.topPEnabled !== false ? { top_p: settings.topP } : {}),
+          ...(settings.maxOutputTokensEnabled !== false &&
+          typeof settings.maxOutputTokens === 'number' &&
+          settings.maxOutputTokens > 0
+            ? { max_tokens: settings.maxOutputTokens }
+            : {}),
           ...(prepared.defs && useTools
             ? {
                 tools: prepared.defs,
@@ -929,15 +948,12 @@ export async function streamNineRouter(
           if (response.ok || (response.status !== 400 && response.status !== 422)) break;
           const detail = await response.text().catch(() => '');
           const downgradeState: DowngradeState = {
-            strictActive,
-            useTools,
             strippedEffort,
             strippedStreamOptions,
             strippedThinkingKwargs,
             strippedMessageReasoning,
           };
           const action = downgradeRejectedOptionalField(body, detail, downgradeState);
-          strictActive = downgradeState.strictActive;
           strippedEffort = downgradeState.strippedEffort;
           strippedStreamOptions = downgradeState.strippedStreamOptions;
           strippedThinkingKwargs = downgradeState.strippedThinkingKwargs;
@@ -946,14 +962,6 @@ export async function streamNineRouter(
           if (action === 'none') {
             await assertOk(new Response(detail, { status: response.status }), '9Router');
             break;
-          }
-          if (action === 'rebuild-non-strict') {
-            prepared = await prepareTools(settings, buildTools, {
-              strictTools: false,
-              sessionId: params.sessionId,
-              readOnly: lastPreparedReadOnly,
-            });
-            body.tools = prepared.defs;
           }
           response = await fetch(endpointUrl, {
             method: 'POST',
@@ -1057,7 +1065,6 @@ export async function streamNineRouter(
           readOnlyInterrupted = false;
           const nowReadOnly = isSessionReadOnly(params.sessionId);
           prepared = await prepareTools(settings, buildTools, {
-            strictTools: strictActive,
             sessionId: params.sessionId,
             readOnly: nowReadOnly,
           });
@@ -1407,7 +1414,6 @@ export async function streamNineRouter(
           processor.endReasoningBlock();
           const nowReadOnly = isSessionReadOnly(params.sessionId);
           prepared = await prepareTools(settings, buildTools, {
-            strictTools: strictActive,
             sessionId: params.sessionId,
             readOnly: nowReadOnly,
           });

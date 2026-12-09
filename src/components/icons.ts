@@ -526,6 +526,11 @@ import User__raw from 'lucide-react/dist/esm/icons/user.js';
 const User = User__raw as unknown as LucideIcon;
 export { User };
 
+import VolumeX__raw from 'lucide-react/dist/esm/icons/volume-x.js';
+
+const VolumeX = VolumeX__raw as unknown as LucideIcon;
+export { VolumeX };
+
 import Wand2__raw from 'lucide-react/dist/esm/icons/wand-sparkles.js';
 
 const Wand2 = Wand2__raw as unknown as LucideIcon;

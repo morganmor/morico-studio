@@ -21,6 +21,7 @@ import {
   createTurnCompletionGate,
   executeCalls,
   prepareTools,
+  syncToolsBucketIfChanged,
   toolCallSignature,
   wrapUpInstruction,
   type CatalogueTool,
@@ -28,6 +29,7 @@ import {
 } from '../mcp/loop.js';
 import { createContextMeter, createTurnUsageAccumulator, type ContextMeter, type RoundUsageInput } from '../mcp/contextMeter.js';
 import { ToolBuildTracker } from './toolCallProgress.js';
+import { createAdapterOutputGate } from './muteOutput.js';
 import { geminiToolName, toGeminiDeclaration, toGeminiDeclarationLegacy } from './geminiSchema.js';
 import {
   extractPrimaryToolError,
@@ -142,6 +144,7 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
     messages,
     contextLimit: params.contextLimit,
   });
+  const outputGate = createAdapterOutputGate(params, onEvent, meter);
 
   
   let catalogue: CatalogueTool[] = [];
@@ -296,8 +299,17 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
         content: notice,
       });
       appendGeminiUserNotice(notice);
+    } else {
+      prepared = await syncToolsBucketIfChanged(
+        prepared,
+        settings,
+        buildGeminiTools,
+        { sessionId: params.sessionId, readOnly: liveReadOnly },
+        (chars) => onEvent({ type: 'context_tools', chars }),
+      );
     }
     readOnlyInterrupted = false;
+    outputGate.resetRound();
     let roundText = '';
     const streamIdle = idle(signal, STREAM_IDLE_MS, 'STREAM_IDLE');
     activeStreamIdle = streamIdle;
@@ -305,9 +317,13 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
     const useTools = prepared.count > 0 && !forcedStop;
 
     const generationConfig: Record<string, unknown> = {
-      temperature: settings.temperature,
-      topP: settings.topP,
-      ...(settings.maxOutputTokens !== null ? { maxOutputTokens: settings.maxOutputTokens } : {}),
+      ...(settings.temperatureEnabled !== false ? { temperature: settings.temperature } : {}),
+      ...(settings.topPEnabled !== false ? { topP: settings.topP } : {}),
+      ...(settings.maxOutputTokensEnabled !== false &&
+      typeof settings.maxOutputTokens === 'number' &&
+      settings.maxOutputTokens > 0
+        ? { maxOutputTokens: settings.maxOutputTokens }
+        : {}),
     };
 
     generationConfig.thinkingConfig = thinkingConfigFor(settings.thinkingLevel, params.model, params.baseUrl);
@@ -453,10 +469,7 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
           meter.maybeEmit(onEvent);
         }
         if (scrubbed.text) {
-          roundText += scrubbed.text;
-          meter.addOutputChars(scrubbed.text.length);
-          meter.maybeEmit(onEvent);
-          onEvent({ type: 'text', delta: scrubbed.text });
+          roundText += outputGate.emitText(scrubbed.text, { maybeEmitMeter: true });
         }
       }
 
@@ -515,9 +528,7 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
     }
     const contentTail = flushThinkingScrub(contentScrub);
     if (contentTail) {
-      roundText += contentTail;
-      meter.addOutputChars(contentTail.length);
-      onEvent({ type: 'text', delta: contentTail });
+      roundText += outputGate.emitText(contentTail);
     }
 
     const roundUsage: RoundUsageInput | undefined = usage

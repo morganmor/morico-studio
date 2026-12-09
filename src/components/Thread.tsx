@@ -2125,7 +2125,8 @@ function HarnessEventPanel({ addonId, level, text, at }: { addonId: string; leve
   );
 }
 
-function SteerBubble({  entry,
+function SteerBubble({
+  entry,
   offset,
 }: {
   entry: { id: string; text: string; parts?: import('../types').TurnSteerPart[] };
@@ -2134,15 +2135,15 @@ function SteerBubble({  entry,
   const images = (entry.parts ?? []).filter((part) => part.type === 'image_url');
   return (
     <div
-      className="msg u"
-      style={{ maxWidth: '80%', gap: 4, transform: `translateY(${offset}px)` }}
+      className="msg u steer-msg"
+      style={offset ? { transform: `translateY(${offset}px)` } : undefined}
     >
-      <div className="meta" style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 14, fontWeight: 500, color: 'var(--faint)' }}>
+      <div className="steer-msg-head">
         <Waypoints className="ic" style={{ width: 12, height: 12, color: 'rgb(var(--c-accent))' }} aria-hidden="true" />
         <span>You</span>
       </div>
       {images.length > 0 ? (
-        <div className="ufiles">
+        <div className="ufiles" style={{ maxWidth: '82%', marginBottom: 0 }}>
           {images.map((image, index) => (
             <img
               key={index}
@@ -2154,7 +2155,7 @@ function SteerBubble({  entry,
         </div>
       ) : null}
       {entry.text.trim() ? (
-        <div className="ub" style={{ width: '100%', borderRadius: 'var(--r-lg) var(--r-lg) 4px var(--r-lg)', borderColor: 'transparent', background: 'var(--c-accent-soft)' }}>
+        <div className="ub steer-msg-bubble">
           <Md content={entry.text} breakLines />
         </div>
       ) : null}
@@ -2642,7 +2643,7 @@ const RUN_TOOL_VERB: Record<string, string> = {
 };
 
 
-const RUN_WRITE_TOOLS = new Set(['write', 'overwrite', 'edit_file', 'multi_edit', 'edit_lines', 'edit_between', 'insert_at_line', 'rename', 'move', 'copy', 'delete', 'apply_patch', 'layout_edit', 'undo']);
+const RUN_WRITE_TOOLS = new Set(['write', 'overwrite', 'edit_file', 'multi_edit', 'edit_lines', 'edit_between', 'insert_at_line', 'rename', 'move', 'copy', 'delete', 'apply_patch', 'undo']);
 
 
 const RF_PEEK_TOP = 96;
@@ -3507,7 +3508,7 @@ const RunPill = memo(function RunPill({
                             ) : null}
                             {phase.items.map((row, itemIndex) => (
                               row.kind === 'steer' ? (
-                                <div key={`st-${itemIndex}`} className="pill-row-enter" style={{ minWidth: 0 }}>
+                                <div key={`st-${itemIndex}`} className="pill-row-enter" style={{ minWidth: 0, width: '100%' }}>
                                   <SteerBubble entry={row.segment} offset={0} />
                                 </div>
                               ) : (

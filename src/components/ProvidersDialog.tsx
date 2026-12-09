@@ -131,7 +131,6 @@ export function ProvidersDialog({ open, onClose }: ProvidersDialogProps) {
   const [testResult, setTestResult] = useState<{
     ok: boolean;
     ms: number;
-    strictTools?: boolean;
     error?: string;
   } | null>(null);
   const [testing, setTesting] = useState(false);
@@ -179,11 +178,10 @@ export function ProvidersDialog({ open, onClose }: ProvidersDialogProps) {
     setTestResult(null);
     const started = performance.now();
     try {
-      const listing = await fetchRemoteModels(selected.id, keyValue.trim() || undefined);
+      await fetchRemoteModels(selected.id, keyValue.trim() || undefined);
       setTestResult({
         ok: true,
         ms: Math.round(performance.now() - started),
-        strictTools: listing.strictTools,
       });
     } catch (error) {
       setTestResult({
@@ -871,25 +869,6 @@ export function ProvidersDialog({ open, onClose }: ProvidersDialogProps) {
                         In use
                       </span>
                     ) : null}
-                    {typeof (testResult?.strictTools ?? selected.strictTools) === 'boolean' ? (
-                      <span
-                        style={{
-                          fontSize: 11.5,
-                          fontWeight: 500,
-                          padding: '2px 8px',
-                          borderRadius: 6,
-                          color: 'var(--muted)',
-                          background: 'rgb(var(--c-ink) / 0.06)',
-                        }}
-                        title={
-                          (testResult?.strictTools ?? selected.strictTools)
-                            ? 'Provider supports strict JSON tool schemas (saved in providers.json)'
-                            : 'Provider does not support strict JSON tool schemas; strict stays optional (saved in providers.json)'
-                        }
-                      >
-                        {(testResult?.strictTools ?? selected.strictTools) ? 'Strict tools' : 'Strict optional'}
-                      </span>
-                    ) : null}
                   </div>
                   {}
                   <div style={{ display: 'flex', alignItems: 'center', gap: 4, marginTop: 6 }}>
@@ -984,13 +963,7 @@ export function ProvidersDialog({ open, onClose }: ProvidersDialogProps) {
                     ? <Check className="ic" style={{ width: 14, height: 14 }} aria-hidden="true" />
                     : <X className="ic" style={{ width: 14, height: 14 }} aria-hidden="true" />}
                   {testResult.ok
-                    ? `Connected · ${testResult.ms} ms${
-                        typeof testResult.strictTools === 'boolean'
-                          ? testResult.strictTools
-                            ? ' · strict supported'
-                            : ' · strict optional'
-                          : ''
-                      }`
+                    ? `Connected · ${testResult.ms} ms`
                     : `Connection failed${testResult.error ? ` — ${testResult.error}` : ''}`}
                 </p>
               ) : null}

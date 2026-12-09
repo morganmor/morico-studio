@@ -122,8 +122,6 @@ export interface ProviderPublic {
   
   modelHints?: Record<string, ProviderModelHint>;
   
-  strictTools?: boolean;
-  
   hasServerKey: boolean;
   
   userSuppliedKey: boolean;
@@ -182,9 +180,12 @@ export interface ChatSettingsDTO {
   
   thinkingLevel: 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
   temperature: number;
+  temperatureEnabled?: boolean;
   
   maxOutputTokens: number | null;
+  maxOutputTokensEnabled?: boolean;
   topP: number;
+  topPEnabled?: boolean;
   
   structuredOutputs: boolean;
   
@@ -231,6 +232,8 @@ export interface ChatSettingsDTO {
   probation?: {
     enabled: boolean;
   };
+
+  muteOutput?: boolean;
   
   trust?: {
     level: 1 | 2 | 3 | 4 | 5;
@@ -257,8 +260,6 @@ export interface CustomProviderInput {
   modelConfigs?: Record<string, ProviderModelConfig>;
   
   modelHints?: Record<string, ProviderModelHint>;
-  
-  strictTools?: boolean;
   
   imageAdapter?: string;
   

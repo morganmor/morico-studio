@@ -59,6 +59,9 @@ const LazyDiffPanel = lazy(() =>
 const LazyReviewDockPanel = lazy(() =>
   import('./components/ReviewPanel').then((m) => ({ default: m.ReviewDockPanel })),
 );
+const LazyToolsBucketPanel = lazy(() =>
+  import('./components/ToolsBucketPanel').then((m) => ({ default: m.ToolsBucketPanel })),
+);
 const LazyAddonViewHost = lazy(() =>
   import('./components/AddonViewHost').then((m) => ({ default: m.AddonViewHost })),
 );
@@ -1036,6 +1039,8 @@ export default function App() {
                   <LazyDiffPanel />
                 ) : rightPanelMode === 'review' ? (
                   <LazyReviewDockPanel />
+                ) : rightPanelMode === 'tools' ? (
+                  <LazyToolsBucketPanel />
                 ) : (
                   <LazySettingsPanel
                     onOpenProviders={() => setProvidersOpen(true)}
@@ -1234,6 +1239,8 @@ export default function App() {
                   <LazyDiffPanel width={dockWidth} />
                 ) : rightPanelMode === 'review' ? (
                   <LazyReviewDockPanel width={dockWidth} />
+                ) : rightPanelMode === 'tools' ? (
+                  <LazyToolsBucketPanel width={dockWidth} />
                 ) : (
                   <LazySettingsPanel
                     width={dockWidth}

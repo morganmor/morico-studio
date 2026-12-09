@@ -24,6 +24,7 @@ import {
   createTurnCompletionGate,
   executeCalls,
   prepareTools,
+  syncToolsBucketIfChanged,
   toolCallSignature,
   wrapUpInstruction,
   type CatalogueTool,
@@ -38,6 +39,7 @@ import {
 import { createContextMeter, createTurnUsageAccumulator, type ContextMeter, type RoundUsageInput } from '../mcp/contextMeter.js';
 import { gateToolImages, imageCapableFor, separateImageParts, separateVideoParts, IMAGE_OMITTED_NOTE, VIDEO_OMITTED_NOTE } from './visionGate.js';
 import { ToolBuildTracker } from './toolCallProgress.js';
+import { createAdapterOutputGate } from './muteOutput.js';
 import { isSessionReadOnly, onSessionReadOnlyChange } from '../agents/harness-state.js';
 import { LIVE_READ_ONLY_ACTIVATED_NOTICE, LIVE_READ_ONLY_RELEASED_NOTICE } from '../agents/systemPrompt.js';
 
@@ -100,13 +102,10 @@ export async function streamOpenAiCompatible(
         name: tool.wireName,
         description: tool.description ?? '',
         parameters: tool.inputSchema ?? { type: 'object', properties: {} },
-        ...(tool.strict ? { strict: true } : {}),
       },
     }));
-  let strictActive = params.strictTools === true;
   let lastPreparedReadOnly = isSessionReadOnly(params.sessionId);
   let prepared: PreparedTools = await prepareTools(settings, buildOpenAiTools, {
-    strictTools: strictActive,
     sessionId: params.sessionId,
     readOnly: lastPreparedReadOnly,
   });
@@ -138,6 +137,7 @@ export async function streamOpenAiCompatible(
     replayReasoning,
     contextLimit: params.contextLimit,
   });
+  const outputGate = createAdapterOutputGate(params, onEvent, meter);
   
   const omitSampling = thinkingSuppressesSampling(
     params.settings.thinkingLevel,
@@ -265,7 +265,6 @@ export async function streamOpenAiCompatible(
     const liveReadOnly = isSessionReadOnly(params.sessionId);
     if (liveReadOnly !== lastPreparedReadOnly) {
       prepared = await prepareTools(settings, buildOpenAiTools, {
-        strictTools: strictActive,
         sessionId: params.sessionId,
         readOnly: liveReadOnly,
       });
@@ -281,8 +280,17 @@ export async function streamOpenAiCompatible(
       });
       meter.addInputChars(notice.length);
       convo.push({ role: 'user', content: notice });
+    } else {
+      prepared = await syncToolsBucketIfChanged(
+        prepared,
+        settings,
+        buildOpenAiTools,
+        { sessionId: params.sessionId, readOnly: liveReadOnly },
+        (chars) => onEvent({ type: 'context_tools', chars }),
+      );
     }
     readOnlyInterrupted = false;
+    outputGate.resetRound();
     let text = '';
     let turnReasoning = '';
     const streamIdle = idle(signal, STREAM_IDLE_MS, 'STREAM_IDLE');
@@ -294,8 +302,15 @@ export async function streamOpenAiCompatible(
       stream: true,
       stream_options: { include_usage: true },
       messages: convo,
-      ...(omitSampling ? {} : { temperature: settings.temperature, top_p: settings.topP }),
-      ...(settings.maxOutputTokens !== null ? { max_tokens: settings.maxOutputTokens } : {}),
+      ...(!omitSampling && settings.temperatureEnabled !== false
+        ? { temperature: settings.temperature }
+        : {}),
+      ...(!omitSampling && settings.topPEnabled !== false ? { top_p: settings.topP } : {}),
+      ...(settings.maxOutputTokensEnabled !== false &&
+      typeof settings.maxOutputTokens === 'number' &&
+      settings.maxOutputTokens > 0
+        ? { max_tokens: settings.maxOutputTokens }
+        : {}),
       ...(prepared.defs && useTools
         ? { tools: prepared.defs, tool_choice: frozen && !choiceMade ? { type: 'function', function: { name: 'agent__harness_choice' } } : 'auto' }
         : {}),
@@ -326,26 +341,6 @@ export async function streamOpenAiCompatible(
       body: JSON.stringify(body),
     });
 
-    if (!response.ok && strictActive && useTools && (response.status === 400 || response.status === 422)) {
-      const detail = await response.text().catch(() => '');
-      if (/strict|additionalproperties|additional_properties|structured_outputs|json_schema/i.test(detail)) {
-        strictActive = false;
-        prepared = await prepareTools(settings, buildOpenAiTools, {
-          strictTools: false,
-          sessionId: params.sessionId,
-          readOnly: lastPreparedReadOnly,
-        });
-        body.tools = prepared.defs;
-        response = await fetch(endpointUrl, {
-          method: 'POST',
-          signal: streamIdle.signal,
-          headers: reqHeaders,
-          body: JSON.stringify(body),
-        });
-      } else {
-        await assertOk(new Response(detail, { status: response.status }), 'Provider');
-      }
-    }
 
     await assertOk(response, 'Provider');
     if (!response.body) throw new Error('Provider returned an empty stream.');
@@ -425,10 +420,7 @@ export async function streamOpenAiCompatible(
           reasoningBlocks.push(scrubbed.reasoning);
         }
         if (scrubbed.text) {
-          text += scrubbed.text;
-          meter.addOutputChars(scrubbed.text.length);
-          meter.maybeEmit(onEvent);
-          onEvent({ type: 'text', delta: scrubbed.text });
+          text += outputGate.emitText(scrubbed.text, { maybeEmitMeter: true });
         }
       }
 
@@ -492,16 +484,13 @@ export async function streamOpenAiCompatible(
     }
     const contentTail = flushThinkingScrub(contentScrub);
     if (contentTail) {
-      text += contentTail;
-      meter.addOutputChars(contentTail.length);
-      onEvent({ type: 'text', delta: contentTail });
+      text += outputGate.emitText(contentTail);
     }
     reasoningBlocks.end();
     if (readOnlyInterrupted && !signal?.aborted) {
       readOnlyInterrupted = false;
       const nowReadOnly = isSessionReadOnly(params.sessionId);
       prepared = await prepareTools(settings, buildOpenAiTools, {
-        strictTools: strictActive,
         sessionId: params.sessionId,
         readOnly: nowReadOnly,
       });
@@ -838,7 +827,6 @@ export async function streamOpenAiCompatible(
         reasoningBlocks.end();
         const nowReadOnly = isSessionReadOnly(params.sessionId);
         prepared = await prepareTools(settings, buildOpenAiTools, {
-          strictTools: strictActive,
           sessionId: params.sessionId,
           readOnly: nowReadOnly,
         });

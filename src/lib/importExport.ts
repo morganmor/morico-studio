@@ -44,13 +44,23 @@ function sanitizeSettings(value: unknown): ChatSettings {
         ? thinking
         : DEFAULT_SETTINGS.thinkingLevel,
     temperature: clamp(asNumber(raw.temperature, DEFAULT_SETTINGS.temperature), 0, 2),
+    temperatureEnabled:
+      typeof raw.temperatureEnabled === 'boolean'
+        ? raw.temperatureEnabled
+        : DEFAULT_SETTINGS.temperatureEnabled,
     maxOutputTokens:
-      raw.maxOutputTokens === null
+      raw.maxOutputTokens === null || raw.maxOutputTokens === undefined
         ? null
-        : raw.maxOutputTokens === undefined
-          ? (DEFAULT_SETTINGS.maxOutputTokens as number)
-          : clamp(asNumber(raw.maxOutputTokens, DEFAULT_SETTINGS.maxOutputTokens as number), 1, 200000),
+        : clamp(asNumber(raw.maxOutputTokens, 65536), 1, 1_048_576),
+    maxOutputTokensEnabled:
+      typeof raw.maxOutputTokensEnabled === 'boolean'
+        ? raw.maxOutputTokensEnabled
+        : typeof raw.maxOutputTokens === 'number' && raw.maxOutputTokens > 0,
     topP: clamp(asNumber(raw.topP, DEFAULT_SETTINGS.topP), 0, 1),
+    topPEnabled:
+      typeof raw.topPEnabled === 'boolean'
+        ? raw.topPEnabled
+        : DEFAULT_SETTINGS.topPEnabled,
     structuredOutputs: asBoolean(raw.structuredOutputs),
     useMcp: raw.useMcp === true ||
       (raw as { functionCalling?: unknown }).functionCalling === true,

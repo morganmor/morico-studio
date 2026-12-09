@@ -146,7 +146,6 @@ export interface ProviderPublic {
   modelConfigs?: Record<string, ProviderModelConfig>;
   
   modelHints?: Record<string, ProviderModelHint>;
-  strictTools?: boolean;
   hasServerKey: boolean;
   userSuppliedKey: boolean;
   builtIn: boolean;
@@ -215,9 +214,12 @@ export interface ChatSettings {
   systemInstruction: string;
   thinkingLevel: ThinkingLevel;
   temperature: number;
+  temperatureEnabled?: boolean;
   
   maxOutputTokens: number | null;
+  maxOutputTokensEnabled?: boolean;
   topP: number;
+  topPEnabled?: boolean;
   structuredOutputs: boolean;
   
   useMcp: boolean;
@@ -263,6 +265,8 @@ export interface ChatSettings {
   probation: {
     enabled: boolean;
   };
+
+  muteOutput?: boolean;
 }
 
 
@@ -414,21 +418,55 @@ export interface AgentPermissionRequest {
 }
 
 
+import type {
+  CodeLineStats,
+  TodoContract,
+  TodoContractChecks,
+  TodoContractSubmission,
+  TodoForceLock,
+  TodoOrigin,
+} from '../shared/todoContract';
+
+export type {
+  CodeLineStats,
+  TodoContract,
+  TodoContractChecks,
+  TodoContractSubmission,
+  TodoForceLock,
+  TodoOrigin,
+};
+
+export interface TodoContractReviewPayload {
+  todoId: string;
+  todoText: string;
+  todoCreatedBy: TodoOrigin;
+  submittedFile: string;
+  submittedBasename: string;
+  actualLines: number;
+  lineStats: CodeLineStats;
+  fileBytes: number;
+  filePreview: string;
+  contract: TodoContract;
+  checks: TodoContractChecks;
+}
+
 export interface OperatorGateRequest {
   id: string;
   sessionId?: string;
   createdAt: number;
-  kind: 'lockdown_ack' | 'apology' | 'seize_choice';
-  
+  kind: 'lockdown_ack' | 'apology' | 'seize_choice' | 'todo_contract_review';
+
   enforcementLevel?: 3 | 4 | 5;
-  
+
   noticePreview?: string;
-  
+
   apologyText?: string;
-  
+
   continueCount?: number;
-  
+
   lastReasoningSnippet?: string;
+
+  todoContract?: TodoContractReviewPayload;
 }
 
 export interface ReviewUserRequest {
@@ -450,7 +488,14 @@ export interface ReviewUserHistoryEntry {
   reason?: string;
 }
 
-export type RightPanelMode = 'config' | 'tree' | 'addons' | 'diff' | 'review';
+export type RightPanelMode = 'config' | 'tree' | 'addons' | 'diff' | 'review' | 'tools';
+
+export interface ToolsBucketEntry {
+  wireName: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+}
 
 export interface StreamEvent {
   type: 'meta' | 'stream_id' | 'text' | 'reasoning' | 'reasoning_start' | 'reasoning_end' | 'usage' | 'error' | 'done'
@@ -459,10 +504,12 @@ export interface StreamEvent {
     | 'operator_gate_request' | 'operator_gate_result'
     | 'ask_user_request' | 'ask_user_result'
     | 'review_user_request' | 'review_user_result'
-    | 'harness_injection' | 'goals_state' | 'todos_state' | 'steer' | 'context_tools'
+    | 'harness_injection' | 'goals_state' | 'todos_state' | 'tools_bucket_state' | 'steer' | 'context_tools'
     | 'context_telemetry' | 'context_live' | 'context_compaction_request'
     | 'harness_event'
     | 'tree_update';
+
+  disabledTools?: string[];
   
   addedTokens?: number;
   liveContextTokens?: number;
@@ -853,6 +900,30 @@ export interface TurnPatch {
   turn: Turn | null;
 }
 
+export interface ConversationMetaPatch {
+  id: string;
+  title?: string;
+  updatedAt?: number;
+  rev?: number;
+  providerId?: string;
+  model?: string;
+  workspaceId?: string | null;
+  categoryId?: string | null;
+  pinned?: boolean;
+  councilId?: string;
+  councilRole?: 'main' | 'sub';
+  councilAgentId?: string;
+  settings?: ChatSettings;
+  trust?: Conversation['trust'] | null;
+  hasTrust?: boolean;
+  compaction?: ConversationCompaction | null;
+  hasCompaction?: boolean;
+  liveContext?: LiveContextTelemetry | null;
+  hasLiveContext?: boolean;
+  harnessContext?: Conversation['harnessContext'] | null;
+  hasHarnessContext?: boolean;
+}
+
 export interface ProviderDraft {
   id: string;
   label: string;
@@ -987,13 +1058,19 @@ export interface Goal {
 export interface Todo {
   id: string;
   text: string;
+  state?: 'pending' | 'in_progress' | 'completed';
   done: boolean;
+  activeForm?: string;
   priority: 'low' | 'medium' | 'high';
-  
+
   notes?: string;
+  createdBy?: TodoOrigin;
+  contract?: TodoContract;
+  forceLock?: TodoForceLock;
+  lastSubmission?: TodoContractSubmission;
   createdAt: number;
   updatedAt: number;
-  
+
   sweptAt?: number;
 }
 

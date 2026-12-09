@@ -38,6 +38,8 @@ export interface HarnessQueueSnapshot {
   sessionId: string;
   policyMode: HarnessPolicyMode;
   readOnlyMode: boolean;
+  muteOutput: boolean;
+  disabledTools: string[];
   streamStrikes: number;
   pendingReprimands: number;
 }
@@ -46,6 +48,8 @@ interface HarnessSessionState {
   sessionId: string;
   policyMode: HarnessPolicyMode;
   readOnlyMode: boolean;
+  muteOutput?: boolean;
+  disabledTools: Set<string>;
   streamStrikes: number;
   reprimandSeq: number;
   pendingReprimands: StreamInterceptRecord[];
@@ -57,16 +61,30 @@ const MAX_PENDING_REPRIMANDS = 6;
 
 const sessions = new Map<string, HarnessSessionState>();
 const readOnlyListeners = new Map<string, Set<(readOnly: boolean) => void>>();
+const muteOutputListeners = new Map<string, Set<(muteOutput: boolean) => void>>();
+const disabledToolsListeners = new Map<string, Set<(disabledTools: string[]) => void>>();
 const HARNESS_SESSIONS_DIR = path.join(appDataDir, 'harness-sessions');
 
 interface PersistedHarnessSession {
   sessionId: string;
   policyMode?: HarnessPolicyMode;
   readOnlyMode?: boolean;
+  muteOutput?: boolean;
+  disabledTools?: string[];
   streamStrikes?: number;
   reprimandSeq?: number;
   pendingReprimands?: StreamInterceptRecord[];
   updatedAt?: number;
+}
+
+export function normalizeToolWireName(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  return trimmed.startsWith('agent__') ? trimmed : `agent__${trimmed}`;
+}
+
+function sortedDisabledList(set: ReadonlySet<string>): string[] {
+  return [...set].sort();
 }
 
 function sessionStateFilePath(key: string): string {
@@ -78,6 +96,8 @@ function persistSessionState(state: HarnessSessionState): void {
     sessionId: state.sessionId,
     policyMode: state.policyMode,
     readOnlyMode: state.readOnlyMode,
+    ...(typeof state.muteOutput === 'boolean' ? { muteOutput: state.muteOutput } : {}),
+    disabledTools: sortedDisabledList(state.disabledTools),
     streamStrikes: state.streamStrikes,
     reprimandSeq: state.reprimandSeq,
     pendingReprimands: [...state.pendingReprimands],
@@ -106,10 +126,21 @@ function loadPersistedSessionState(key: string): HarnessSessionState | null {
   if (!raw || typeof raw !== 'object') {
     throw new Error(`[HARNESS STORAGE ERROR]: Invalid persisted harness state schema at "${file}".`);
   }
+  const disabledSet = new Set<string>();
+  if (Array.isArray(raw.disabledTools)) {
+    for (const item of raw.disabledTools) {
+      if (typeof item === 'string') {
+        const normalized = normalizeToolWireName(item);
+        if (normalized) disabledSet.add(normalized);
+      }
+    }
+  }
   return {
     sessionId: key,
     policyMode: normalizeHarnessPolicyMode(raw.policyMode),
     readOnlyMode: raw.readOnlyMode === true,
+    muteOutput: typeof raw.muteOutput === 'boolean' ? raw.muteOutput : undefined,
+    disabledTools: disabledSet,
     streamStrikes: typeof raw.streamStrikes === 'number' ? raw.streamStrikes : 0,
     reprimandSeq: typeof raw.reprimandSeq === 'number' ? raw.reprimandSeq : 0,
     pendingReprimands: Array.isArray(raw.pendingReprimands)
@@ -149,6 +180,7 @@ function createState(sessionId: string): HarnessSessionState {
     sessionId,
     policyMode: 'strict',
     readOnlyMode: false,
+    disabledTools: new Set(),
     streamStrikes: 0,
     reprimandSeq: 0,
     pendingReprimands: [],
@@ -178,9 +210,105 @@ export function getHarnessQueueSnapshot(sessionId?: string): HarnessQueueSnapsho
     sessionId: state.sessionId,
     policyMode: state.policyMode,
     readOnlyMode: state.readOnlyMode,
+    muteOutput: state.muteOutput === true,
+    disabledTools: sortedDisabledList(state.disabledTools),
     streamStrikes: state.streamStrikes,
     pendingReprimands: state.pendingReprimands.length,
   };
+}
+
+export function getDisabledTools(sessionId?: string): string[] {
+  if (!sessionId || !sessionId.trim()) return [];
+  return sortedDisabledList(stateFor(sessionId).disabledTools);
+}
+
+export function getDisabledToolsSignature(sessionId?: string): string {
+  if (!sessionId || !sessionId.trim()) return '';
+  const set = stateFor(sessionId).disabledTools;
+  if (set.size === 0) return '';
+  return sortedDisabledList(set).join(',');
+}
+
+export function isToolDisabledForSession(sessionId: string | undefined, wireName: string): boolean {
+  if (!sessionId || !sessionId.trim()) return false;
+  const normalized = normalizeToolWireName(wireName);
+  if (!normalized) return false;
+  if (normalized === 'agent__harness_choice' || normalized === 'agent__harness_lockdown') {
+    return false;
+  }
+  return stateFor(sessionId).disabledTools.has(normalized);
+}
+
+export function toolDisabledBlockedMessage(wireName: string): string {
+  const normalized = normalizeToolWireName(wireName) || wireName;
+  return (
+    `TOOL DISABLED BY USER — ${normalized} is turned OFF in Tools Bucket for this session. ` +
+    `Nothing was executed. Do not call ${normalized} while it is disabled.`
+  );
+}
+
+export function onSessionDisabledToolsChange(
+  sessionId: string | undefined,
+  listener: (disabledTools: string[]) => void,
+): () => void {
+  const key = sessionKey(sessionId);
+  let bucket = disabledToolsListeners.get(key);
+  if (!bucket) {
+    bucket = new Set();
+    disabledToolsListeners.set(key, bucket);
+  }
+  bucket.add(listener);
+  return () => {
+    const active = disabledToolsListeners.get(key);
+    if (!active) return;
+    active.delete(listener);
+    if (active.size === 0) disabledToolsListeners.delete(key);
+  };
+}
+
+export function setSessionToolEnabled(
+  sessionId: string | undefined,
+  wireName: string,
+  enabled: boolean,
+): HarnessQueueSnapshot {
+  const normalized = normalizeToolWireName(wireName);
+  if (!normalized) {
+    throw new Error('A non-empty tool "wireName" is required.');
+  }
+  if (normalized === 'agent__harness_choice' || normalized === 'agent__harness_lockdown') {
+    throw new Error(`Internal harness tool "${normalized}" cannot be toggled.`);
+  }
+  const state = stateFor(sessionId);
+  const had = state.disabledTools.has(normalized);
+  const shouldDisable = enabled !== true;
+  if (had === shouldDisable) {
+    return getHarnessQueueSnapshot(sessionId);
+  }
+
+  const prev = new Set(state.disabledTools);
+  if (shouldDisable) state.disabledTools.add(normalized);
+  else state.disabledTools.delete(normalized);
+  state.updatedAt = Date.now();
+
+  try {
+    persistSessionState(state);
+  } catch (error) {
+    state.disabledTools = prev;
+    throw error;
+  }
+
+  const list = sortedDisabledList(state.disabledTools);
+  const listeners = disabledToolsListeners.get(state.sessionId);
+  if (listeners) {
+    for (const listener of [...listeners]) {
+      try {
+        listener(list);
+      } catch (error) {
+        console.error('[harness] disabledTools listener failed:', error);
+      }
+    }
+  }
+  return getHarnessQueueSnapshot(sessionId);
 }
 
 export function isSessionReadOnly(sessionId?: string): boolean {
@@ -222,12 +350,72 @@ export function setSessionReadOnly(
       for (const listener of [...listeners]) {
         try {
           listener(next);
-        } catch {
+        } catch (error) {
+          console.error('[harness] readOnly listener failed:', error);
         }
       }
     }
   }
   persistSessionState(state);
+  return getHarnessQueueSnapshot(sessionId);
+}
+
+export function getSessionMuteOutputOverride(sessionId?: string): boolean | undefined {
+  if (!sessionId || !sessionId.trim()) return undefined;
+  return stateFor(sessionId).muteOutput;
+}
+
+export function isSessionMuteOutput(sessionId?: string): boolean {
+  return getSessionMuteOutputOverride(sessionId) === true;
+}
+
+export function onSessionMuteOutputChange(
+  sessionId: string | undefined,
+  listener: (muteOutput: boolean) => void,
+): () => void {
+  const key = sessionKey(sessionId);
+  let bucket = muteOutputListeners.get(key);
+  if (!bucket) {
+    bucket = new Set();
+    muteOutputListeners.set(key, bucket);
+  }
+  bucket.add(listener);
+  return () => {
+    const active = muteOutputListeners.get(key);
+    if (!active) return;
+    active.delete(listener);
+    if (active.size === 0) muteOutputListeners.delete(key);
+  };
+}
+
+export function setSessionMuteOutput(
+  sessionId: string | undefined,
+  muteOutput: boolean,
+): HarnessQueueSnapshot {
+  const state = stateFor(sessionId);
+  const next = muteOutput === true;
+  const prev = state.muteOutput;
+  if (prev === next) {
+    return getHarnessQueueSnapshot(sessionId);
+  }
+  state.muteOutput = next;
+  state.updatedAt = Date.now();
+  try {
+    persistSessionState(state);
+  } catch (error) {
+    state.muteOutput = prev;
+    throw error;
+  }
+  const listeners = muteOutputListeners.get(state.sessionId);
+  if (listeners) {
+    for (const listener of [...listeners]) {
+      try {
+        listener(next);
+      } catch (error) {
+        console.error('[harness] muteOutput listener failed:', error);
+      }
+    }
+  }
   return getHarnessQueueSnapshot(sessionId);
 }
 

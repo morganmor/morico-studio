@@ -8,8 +8,6 @@ export {
   orderSchemaProperties,
   toWireSchema,
   camelizeSchemaNode,
-  canStrictifySchema,
-  toStrictWireSchema,
   repairAndOrderToolJson,
   sanitizeToolArgsForModelHistory,
   sanitizeToolArgsObjectForModelHistory,

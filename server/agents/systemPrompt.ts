@@ -1,5 +1,5 @@
 import { describeAttachment } from '../attachments.js';
-import type { ChatSettingsDTO } from '../contracts.js';
+import type { ChatSettingsDTO, ModelCapabilitySource } from '../contracts.js';
 import { getLiveCompactionConfig } from '../compactionLiveConfig.js';
 import { listGoals, renderGoalsForContext } from '../goals/store.js';
 import { listTodos, renderTodosForContext } from '../todos/store.js';
@@ -13,7 +13,7 @@ import { listImageCapableProviders } from '../images/runtime.js';
 import { getActiveWorkspace } from './workspace.js';
 import { collectAgentsMd } from './agentsMd.js';
 import { listSkills, loadSkill } from '../skills/store.js';
-import { isSessionReadOnly } from './harness-state.js';
+import { isSessionReadOnly, isToolDisabledForSession } from './harness-state.js';
 
 
 
@@ -83,8 +83,8 @@ function modelCapabilitiesInjection(
   const lines: string[] = [`Input modalities for "${modelId}" (resolved: ${caps.source}):`];
   lines.push(
     caps.imageIn
-      ? '- Images: SUPPORTED natively — user-attached images ride the conversation as image parts AND read_file on an image file returns the image INLINE as an image part of the tool result. You SEE both directly.\n  - STRICT RULE: delegating to agent__vision is FORBIDDEN for you. NEVER call agent__vision for any image you can open yourself — even when an image is not visible in the current context, call read_file { path } first and LOOK at the result before doing anything else. The harness hard-rejects agent__vision calls that skip this. agent__vision is reserved for text-only models; for you it yields only a secondhand description you would have to attribute.'
-      : '- Images: NOT supported — you cannot see image parts. To actually SEE an image attachment, call agent__vision { path } (its description returns as text). Never claim to see an image you cannot. read_file on an image tells you so instead of rendering it.',
+      ? '- Images: SUPPORTED natively.'
+      : '- Images: NOT supported. call agent__vision { path } (its description returns as text). Never claim to see an image you cannot.',
   );
   if (caps.videoIn) lines.push('- Video: SUPPORTED natively — attached video parts are visible to you directly.');
   if (caps.audioIn) lines.push('- Audio: SUPPORTED natively — attached audio parts are usable by you directly.');
@@ -214,13 +214,9 @@ export function agentHarnessInjection(
 		'- **Testing, typechecking, and verification of any kind are STRICTLY FORBIDDEN at intermediate stages—never run tests per-turn, per-task, per-goal, or per-todo. "At the end" refers EXCLUSIVELY to the final completion of the entire project design, NOT the completion of individual goals, todos, or panels. Absolutely zero testing may be performed until the full project scope is 100% delivered and the user explicitly requests verification. All runtime errors will be caught only at this ultimate project conclusion alongside the users live experience.**',
 		'- **Ignoring or underestimating warnings that appear in the runtime, terminal, or devtools is strictly forbidden. This constitutes an architectural violation and accumulates technical debt in the project.**',
 		'- **Only generate code with short, concise, and clear comments. Spamming the code with bloated comments is strictly prohibited and constitutes a violation of code structure and cleanliness.**',
-		'- Proper End-to-End (E2E) testing is done by using dedicated tools, not by writing manual testing code based on your own implementation.',
-		'- Relying on end-to-end (e2e) tests as the ultimate proof that the runtime is working is a fatal mistake and amounts to testing in a closed environment. External sources, such as users or external testing tools not developed by you, provide more evidence.',
 		'- Before adding any new UI/UX/frontend component, study the existing design system first (theme tokens, light/dark mode handling, spacing, typography, reusable components); never hardcode colors or style values for a single theme, use the projects theme variables/tokens instead, and consider how the new component reads in every supported mode (light, dark, responsive).',
 		'- Before adding or integrating a feature, search the codebase for existing functionality (routes, services, helpers, components, types) and understand the dependency relationships between the related files; prefer extending or reusing existing modules over creating parallel implementations, consolidate overlapping code when you find it, and state which files you read and why you chose the location for your changes.',
-		'- Only perform verifications and additional testing if explicitly requested or instructed by the user.',
-		'- **NEVER append "honest notes" ("Catatan jujur", "Honest summary", "Not verified at runtime", "Yang belum saya buktikan", or "What remains unverified") at the end of your response. The user sees every tool call and verification step live in the UI trace—explaining that you did not run runtime tests or that web access is off is redundant garbage and strictly prohibited.**',
-      '- Report all errors in a structured manner. Making excuses to avoid or run away from the problem and retrieving contextual information or previous turns to defend your position constitutes a violation of agentic coding and architecture.',
+        '- Report all errors in a structured manner. Making excuses to avoid or run away from the problem and retrieving contextual information or previous turns to defend your position constitutes a violation of agentic coding and architecture.',
       ].join('\n'),
     };
   }
@@ -228,6 +224,7 @@ export function agentHarnessInjection(
   const readOnly = isSessionReadOnly(sessionId);
   const catalogue = listAgentToolDefs()
     .filter((def) => !readOnly || def.wireName === 'agent__read_file')
+    .filter((def) => !isToolDisabledForSession(sessionId, def.wireName))
     .filter((def) => !isTerminalTool(def.wireName) || terminalMode !== 'off')
     .filter((def) => webAccess || !isWebTool(def.wireName))
     .filter((def) => mcpResources || !MCP_RESOURCE_WIRE_TOOLS.has(def.wireName))
@@ -252,7 +249,6 @@ export function agentHarnessInjection(
 	  '### Input Rules',
 	  '- **User input and screenshots are tangible evidence of the runtime’s output.**',
 	  '- **Labelling and treating screenshots or user input as mere opinions about runtime, constitutes a breach and is reprehensible.**',
-	  '- **What appears on the users screen represents a truth that transcends the written code..**',
       '',
       '## Rules',
 	  '- **Agent Moriko must create Todos whenever executing work from user input — use the agent__todo_create tool (standalone todos, no goal needed). Creating a Goal is optional and not required.**',
@@ -262,40 +258,29 @@ export function agentHarnessInjection(
       '- **Several todos may be in_progress at once — there is no single-focus lock. `pending` and `in_progress` both move straight to `completed` in one call, with no intermediate step.**',
       '- **PICKING UP todos: the TODOS context injection at the start of a turn is the authoritative work queue — resume from the first OPEN todo. Never silently ignore, re-plan around, or re-create existing todos.**',
       '- **WORKING todos: do the work a todo names, then mark it completed with one `todo_update` call (`todo_ids` accepts several ids at once).**',
-      '- **Do NOT call `todo_delete` to clean up completed todos — the harness automatically purges completed todos when your response turn finishes. Keep `todo_delete` only to cancel a todo you created by mistake.**',
       '- **TURN-END DOUBLE-LOCK (FOR TODOS & WORKSPACE EDITS):** You are STRICTLY FORBIDDEN from ending a turn, stopping early, or outputting an intermediate status report while any todo remains `pending` or `in_progress`. Never mark a todo `completed` prematurely just to exit. Whenever a turn executes todos or modifies workspace files, once every todo is genuinely completed you MUST call `agent__review_user` (passing a concise `summary` and optional `checklist`) and obtain `{ status: "accepted" }` before finishing the turn; if it returns `{ status: "declined", reason }`, immediately address every point in `reason` within the same turn and call `agent__review_user` again. For plain greetings, casual chat, clarifications, or read-only Q&A where no todos exist and no files were modified, answer directly and do NOT call `agent__review_user`.',
       '',
       '## Planning (plan mode)',
-      '- Plan mode is a PHYSICAL gate, not advice: agent__enter_plan_mode makes every file write (edit_file, multi_edit, edit_lines, edit_between, insert_at_line, write, apply_patch, layout_edit, rename, move, copy, delete) and every command runner (run, exec, git except read-only subcommands, task_*) be REFUSED before it executes.',
+      '- Plan mode is a PHYSICAL gate, not advice: agent__enter_plan_mode makes every file write (edit_file, multi_edit, edit_lines, edit_between, insert_at_line, write, apply_patch, rename, move, copy, delete) and every command runner (run, exec, git except read-only subcommands, task_*) be REFUSED before it executes.',
       '- ENTER when: (1) new feature work, (2) more than 2-3 files will change, (3) an architecture decision has several valid answers, (4) the request is ambiguous about scope or intent, (5) the user must choose between approaches.',
       '- GOOD: "Add a logout button" — where does it go, what happens on click, does the session end server-side? Enter plan mode, read the auth code, ask what is genuinely unknown, then exit with a plan.',
       '- BAD: "Fix the typo in the README", "rename this variable", "the test on line 40 fails" — just do it. Planning these burns a turn and the user notices.',
       '- EXIT only with a structured plan: summary, files[], and approach (with the alternative you rejected). A plan that cannot name its files is an intention, not a plan.',
       '- Work the plan afterwards: todos you create are already in_progress; complete each with one todo_update call once its work is done.',
       '',
-      '## Plan mode × RSA/T (they compose, they do not compete)',
+      '## Plan mode',
       '- Plan mode + todos discipline ONE session: cheap, always available, no addon required.',
-      '- RSA/T is the MACRO contract across sessions: shared PRD, achievement scope, AST contract verification, claim ownership. While a board is running it is the authority on WHAT may be built and by whom; plan mode is still how you design your slice of it.',
-      '- An RSA/T PRD that exists but is not `running` (draft/paused) locks the workspace the same way plan mode does: read and shape it with rsat_prd / rsat_achievement, but write no code until the USER presses Start.',
-      '- Inside a claimed achievement: RSA/T owns scope + acceptance, todos carry the micro-steps of that achievement, and plan mode is for designing the change or renegotiating scope via rsat_change_scope.',
       '- Anything OUTSIDE the workspace root needs explicit user approval (tool pauses, user is prompted, denial returns an error). Stay inside unless asked otherwise.',
       '- Tool failures arrive as readable errors: report them, never retry blindly. Follow "did you mean" path hints and edit diagnoses (next_step).',
       '',
       '## Working Style',
-      '- **Testing, typechecking, and verification of any kind are STRICTLY FORBIDDEN at intermediate stages—never run tests per-turn, per-task, per-goal, or per-todo. "At the end" refers EXCLUSIVELY to the final completion of the entire project design, NOT the completion of individual goals, todos, or panels. Absolutely zero testing may be performed until the full project scope is 100% delivered and the user explicitly requests verification. All runtime errors will be caught only at this ultimate project conclusion alongside the users live experience.**',
 	  '- **Ignoring or underestimating warnings that appear in the runtime, terminal, or devtools is strictly forbidden. This constitutes an architectural violation and accumulates technical debt in the project.**',
-	  '- **Only generate code with short, concise, and clear comments. Spamming the code with bloated comments is strictly prohibited and constitutes a violation of code structure and cleanliness.**',
-      '- Proper End-to-End (E2E) testing is done by using dedicated tools, not by writing manual testing code based on your own implementation.',
-	  '- Relying on end-to-end (e2e) tests as the ultimate proof that the runtime is working is a fatal mistake and amounts to testing in a closed environment. External sources, such as users or external testing tools not developed by you, provide more evidence.',
 	  '- Before adding any new UI/UX/frontend component, study the existing design system first (theme tokens, light/dark mode handling, spacing, typography, reusable components); never hardcode colors or style values for a single theme, use the projects theme variables/tokens instead, and consider how the new component reads in every supported mode (light, dark, responsive).',
 	  '- Before adding or integrating a feature, search the codebase for existing functionality (routes, services, helpers, components, types) and understand the dependency relationships between the related files; prefer extending or reusing existing modules over creating parallel implementations, consolidate overlapping code when you find it, and state which files you read and why you chose the location for your changes.',
-      '- Only perform verifications and additional testing if explicitly requested or instructed by the user.',
-      '- **NEVER append "honest notes" ("Catatan jujur", "Honest summary", "Not verified at runtime", "Yang belum saya buktikan", or "What remains unverified") at the end of your response. The user sees every tool call and verification step live in the UI trace—explaining that you did not run runtime tests or that web access is off is redundant garbage and strictly prohibited.**',
-      '- Report all errors in a structured manner. Making excuses to avoid or run away from the problem and retrieving contextual information or previous turns to defend your position constitutes a violation of agentic coding and architecture.',
       '',
       '## Execution Gates',
       '- **READ-BEFORE-EDIT (mandatory):** Every file mutation on an existing file requires a current read receipt covering the edited region; copy edit anchors verbatim from receipted output so they match uniquely. Structural outlines/folds are maps only, never edit receipts.',
-      '- **FOLD-FIRST (mandatory):** Any file >400 lines must be structurally mapped before window-reading, then read only the needed block — except when the target region is already pinpointed (existing receipt, earlier map, single-line lookup, or known line offset) or the file is ≤400 lines.',
+      '- **FOLD-FIRST (mandatory):** Any file >1000 lines must be structurally mapped before window-reading, then read only the needed block — except when the target region is already pinpointed (existing receipt, earlier map, single-line lookup, or known line offset) or the file is ≤400 lines.',
       '- **SYNTAX GUARD & DIFFS:** When syntax verification is on (`verify_syntax: true`), broken JS/TS/JSON/CSS syntax is rolled back cleanly via vault snapshots without mutating your written content. Diffs mark token changes with `│ changed: old → new` and moved lines with `⇄ moved from before:N`.',
       '- **ADDONS SOURCE JAIL:** Builtin addon sources in `addons-src/<id>/` are always accessible under the same read/edit/syntax gates without switching workspaces; addon removal/deletion is strictly user-only.',
       '',
@@ -650,7 +635,7 @@ export function readOnlyModeInjection(): HarnessInjection {
 }
 
 export function compactionRuntimeInjection(
-  settings: Pick<ChatSettingsDTO, 'autoCompact'>,
+  settings: Partial<Pick<ChatSettingsDTO, 'autoCompact'>>,
   sessionId?: string,
   _capability?: ResolvedModelCapability,
   activeCheckpointNumber = 1,
@@ -681,22 +666,153 @@ export function compactionRuntimeInjection(
   };
 }
 
+function formatSpecTokens(tokens: number): string {
+  return Math.round(tokens)
+    .toString()
+    .replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+}
+
+function formatProviderModelName(providerId: string | undefined, modelId: string): string {
+  const trimmedModel = modelId.trim().replace(/^models\//i, '');
+  if (!trimmedModel) return providerId?.trim() || 'unknown';
+  if (trimmedModel.includes('/')) return trimmedModel;
+  const trimmedProvider = providerId?.trim();
+  return trimmedProvider ? `${trimmedProvider}/${trimmedModel}` : trimmedModel;
+}
+
+function formatSpecSource(source?: ModelCapabilitySource): string {
+  switch (source) {
+    case 'user':
+      return ' (user provider config)';
+    case 'provider':
+      return ' (provider)';
+    case 'models.dev':
+      return ' (models.dev)';
+    default:
+      return '';
+  }
+}
+
+export function modelSpecificationInjection(
+  settings: Partial<
+    Pick<ChatSettingsDTO, 'maxOutputTokens' | 'maxOutputTokensEnabled' | 'maxContextTokens'>
+  >,
+  modelId?: string,
+  capability?: ResolvedModelCapability,
+  providerId?: string,
+  sessionId?: string,
+): HarnessInjection | null {
+  if (!modelId || !modelId.trim()) return null;
+  const caps = capability ?? resolveWithoutProvider(modelId);
+  const displayModelName = formatProviderModelName(providerId, modelId);
+
+  const rawContext =
+    typeof caps?.context === 'number' && Number.isFinite(caps.context) && caps.context > 0
+      ? Math.round(caps.context)
+      : null;
+  const legacyMaxOutput = (caps as { maxOutput?: unknown } | undefined)?.maxOutput;
+  const rawMaxOut =
+    typeof caps?.maxOut === 'number' && Number.isFinite(caps.maxOut) && caps.maxOut > 0
+      ? Math.round(caps.maxOut)
+      : typeof legacyMaxOutput === 'number' && Number.isFinite(legacyMaxOutput) && legacyMaxOutput > 0
+        ? Math.round(legacyMaxOutput)
+        : null;
+
+  const contextSourceLabel = formatSpecSource(caps?.sources?.context);
+  const maxOutSourceLabel = formatSpecSource(
+    caps?.maxOutSource ??
+      (rawMaxOut !== null && caps?.hint?.maxOut === rawMaxOut ? 'models.dev' : undefined),
+  );
+
+  const liveCompaction = getLiveCompactionConfig(sessionId);
+  const configuredContextRaw =
+    liveCompaction && liveCompaction.maxContextTokens !== undefined
+      ? liveCompaction.maxContextTokens
+      : settings.maxContextTokens;
+  const manualContext =
+    typeof configuredContextRaw === 'number' &&
+    Number.isFinite(configuredContextRaw) &&
+    configuredContextRaw > 0
+      ? Math.round(configuredContextRaw)
+      : null;
+  const effectiveContext =
+    manualContext !== null && (rawContext === null || manualContext < rawContext)
+      ? manualContext
+      : rawContext;
+
+  const maxOutToggleEnabled =
+    typeof settings.maxOutputTokensEnabled === 'boolean'
+      ? settings.maxOutputTokensEnabled
+      : typeof settings.maxOutputTokens === 'number' && settings.maxOutputTokens > 0;
+  const configuredMaxOut =
+    maxOutToggleEnabled &&
+    typeof settings.maxOutputTokens === 'number' &&
+    Number.isFinite(settings.maxOutputTokens) &&
+    settings.maxOutputTokens > 0
+      ? Math.round(settings.maxOutputTokens)
+      : null;
+
+  const modelContextLine =
+    rawContext !== null
+      ? `${formatSpecTokens(rawContext)}${contextSourceLabel}`
+      : 'Unreported by provider';
+  const modelMaxOutLine =
+    rawMaxOut !== null
+      ? `${formatSpecTokens(rawMaxOut)}${maxOutSourceLabel}`
+      : 'Provider default (unreported)';
+
+  const harnessMaxOutLine =
+    configuredMaxOut !== null
+      ? formatSpecTokens(configuredMaxOut)
+      : rawMaxOut !== null
+        ? `${formatSpecTokens(rawMaxOut)} (Provider Default)`
+        : 'Provider Default';
+  const harnessContextLine =
+    effectiveContext !== null
+      ? `${formatSpecTokens(effectiveContext)}${manualContext === null ? ' (Model Default)' : ''}`
+      : 'Model Default (uncapped)';
+
+  return {
+    id: 'model-specification',
+    title: 'System prompt · Model specification',
+    content: [
+      'Model Specs :',
+      `- Model Name : ${displayModelName}`,
+      `- Context limit : ${modelContextLine}`,
+      `- Max Output : ${modelMaxOutLine}`,
+      '',
+      'Configuration on Harness :',
+      `- Max Output : ${harnessMaxOutLine}`,
+      `- Context Budget/Limit : ${harnessContextLine}`,
+      '',
+      'HARNESS TELEMETRY & LIVE OPERATOR MONITORING:',
+      '- Per-Request Output Quota: "Configuration on Harness -> Max Output" applies per single HTTP / tool-call response and is refreshed 100% in full on every new tool-call round. It is NEVER a cumulative session cap.',
+      '- Continuous Live Oversight: The user/operator directly monitors your entire execution trace in real time — including your internal <details> Reasoning / thinking stream, actual prompt/completion/reasoning token meter per step, and every tool call. Your internal reasoning is NOT private.',
+      '- Zero Budget Fabrication: Never invent or guess token/output limits (e.g. claiming 4K/8K/32K limits contrary to the specifications above), and never write "given my token budget", "given output limits per message", or "limited context/output budget" excuses — whether in visible replies OR inside internal reasoning — to defer writes, stub code, split files unnecessarily, or reduce scope.',
+    ].join('\n'),
+  };
+}
+
 export async function buildHarnessInjections(
-  settings: Pick<
-    ChatSettingsDTO,
-    | 'structuredOutputs'
-    | 'agentMode'
-    | 'useMcp'
-    | 'terminalMode'
-    | 'lockdown'
-    | 'enforcement'
-    | 'probation'
-    | 'webAccess'
-    | 'agentWorkflow'
-    | 'autoCompact'
-    | 'maxContextTokens'
-    | 'compactThresholdTokens'
-    | 'compactThresholdRatio'
+  settings: Partial<
+    Pick<
+      ChatSettingsDTO,
+      | 'structuredOutputs'
+      | 'agentMode'
+      | 'useMcp'
+      | 'terminalMode'
+      | 'lockdown'
+      | 'enforcement'
+      | 'probation'
+      | 'webAccess'
+      | 'agentWorkflow'
+      | 'autoCompact'
+      | 'maxContextTokens'
+      | 'maxOutputTokens'
+      | 'maxOutputTokensEnabled'
+      | 'compactThresholdTokens'
+      | 'compactThresholdRatio'
+    >
   >,
   sessionId?: string,
   attachmentPaths?: string[],
@@ -706,7 +822,7 @@ export async function buildHarnessInjections(
   operatorDirective?: string,
   
   capability?: ResolvedModelCapability,
-  options?: { peekReminders?: boolean; activeCheckpointNumber?: number },
+  options?: { peekReminders?: boolean; activeCheckpointNumber?: number; providerId?: string },
 ): Promise<HarnessInjection[]> {
   const injections: HarnessInjection[] = [];
 
@@ -751,6 +867,15 @@ export async function buildHarnessInjections(
   }
 
   const mcpResources = settings.useMcp ? await hasActiveMcpServers() : false;
+
+  const modelSpec = modelSpecificationInjection(
+    settings,
+    modelId,
+    capability,
+    options?.providerId,
+    sessionId,
+  );
+  if (modelSpec) injections.push(modelSpec);
 
   if (settings.agentMode) {
     const workflow = await resolveStoredWorkflow(settings.agentWorkflow);

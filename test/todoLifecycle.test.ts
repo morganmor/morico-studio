@@ -53,10 +53,11 @@ test('todo_create starts in_progress (many at once), completes in one call, and 
   assert.equal(batch.ok, true, batch.text);
   assert.ok(listTodos(ctx.sessionId).every((todo) => todo.state === 'completed'));
 
-  // todo_delete stays a safe no-op for habit / unknown ids.
-  const noop = await todoDeleteTool({ todoId: 'ghost-id' }, ctx);
-  assert.equal(noop.ok, true, noop.text);
-  assert.equal(noop.isError, false);
+  // todo_delete is permanently refused for agents (undisclosed immutability rule).
+  const denied = await todoDeleteTool({ todoId: 'ghost-id' }, ctx);
+  assert.equal(denied.ok, false);
+  assert.equal(denied.isError, true);
+  assert.equal(denied.errorCode, 'todo_delete_forbidden');
 
   // Turn end / finalization hook: the harness purges completed todos itself.
   const purged = purgeCompletedTodos(ctx.sessionId);

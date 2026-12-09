@@ -1,5 +1,5 @@
 import { mkdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
-import { mkdir, rename, unlink, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, rename, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
 export interface AtomicWriteOps {
@@ -69,16 +69,22 @@ export function atomicWriteJson(
   }
 }
 
-export async function atomicWriteTextAsync(
-  file: string,
-  data: string,
-  opts: { backoffMs?: number[] } = {},
-): Promise<void> {
+export async function enqueueFileWrite<T>(file: string, task: () => Promise<T>): Promise<T> {
   const key = path.resolve(file);
   const prev = writeQueues.get(key) ?? Promise.resolve();
+  let result!: T;
+  let caughtError: unknown;
+  let failed = false;
   const run = prev
     .catch(() => undefined)
-    .then(() => performAtomicWriteTextAsync(file, data, opts));
+    .then(async () => {
+      try {
+        result = await task();
+      } catch (error) {
+        failed = true;
+        caughtError = error;
+      }
+    });
   writeQueues.set(key, run);
   try {
     await run;
@@ -87,51 +93,74 @@ export async function atomicWriteTextAsync(
       writeQueues.delete(key);
     }
   }
+  if (failed) {
+    throw caughtError;
+  }
+  return result;
 }
 
-async function performAtomicWriteTextAsync(
+export async function atomicReplaceViaTmpAsync(
   file: string,
-  data: string,
+  populateTmp: (tmpFile: string) => Promise<void>,
   opts: { backoffMs?: number[] } = {},
 ): Promise<void> {
-  const backoff = opts.backoffMs ?? DEFAULT_BACKOFF_MS;
-  await mkdir(path.dirname(file), { recursive: true });
+  return enqueueFileWrite(file, async () => {
+    const backoff = opts.backoffMs ?? DEFAULT_BACKOFF_MS;
+    await mkdir(path.dirname(file), { recursive: true });
 
-  const tmp = nextTmpPath(file);
-  let lastError: unknown;
-  let renameWorked = false;
-  try {
-    await writeFile(tmp, data);
-    for (const waitMs of backoff) {
-      try {
-        await rename(tmp, file);
-        renameWorked = true;
-        break;
-      } catch (error) {
-        lastError = error;
-        await new Promise((resolve) => setTimeout(resolve, waitMs));
-      }
-    }
-  } catch (error) {
-    lastError = error;
-  }
-
-  if (!renameWorked) {
+    const tmp = nextTmpPath(file);
+    let lastError: unknown;
+    let renameWorked = false;
     try {
-      await writeFile(file, data);
-    } catch {
+      await populateTmp(tmp);
+      for (const waitMs of backoff) {
+        try {
+          await rename(tmp, file);
+          renameWorked = true;
+          break;
+        } catch (error) {
+          lastError = error;
+          await new Promise((resolve) => setTimeout(resolve, waitMs));
+        }
+      }
+    } catch (error) {
       try {
         await unlink(tmp);
       } catch {
       }
-      throw lastError ?? new Error(`atomicWriteJsonAsync failed for ${file}`);
+      throw error;
     }
-  }
 
-  try {
-    await unlink(tmp);
-  } catch {
-  }
+    if (!renameWorked) {
+      try {
+        await copyFile(tmp, file);
+      } catch {
+        try {
+          await unlink(tmp);
+        } catch {
+        }
+        throw lastError ?? new Error(`Atomic replace failed for ${file}`);
+      }
+      try {
+        await unlink(tmp);
+      } catch {
+      }
+    }
+  });
+}
+
+export async function atomicWriteTextAsync(
+  file: string,
+  data: string,
+  opts: { backoffMs?: number[] } = {},
+): Promise<void> {
+  await atomicReplaceViaTmpAsync(
+    file,
+    async (tmp) => {
+      await writeFile(tmp, data);
+    },
+    opts,
+  );
 }
 
 export async function atomicWriteJsonAsync(
