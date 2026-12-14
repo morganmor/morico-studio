@@ -17,6 +17,10 @@ import { isHarnessOpenFree } from './agents/harness-state.js';
 import { recordStreamInterception } from './agents/harness-state.js';
 import { appendReasoningRecon } from './agents/reasoning-recon.js';
 import {
+  createRunClassifier,
+  type ClassifierPendingInjection,
+} from './classifier.js';
+import {
   isCataloguedProvider,
   lookupExactProviderModel,
   lookupModelMetadata,
@@ -232,6 +236,8 @@ export interface ReasoningBlockEmitter {
   readonly violation: ReasoningViolation | null;
 
   readonly reasoningWindow: string;
+
+  consumeClassifierInjection: () => ClassifierPendingInjection | null;
 }
 
 export interface ReasoningReconOptions {
@@ -253,6 +259,7 @@ export function createReasoningBlockEmitter(
   // mid-flight, so no reprimand can ever re-enter the next turn.
   const watchdogEnabled = guard !== undefined && !isHarnessOpenFree(sessionId);
   const watchdog = watchdogEnabled ? createReasoningWatchdog() : null;
+  const runClassifier = recon?.skipRecon === true ? null : createRunClassifier();
   let violation: ReasoningViolation | null = null;
   return {
     push(text) {
@@ -279,6 +286,7 @@ export function createReasoningBlockEmitter(
       openId = null;
       if (current.trim()) {
         lastClosed = current;
+        runClassifier?.inspectReasoning(current);
         if (recon?.skipRecon !== true) {
           appendReasoningRecon({
             sessionId,
@@ -300,6 +308,12 @@ export function createReasoningBlockEmitter(
     },
     get reasoningWindow() {
       return watchdog?.snapshot() ?? '';
+    },
+    consumeClassifierInjection() {
+      if (openId !== null && current.trim()) {
+        runClassifier?.inspectReasoning(current);
+      }
+      return runClassifier?.consumeInjection() ?? null;
     },
   };
 }

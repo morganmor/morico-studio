@@ -19,6 +19,7 @@ import type {
   ConversationSummary,
   Density,
   FontFamily,
+  GateAutoDecisionMode,
   Goal,
   ImageSession,
   ImageSessionItem,
@@ -34,10 +35,20 @@ import type {
   ThemeMode,
   Turn,
   TurnPatch,
+  TurnSegment,
   ViewId,
+  WallpaperAsset,
+  WallpaperSettings,
 } from '../types';
 import { transitionAppearance } from '../lib/appearance';
-import { clearLegacyConversations, readLegacyConversations, storage, uid } from '../lib/storage';
+import {
+  clearLegacyConversations,
+  DEFAULT_WALLPAPER_SETTINGS,
+  normalizeWallpaperSettings,
+  readLegacyConversations,
+  storage,
+  uid,
+} from '../lib/storage';
 import {
   abortCompaction,
   allCoveredTurnIds,
@@ -53,16 +64,131 @@ import { isGhostTurn, withSegmentIds } from '../lib/turns';
 import {
   beaconPatchConversationConfig,
   beaconSyncConversations,
+  deleteWallpaperImage,
   fetchConversationDetail,
   fetchConversationSummaries,
+  fetchWallpaperMeta,
   getLastConfigPatchFailureDetail,
   getLastSyncFailureDetail,
   patchConversationConfig,
   recomputeConversationContextApi,
   syncConversations,
   trimConversationReasoningApi,
+  uploadWallpaperImage,
+  uploadWallpaperVariant,
   type ConversationConfigPatchPayload,
 } from '../lib/api';
+import {
+  generateWallpaperVariants,
+  wallpaperVariantSyncMode,
+  type GeneratedWallpaperVariant,
+} from '../lib/wallpaperProcessor';
+
+const WALLPAPER_CACHE_KEY = 'moriko.boot.wallpaper.v2';
+const WALLPAPER_MAX_BYTES = 25 * 1024 * 1024;
+const WALLPAPER_ALLOWED_MIMES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+  'image/avif',
+  'image/bmp',
+]);
+const WALLPAPER_ALLOWED_EXT_RE = /\.(png|jpe?g|webp|gif|avif|bmp)$/i;
+
+let wallpaperSyncInFlightKey: string | null = null;
+let wallpaperBlurDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+
+function readCachedWallpaperAsset(): WallpaperAsset | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = localStorage.getItem(WALLPAPER_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<WallpaperAsset> | null;
+    const displaySharpUrl = parsed?.variants?.['display-sharp']?.url;
+    if (
+      parsed &&
+      typeof parsed.id === 'string' &&
+      typeof parsed.url === 'string' &&
+      parsed.url.startsWith('/api/appearance/wallpaper/image/') &&
+      typeof displaySharpUrl === 'string' &&
+      displaySharpUrl.startsWith('/api/appearance/wallpaper/variant/')
+    ) {
+      return parsed as WallpaperAsset;
+    }
+  } catch {
+  }
+  return null;
+}
+
+function writeCachedWallpaperAsset(asset: WallpaperAsset | null): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (asset && asset.variants?.['display-sharp']?.url) {
+      localStorage.setItem(WALLPAPER_CACHE_KEY, JSON.stringify(asset));
+    } else {
+      localStorage.removeItem(WALLPAPER_CACHE_KEY);
+    }
+  } catch {
+  }
+}
+
+async function persistWallpaperVariants(
+  id: string,
+  variants: GeneratedWallpaperVariant[],
+): Promise<WallpaperAsset> {
+  const responses = await Promise.all(
+    variants.map((entry) =>
+      uploadWallpaperVariant(id, entry.name, entry.blob, {
+        width: entry.width,
+        height: entry.height,
+        blurRadius: entry.blurRadius,
+        pipelineVersion: entry.pipelineVersion,
+      }),
+    ),
+  );
+  const latest = responses[responses.length - 1];
+  const mergedVariants: NonNullable<WallpaperAsset['variants']> = {
+    ...(latest.variants ?? {}),
+  };
+  for (const resp of responses) {
+    if (!resp.variants) continue;
+    for (const [key, info] of Object.entries(resp.variants)) {
+      if (info) mergedVariants[key as keyof NonNullable<WallpaperAsset['variants']>] = info;
+    }
+  }
+  return { ...latest, variants: mergedVariants };
+}
+
+async function probeImageDimensions(file: File): Promise<{ width: number; height: number } | undefined> {
+  if (typeof window === 'undefined') return undefined;
+  try {
+    if (typeof createImageBitmap === 'function') {
+      const bitmap = await createImageBitmap(file);
+      const dims = { width: bitmap.width, height: bitmap.height };
+      bitmap.close();
+      if (dims.width > 0 && dims.height > 0) return dims;
+    }
+  } catch {
+  }
+  return new Promise((resolve) => {
+    const objectUrl = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      const dims =
+        img.naturalWidth > 0 && img.naturalHeight > 0
+          ? { width: img.naturalWidth, height: img.naturalHeight }
+          : undefined;
+      URL.revokeObjectURL(objectUrl);
+      resolve(dims);
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(objectUrl);
+      resolve(undefined);
+    };
+    img.src = objectUrl;
+  });
+}
 
 export const DEFAULT_SETTINGS: ChatSettings = {
   systemInstruction: '',
@@ -93,6 +219,7 @@ export const DEFAULT_SETTINGS: ChatSettings = {
   enforcement: { level: 0, mode: 'manual', message: '' },
   probation: { enabled: false },
   muteOutput: false,
+  gateAutoDecision: 'off',
 };
 
 interface AppState {
@@ -180,6 +307,7 @@ interface AppState {
     verdict: 'accept' | 'reject',
     reason: string,
     updatedContract?: import('../types').TodoContract,
+    updatedContracts?: import('../types').TodoContract[],
   ) => Promise<void>;
 
   pendingReviews: ReviewUserRequest[];
@@ -226,10 +354,16 @@ interface AppState {
   density: Density;
   
   ambient: boolean;
+  wallpaper: WallpaperSettings;
+  wallpaperAsset: WallpaperAsset | null;
+  wallpaperLoaded: boolean;
+  wallpaperUploading: boolean;
+  wallpaperOptimizing: boolean;
   
   reduceMotion: boolean | null;
   
   confirmDel: boolean;
+  gateAutoDecision: GateAutoDecisionMode;
   
   pendingConfirmDelete: string | null;
   
@@ -255,6 +389,18 @@ interface AppState {
   compactingId: string | null;
   
   liveContext: Record<string, LiveContextTelemetry>;
+  workspacePeerSessions: import('../types').WorkspacePeerSession[];
+  patchLiveStreamTelemetry: (
+    conversationId: string,
+    patch: Pick<
+      LiveContextTelemetry,
+      'tokensPerSec' | 'ttftMs' | 'streamPhase' | 'streamOutputTokens' | 'streamReasoningTokens'
+    > | null,
+  ) => void;
+  syncWorkspacePeers: (
+    sessions: import('../types').WorkspacePeerSession[],
+    scope?: { workspaceId?: string; workspacePath?: string },
+  ) => void;
   
   stoppedRuns: Record<string, true>;
   markRunStopped: (id: string) => void;
@@ -393,13 +539,21 @@ interface AppState {
   recomputeContext: (conversationId: string) => Promise<LiveContextTelemetry | null>;
   adoptServerSummary: (summary: ConversationSummary) => void;
   
-  patchConversation: (conversationId: string, patch: Partial<Conversation>) => void;
+  patchConversation: (
+    conversationId: string,
+    patch: Partial<Conversation>,
+    options?: { skipServerConfigSync?: boolean },
+  ) => void;
   
   setConversationGoals: (conversationId: string, goals: Goal[]) => void;
   
   setConversationTodos: (conversationId: string, todos: Todo[]) => void;
   
-  updateSettings: (patch: Partial<ChatSettings>, conversationId?: string) => void;
+  updateSettings: (
+    patch: Partial<ChatSettings>,
+    conversationId?: string,
+    options?: { skipServerConfigSync?: boolean },
+  ) => void;
 
   setView: (view: ViewId) => void;
   toggleSidebar: () => void;
@@ -430,10 +584,16 @@ interface AppState {
   setAccent: (accent: Accent) => void;
   setDensity: (density: Density) => void;
   setAmbient: (ambient: boolean) => void;
+  loadWallpaperAsset: () => Promise<void>;
+  uploadWallpaper: (file: File) => Promise<WallpaperAsset | null>;
+  removeWallpaper: () => Promise<void>;
+  updateWallpaper: (patch: Partial<WallpaperSettings>) => void;
+  resetWallpaperAppearance: () => void;
   
   setReduceMotion: (reduceMotion: boolean | null) => void;
   
   setConfirmDel: (confirmDel: boolean) => void;
+  setGateAutoDecision: (mode: GateAutoDecisionMode) => void;
   setFontScale: (scale: number) => void;
   setContextScale: (scale: number) => void;
   setContextWidth: (width: number) => void;
@@ -617,6 +777,20 @@ function recordConversationTurnsSynced(conversationId: string, turns: Turn[]): v
   syncedTurnMap.set(conversationId, byId);
 }
 
+export function recordMirroredTurnSynced(conversationId: string, turnId: string): void {
+  if (!conversationId || !turnId) return;
+  const conv = useStore.getState().conversations.find((entry) => entry.id === conversationId);
+  const turn = conv?.turns.find((entry) => entry.id === turnId);
+  if (!turn) return;
+  let byId = syncedTurnMap.get(conversationId);
+  if (!byId) {
+    byId = new Map<string, Turn>();
+    syncedTurnMap.set(conversationId, byId);
+  }
+  byId.set(turnId, turn);
+  syncedTurnCount.set(conversationId, Math.max(syncedTurnCount.get(conversationId) ?? 0, conv?.turns.length ?? 0));
+}
+
 function recordConversationSynced(conversation: Conversation): void {
   syncedRef.set(conversation.id, conversation);
   serverKnownIds.add(conversation.id);
@@ -699,7 +873,10 @@ function applyServerSummaryMeta(
     });
     const nextLiveMap =
       nextLive !== undefined
-        ? { ...prev.liveContext, [conversationId]: nextLive }
+        ? {
+            ...prev.liveContext,
+            [conversationId]: preserveLiveStreamTelemetry(prev.liveContext[conversationId], nextLive),
+          }
         : prev.liveContext;
     return {
       conversations: nextConversations,
@@ -853,6 +1030,10 @@ function mergeServerSettings(raw?: Partial<ChatSettings> | null): ChatSettings {
         : typeof raw.maxOutputTokens === 'number' && raw.maxOutputTokens > 0,
     enforcement: { ...DEFAULT_SETTINGS.enforcement, ...raw.enforcement },
     probation: { ...DEFAULT_SETTINGS.probation, ...raw.probation },
+    gateAutoDecision:
+      raw.gateAutoDecision === 'accept' || raw.gateAutoDecision === 'reject'
+        ? raw.gateAutoDecision
+        : DEFAULT_SETTINGS.gateAutoDecision,
   };
 }
 
@@ -869,6 +1050,51 @@ function pickNewerLiveContext(
   return second.liveContextTokens >= first.liveContextTokens ? second : first;
 }
 
+function preserveLiveStreamTelemetry(
+  current: LiveContextTelemetry | undefined,
+  next: LiveContextTelemetry,
+): LiveContextTelemetry {
+  if (!current) return next;
+  const hasTransient =
+    current.tokensPerSec !== undefined ||
+    current.ttftMs !== undefined ||
+    current.streamPhase !== undefined ||
+    current.streamOutputTokens !== undefined ||
+    current.streamReasoningTokens !== undefined;
+  if (!hasTransient) return next;
+  const tokensPerSec = next.tokensPerSec ?? current.tokensPerSec;
+  const ttftMs = next.ttftMs ?? current.ttftMs;
+  const streamPhase =
+    next.streamPhase !== undefined && next.streamPhase !== 'connecting'
+      ? next.streamPhase
+      : current.streamPhase;
+  const streamOutputTokens =
+    next.streamOutputTokens !== undefined || current.streamOutputTokens !== undefined
+      ? Math.max(next.streamOutputTokens ?? 0, current.streamOutputTokens ?? 0) || undefined
+      : undefined;
+  const streamReasoningTokens =
+    next.streamReasoningTokens !== undefined || current.streamReasoningTokens !== undefined
+      ? Math.max(next.streamReasoningTokens ?? 0, current.streamReasoningTokens ?? 0) || undefined
+      : undefined;
+  if (
+    next.tokensPerSec === tokensPerSec &&
+    next.ttftMs === ttftMs &&
+    next.streamPhase === streamPhase &&
+    next.streamOutputTokens === streamOutputTokens &&
+    next.streamReasoningTokens === streamReasoningTokens
+  ) {
+    return next;
+  }
+  return {
+    ...next,
+    ...(tokensPerSec !== undefined ? { tokensPerSec } : {}),
+    ...(ttftMs !== undefined ? { ttftMs } : {}),
+    ...(streamPhase !== undefined ? { streamPhase } : {}),
+    ...(streamOutputTokens !== undefined ? { streamOutputTokens } : {}),
+    ...(streamReasoningTokens !== undefined ? { streamReasoningTokens } : {}),
+  };
+}
+
 function mergeLiveContextFromConversations(
   current: Record<string, LiveContextTelemetry>,
   conversations: Conversation[],
@@ -878,9 +1104,10 @@ function mergeLiveContextFromConversations(
   for (const convo of conversations) {
     const serverLive = convo.liveContext;
     if (!serverLive) continue;
-    const merged = pickNewerLiveContext(next[convo.id], serverLive);
-    if (merged && merged !== next[convo.id]) {
-      next[convo.id] = merged;
+    const prevEntry = next[convo.id];
+    const merged = pickNewerLiveContext(prevEntry, serverLive);
+    if (merged && merged !== prevEntry) {
+      next[convo.id] = preserveLiveStreamTelemetry(prevEntry, merged);
       changed = true;
     }
   }
@@ -1232,6 +1459,21 @@ async function doServerSync(): Promise<void> {
 
   for (const { conversationId, turnId } of batch.turnDeletions) {
     consumeTurnDeletions(conversationId, [turnId]);
+  }
+  for (const upserted of batch.upsert) {
+    if (upserted.turnsLoaded !== false) {
+      let tmap = syncedTurnMap.get(upserted.id);
+      if (!tmap) {
+        tmap = new Map<string, Turn>();
+        syncedTurnMap.set(upserted.id, tmap);
+      }
+      const isGen = generatingConversationIds().has(upserted.id);
+      const tail = upserted.turns[upserted.turns.length - 1];
+      for (const turn of upserted.turns) {
+        if (isGen && turn === tail && turn.role === 'assistant') continue;
+        tmap.set(turn.id, turn);
+      }
+    }
   }
   for (const patch of batch.turnPatches) {
     let tmap = syncedTurnMap.get(patch.conversationId);
@@ -1753,8 +1995,14 @@ export const useStore = create<AppState>((set, get) => ({
   accent: storage.loadAccent(),
   density: storage.loadDensity(),
   ambient: storage.loadAmbient(),
+  wallpaper: storage.loadWallpaper(),
+  wallpaperAsset: readCachedWallpaperAsset(),
+  wallpaperLoaded: false,
+  wallpaperUploading: false,
+  wallpaperOptimizing: false,
   reduceMotion: storage.loadReduceMotion(),
   confirmDel: storage.loadConfirmDel(),
+  gateAutoDecision: storage.loadGateAutoDecision(),
   pendingConfirmDelete: null,
   fontScale: 1,
   contextScale: storage.loadContextScale(),
@@ -1771,6 +2019,7 @@ export const useStore = create<AppState>((set, get) => ({
   genStartedAt: storage.loadGenStartedAt(),
   compactingId: null,
   liveContext: {},
+  workspacePeerSessions: [],
   stoppedRuns: {},
   pendingSteers: {},
   crashedRuns: {},
@@ -2524,19 +2773,25 @@ export const useStore = create<AppState>((set, get) => ({
     set({ pendingOperatorGates: requests });
   },
 
-  resolveOperatorGate: async (id, verdict, reason, updatedContract) => {
+  resolveOperatorGate: async (id, verdict, reason, updatedContract, updatedContracts) => {
     const gate = get().pendingOperatorGates.find((entry) => entry.id === id);
     const { decideOperatorGate, fetchTodos } = await import('../lib/api');
     try {
-      await decideOperatorGate(id, verdict, reason, updatedContract);
+      await decideOperatorGate(id, verdict, reason, updatedContract, updatedContracts);
     } catch (error) {
-      get().showNotice('gate.decideFailed', undefined, {
-        detail: error instanceof Error ? error.message : undefined,
-      });
-      return;
+      const detail = error instanceof Error ? error.message : undefined;
+      if (!detail || !/not found or already resolved/i.test(detail)) {
+        get().showNotice('gate.decideFailed', undefined, { detail });
+        return;
+      }
     }
     get().removeOperatorGate(id);
-    if (gate?.kind === 'todo_contract_review' && gate.sessionId) {
+    if (
+      (gate?.kind === 'todo_contract_review' ||
+        gate?.kind === 'todo_delivery_review' ||
+        gate?.kind === 'todo_scope_add_review') &&
+      gate.sessionId
+    ) {
       try {
         const fresh = await fetchTodos(gate.sessionId);
         get().setConversationTodos(gate.sessionId, fresh);
@@ -2769,7 +3024,7 @@ export const useStore = create<AppState>((set, get) => ({
           ? {
               ...conversation,
               title: title.trim() || 'New chat',
-              // (the reported "sesi dinamai acak" bug). The bump also moves
+              // Prevents stale sync from overwriting renamed sessions. The bump also moves
               updatedAt: Date.now(),
               rev: (conversation.rev ?? 0) + 1,
             }
@@ -2927,7 +3182,7 @@ export const useStore = create<AppState>((set, get) => ({
     markTurnsTombstone([...drop]);
     // regenerate→second-tab→two-replies bug). The sync batch turns these into
     rememberTurnDeletion(conversationId, [...drop]);
-    // on every sync (the reported hapus→muncul-lagi bug).
+    // Prevent deleted turns from reappearing on subsequent syncs.
     const next = get().conversations.map((entry) =>
       entry.id === conversationId
         ? {
@@ -3167,15 +3422,66 @@ export const useStore = create<AppState>((set, get) => ({
 
   upsertHarnessEvent: (conversationId, turn) => {
     const safeTurn: Turn = { ...turn, content: typeof turn.content === 'string' ? turn.content : '' };
+    const isGenerating = Boolean(get().genRunning[conversationId]);
     const next = get().conversations.map((conversation) => {
       if (conversation.id !== conversationId) return conversation;
+      // Never append a standalone `kind: 'harness-event'` turn after a live streaming
+      // assistant turn — that breaks the server's O(1) tail-seek segment append order.
+      // Instead, fold it directly into the active trailing assistant turn's segments.
+      if (isGenerating && safeTurn.kind === 'harness-event') {
+        const lastTurn = conversation.turns[conversation.turns.length - 1];
+        if (lastTurn && lastTurn.role === 'assistant' && lastTurn.kind === undefined) {
+          const prevSegments = lastTurn.segments ?? [];
+          const prevEvents = lastTurn.harnessEvents ?? [];
+          if (
+            prevSegments.some((seg) => seg.type === 'harness_event' && seg.id === safeTurn.id) ||
+            prevEvents.some((ev) => ev.id === safeTurn.id)
+          ) {
+            return conversation;
+          }
+          const cleanText = safeTurn.content.replace(/^\[[^\]]+\] \[[^\]]+\] /, '');
+          const eventEntry: import('../types').TurnHarnessEvent = {
+            id: safeTurn.id,
+            addonId: safeTurn.eventAddon ?? 'addon',
+            level: safeTurn.eventLevel ?? 'info',
+            text: cleanText,
+            at: safeTurn.createdAt,
+            afterSegmentIndex: prevSegments.length,
+            ...(safeTurn.configMeta ? { configMeta: safeTurn.configMeta } : {}),
+          };
+          const eventSeg: TurnSegment = {
+            type: 'harness_event',
+            id: eventEntry.id,
+            addonId: eventEntry.addonId,
+            level: eventEntry.level,
+            text: eventEntry.text,
+            at: eventEntry.at,
+            ...(eventEntry.configMeta ? { configMeta: eventEntry.configMeta } : {}),
+          };
+          return {
+            ...conversation,
+            turns: conversation.turns.map((entry, idx) =>
+              idx === conversation.turns.length - 1
+                ? {
+                    ...entry,
+                    segments: [...prevSegments, eventSeg],
+                    harnessEvents: [...prevEvents, eventEntry],
+                  }
+                : entry,
+            ),
+            rev: (conversation.rev ?? 0) + 1,
+            updatedAt: Math.max(Date.now(), conversation.updatedAt + 1),
+          };
+        }
+      }
       const exists = conversation.turns.some((entry) => entry.id === safeTurn.id);
       return {
         ...conversation,
         turns: exists
           ? conversation.turns.map((entry) => (entry.id === safeTurn.id ? safeTurn : entry))
           : [...conversation.turns, safeTurn],
-        updatedAt: Date.now(),
+        rev: (conversation.rev ?? 0) + 1,
+        updatedAt: Math.max(Date.now(), conversation.updatedAt + 1),
       };
     });
     set({ conversations: next });
@@ -3338,7 +3644,7 @@ export const useStore = create<AppState>((set, get) => ({
     applyServerSummaryMeta(summary.id, summary);
   },
 
-  patchConversation: (conversationId, patch) => {
+  patchConversation: (conversationId, patch, options) => {
     const now = Date.now();
     const next = get().conversations.map((conversation) =>
       conversation.id === conversationId
@@ -3351,11 +3657,12 @@ export const useStore = create<AppState>((set, get) => ({
         : conversation,
     );
     if (
-      'settings' in patch ||
-      'trust' in patch ||
-      'compaction' in patch ||
-      'providerId' in patch ||
-      'model' in patch
+      !options?.skipServerConfigSync &&
+      ('settings' in patch ||
+        'trust' in patch ||
+        'compaction' in patch ||
+        'providerId' in patch ||
+        'model' in patch)
     ) {
       settingsDirtyIds.add(conversationId);
     }
@@ -3365,14 +3672,14 @@ export const useStore = create<AppState>((set, get) => ({
     if (!isTrustOnly) {
       persist(next);
     }
-    if ('trust' in patch) {
+    if ('trust' in patch && !options?.skipServerConfigSync) {
       void commitConfigToServer(
         conversationId,
         { trust: patch.trust ?? null },
         { immediate: true },
       );
     }
-    // 2026-10 BUGFIX: "Move to workspace" dari pill TopBar dulu hanya mem-
+    // Sync active agent workspace when moving a conversation from the TopBar pill.
     if (patch.workspaceId) {
       void get().setActiveAgentWorkspace(patch.workspaceId, conversationId).catch(() => {});
     }
@@ -3394,7 +3701,7 @@ export const useStore = create<AppState>((set, get) => ({
     }));
   },
 
-  updateSettings: (patch, conversationId) => {
+  updateSettings: (patch, conversationId, options) => {
     const conversation = conversationId
       ? get().conversations.find((entry) => entry.id === conversationId)
       : get().activeConversation();
@@ -3431,30 +3738,34 @@ export const useStore = create<AppState>((set, get) => ({
           }
         : entry,
     );
-    settingsDirtyIds.add(conversation.id);
+    if (!options?.skipServerConfigSync) {
+      settingsDirtyIds.add(conversation.id);
+    }
     set({
       conversations: next,
       pendingSettings: nextPending,
     });
-    const hasTogglePatch =
-      'temperatureEnabled' in patch ||
-      'topPEnabled' in patch ||
-      'maxOutputTokensEnabled' in patch;
-    const hasHighFreqPatch =
-      !hasTogglePatch &&
-      ('systemInstruction' in patch ||
-        'temperature' in patch ||
-        'topP' in patch ||
-        'maxOutputTokens' in patch);
-    void commitConfigToServer(
-      conversation.id,
-      {
-        settings: nextSettings,
-        providerId: conversation.providerId,
-        model: conversation.model,
-      },
-      { immediate: !hasHighFreqPatch },
-    );
+    if (!options?.skipServerConfigSync) {
+      const hasTogglePatch =
+        'temperatureEnabled' in patch ||
+        'topPEnabled' in patch ||
+        'maxOutputTokensEnabled' in patch;
+      const hasHighFreqPatch =
+        !hasTogglePatch &&
+        ('systemInstruction' in patch ||
+          'temperature' in patch ||
+          'topP' in patch ||
+          'maxOutputTokens' in patch);
+      void commitConfigToServer(
+        conversation.id,
+        {
+          settings: nextSettings,
+          providerId: conversation.providerId,
+          model: conversation.model,
+        },
+        { immediate: !hasHighFreqPatch },
+      );
+    }
 
     if ('webAccess' in patch) {
       void setWebAccessRemote(patch.webAccess === true, conversation.id);
@@ -3557,6 +3868,167 @@ export const useStore = create<AppState>((set, get) => ({
     set({ ambient });
     storage.saveAmbient(ambient);
   },
+  loadWallpaperAsset: async () => {
+    try {
+      const asset = await fetchWallpaperMeta();
+      writeCachedWallpaperAsset(asset);
+      set({ wallpaperAsset: asset, wallpaperLoaded: true });
+
+      const focusBlur = get().wallpaper.focusBlur;
+      const syncMode = wallpaperVariantSyncMode(asset, focusBlur);
+      if (asset && syncMode !== 'none') {
+        const key = `${asset.id}:${syncMode}:${Math.round(focusBlur)}`;
+        if (wallpaperSyncInFlightKey === key) return;
+        wallpaperSyncInFlightKey = key;
+        set({ wallpaperOptimizing: true });
+        try {
+          const sourceUrl =
+            syncMode === 'blur-only' && asset.variants?.['display-sharp']?.url
+              ? asset.variants['display-sharp'].url
+              : asset.url;
+          const resp = await fetch(sourceUrl);
+          if (!resp.ok) throw new Error(`wallpaper fetch failed (${resp.status})`);
+          const blob = await resp.blob();
+          const processed = await generateWallpaperVariants(blob, {
+            mode: syncMode,
+            focusBlur,
+          });
+          if (get().wallpaperAsset?.id !== asset.id) return;
+          const updated = await persistWallpaperVariants(asset.id, processed.variants);
+          if (get().wallpaperAsset?.id !== asset.id) return;
+          writeCachedWallpaperAsset(updated);
+          set({ wallpaperAsset: updated });
+        } catch {
+        } finally {
+          if (wallpaperSyncInFlightKey === key) wallpaperSyncInFlightKey = null;
+          set({ wallpaperOptimizing: false });
+        }
+      }
+    } catch {
+      set({ wallpaperLoaded: true });
+    }
+  },
+  uploadWallpaper: async (file) => {
+    const mimeOk = file.type
+      ? WALLPAPER_ALLOWED_MIMES.has(file.type.toLowerCase())
+      : WALLPAPER_ALLOWED_EXT_RE.test(file.name);
+    if (!mimeOk) {
+      get().showNotice('wallpaper.invalidType');
+      return null;
+    }
+    if (file.size <= 0 || file.size > WALLPAPER_MAX_BYTES) {
+      get().showNotice('wallpaper.tooLarge');
+      return null;
+    }
+    set({ wallpaperUploading: true, wallpaperOptimizing: true });
+    try {
+      const focusBlur = get().wallpaper.focusBlur;
+      const dims = await probeImageDimensions(file);
+      const [masterAsset, processed] = await Promise.all([
+        uploadWallpaperImage(file, dims),
+        generateWallpaperVariants(file, { mode: 'all', focusBlur }),
+      ]);
+      const asset = await persistWallpaperVariants(masterAsset.id, processed.variants);
+      writeCachedWallpaperAsset(asset);
+      const nextSettings = normalizeWallpaperSettings({ ...get().wallpaper, enabled: true });
+      storage.saveWallpaper(nextSettings);
+      set({
+        wallpaperAsset: asset,
+        wallpaperLoaded: true,
+        wallpaperUploading: false,
+        wallpaperOptimizing: false,
+        wallpaper: nextSettings,
+      });
+      get().showNotice('wallpaper.saved');
+      return asset;
+    } catch (error) {
+      set({ wallpaperUploading: false, wallpaperOptimizing: false });
+      get().showNotice('wallpaper.uploadFailed', undefined, {
+        detail: error instanceof Error ? error.message : String(error),
+      });
+      return null;
+    }
+  },
+  removeWallpaper: async () => {
+    if (wallpaperBlurDebounceTimer !== null) {
+      clearTimeout(wallpaperBlurDebounceTimer);
+      wallpaperBlurDebounceTimer = null;
+    }
+    set({ wallpaperUploading: true });
+    try {
+      await deleteWallpaperImage();
+      writeCachedWallpaperAsset(null);
+      set({
+        wallpaperAsset: null,
+        wallpaperLoaded: true,
+        wallpaperUploading: false,
+        wallpaperOptimizing: false,
+      });
+      get().showNotice('wallpaper.removed');
+    } catch (error) {
+      set({ wallpaperUploading: false });
+      get().showNotice('wallpaper.uploadFailed', undefined, {
+        detail: error instanceof Error ? error.message : String(error),
+      });
+    }
+  },
+  updateWallpaper: (patch) => {
+    const prevFocusBlur = get().wallpaper.focusBlur;
+    const next = normalizeWallpaperSettings({ ...get().wallpaper, ...patch });
+    set({ wallpaper: next });
+    storage.saveWallpaper(next);
+    if (next.focusBlur !== prevFocusBlur && get().wallpaperAsset) {
+      if (wallpaperBlurDebounceTimer !== null) clearTimeout(wallpaperBlurDebounceTimer);
+      wallpaperBlurDebounceTimer = setTimeout(() => {
+        wallpaperBlurDebounceTimer = null;
+        const current = get().wallpaperAsset;
+        const targetBlur = get().wallpaper.focusBlur;
+        if (!current) return;
+        const syncMode = wallpaperVariantSyncMode(current, targetBlur);
+        if (syncMode === 'none') return;
+        const key = `${current.id}:${syncMode}:${Math.round(targetBlur)}`;
+        if (wallpaperSyncInFlightKey === key) return;
+        wallpaperSyncInFlightKey = key;
+        set({ wallpaperOptimizing: true });
+        void (async () => {
+          try {
+            const sourceUrl =
+              syncMode === 'blur-only' && current.variants?.['display-sharp']?.url
+                ? current.variants['display-sharp'].url
+                : current.url;
+            const resp = await fetch(sourceUrl);
+            if (!resp.ok) return;
+            const blob = await resp.blob();
+            const processed = await generateWallpaperVariants(blob, {
+              mode: syncMode,
+              focusBlur: targetBlur,
+            });
+            if (get().wallpaperAsset?.id !== current.id) return;
+            const updated = await persistWallpaperVariants(current.id, processed.variants);
+            if (get().wallpaperAsset?.id !== current.id) return;
+            writeCachedWallpaperAsset(updated);
+            set({ wallpaperAsset: updated });
+          } catch {
+          } finally {
+            if (wallpaperSyncInFlightKey === key) wallpaperSyncInFlightKey = null;
+            set({ wallpaperOptimizing: false });
+          }
+        })();
+      }, 140);
+    }
+  },
+  resetWallpaperAppearance: () => {
+    const prevFocusBlur = get().wallpaper.focusBlur;
+    const next = normalizeWallpaperSettings({
+      ...DEFAULT_WALLPAPER_SETTINGS,
+      enabled: get().wallpaper.enabled,
+    });
+    set({ wallpaper: next });
+    storage.saveWallpaper(next);
+    if (next.focusBlur !== prevFocusBlur && get().wallpaperAsset) {
+      void get().loadWallpaperAsset();
+    }
+  },
   setReduceMotion: (reduceMotion) => {
     set({ reduceMotion });
     storage.saveReduceMotion(reduceMotion);
@@ -3564,6 +4036,10 @@ export const useStore = create<AppState>((set, get) => ({
   setConfirmDel: (confirmDel) => {
     set({ confirmDel });
     storage.saveConfirmDel(confirmDel);
+  },
+  setGateAutoDecision: (gateAutoDecision) => {
+    set({ gateAutoDecision });
+    storage.saveGateAutoDecision(gateAutoDecision);
   },
   setFontScale: () => {
     set({ fontScale: 1 });
@@ -3619,10 +4095,11 @@ export const useStore = create<AppState>((set, get) => ({
       const nextLiveMap = { ...state.liveContext };
       let resolved: LiveContextTelemetry | undefined;
       if (telemetry) {
-        resolved = force
+        const base = force
           ? telemetry
           : (pickNewerLiveContext(currentLive, telemetry) ?? telemetry);
-        nextLiveMap[conversationId] = resolved;
+        resolved = base;
+        nextLiveMap[conversationId] = preserveLiveStreamTelemetry(currentLive, base);
       } else {
         delete nextLiveMap[conversationId];
       }
@@ -3730,6 +4207,125 @@ export const useStore = create<AppState>((set, get) => ({
       if (run) crashedRuns[id] = run;
       else delete crashedRuns[id];
       return { crashedRuns };
+    }),
+
+  patchLiveStreamTelemetry: (conversationId, patch) =>
+    set((state) => {
+      if (!conversationId) return state;
+      const existing = state.liveContext[conversationId];
+      if (patch === null) {
+        if (
+          !existing ||
+          (existing.tokensPerSec === undefined &&
+            existing.streamPhase === undefined &&
+            existing.ttftMs === undefined &&
+            existing.streamOutputTokens === undefined &&
+            existing.streamReasoningTokens === undefined)
+        ) {
+          return state;
+        }
+        const cleaned = { ...existing };
+        delete cleaned.tokensPerSec;
+        delete cleaned.ttftMs;
+        delete cleaned.streamPhase;
+        delete cleaned.streamOutputTokens;
+        delete cleaned.streamReasoningTokens;
+        return { liveContext: { ...state.liveContext, [conversationId]: cleaned } };
+      }
+      const base: LiveContextTelemetry = existing ?? {
+        promptTokens: 0,
+        completionTokens: 0,
+        addedTokens: 0,
+        liveContextTokens: 0,
+        contextLimit: null,
+        ratio: null,
+        at: Date.now(),
+      };
+      const mergedTps =
+        typeof patch.tokensPerSec === 'number' && patch.tokensPerSec > 0
+          ? patch.tokensPerSec
+          : base.tokensPerSec;
+      const mergedTtft =
+        typeof patch.ttftMs === 'number' && patch.ttftMs >= 0 ? patch.ttftMs : base.ttftMs;
+      const mergedOut =
+        typeof patch.streamOutputTokens === 'number' && patch.streamOutputTokens > 0
+          ? Math.max(base.streamOutputTokens ?? 0, patch.streamOutputTokens)
+          : base.streamOutputTokens;
+      const mergedReason =
+        typeof patch.streamReasoningTokens === 'number' && patch.streamReasoningTokens > 0
+          ? Math.max(base.streamReasoningTokens ?? 0, patch.streamReasoningTokens)
+          : base.streamReasoningTokens;
+      const mergedPhase =
+        patch.streamPhase !== undefined && patch.streamPhase !== 'connecting'
+          ? patch.streamPhase
+          : base.streamPhase;
+      if (
+        base.tokensPerSec === mergedTps &&
+        base.streamPhase === mergedPhase &&
+        base.ttftMs === mergedTtft &&
+        base.streamOutputTokens === mergedOut &&
+        base.streamReasoningTokens === mergedReason
+      ) {
+        return state;
+      }
+      return {
+        liveContext: {
+          ...state.liveContext,
+          [conversationId]: {
+            ...base,
+            ...(mergedTps !== undefined ? { tokensPerSec: mergedTps } : {}),
+            ...(mergedTtft !== undefined ? { ttftMs: mergedTtft } : {}),
+            ...(mergedOut !== undefined ? { streamOutputTokens: mergedOut } : {}),
+            ...(mergedReason !== undefined ? { streamReasoningTokens: mergedReason } : {}),
+            ...(mergedPhase !== undefined ? { streamPhase: mergedPhase } : {}),
+          },
+        },
+      };
+    }),
+
+  syncWorkspacePeers: (sessions, scope) =>
+    set((state) => {
+      const prev = state.workspacePeerSessions;
+      let nextList: import('../types').WorkspacePeerSession[];
+      if (scope && (scope.workspaceId || scope.workspacePath)) {
+        const normPath = (p?: string) =>
+          p ? p.trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase() : '';
+        const targetPath = normPath(scope.workspacePath);
+        const targetId = scope.workspaceId?.trim() || '';
+        const inScope = (item: import('../types').WorkspacePeerSession) => {
+          const itemPath = normPath(item.workspacePath);
+          if (targetPath && itemPath) return itemPath === targetPath;
+          if (targetId && item.workspaceId) return item.workspaceId === targetId;
+          return false;
+        };
+        const merged = new Map<string, import('../types').WorkspacePeerSession>();
+        for (const item of prev) {
+          if (!inScope(item)) merged.set(item.conversationId, item);
+        }
+        for (const peer of sessions) merged.set(peer.conversationId, peer);
+        nextList = [...merged.values()];
+      } else {
+        nextList = sessions;
+      }
+      if (
+        prev.length === nextList.length &&
+        prev.every(
+          (item, i) =>
+            item.conversationId === nextList[i]?.conversationId &&
+            item.running === nextList[i]?.running &&
+            item.phase === nextList[i]?.phase &&
+            item.activeTool === nextList[i]?.activeTool &&
+            item.activeTarget === nextList[i]?.activeTarget &&
+            item.activeTodo === nextList[i]?.activeTodo &&
+            item.stepCount === nextList[i]?.stepCount &&
+            item.diffAdded === nextList[i]?.diffAdded &&
+            item.diffRemoved === nextList[i]?.diffRemoved &&
+            item.recentActions.length === nextList[i]?.recentActions.length,
+        )
+      ) {
+        return state;
+      }
+      return { workspacePeerSessions: nextList };
     }),
 
   activeConversation: () => {

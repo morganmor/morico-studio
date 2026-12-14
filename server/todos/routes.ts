@@ -58,6 +58,7 @@ export function todosRouter(): Router {
         notes?: unknown;
         activeForm?: unknown;
         contract?: unknown;
+        contracts?: unknown;
         forceLock?: unknown;
       };
       const session = requireSession(body.session);
@@ -68,6 +69,7 @@ export function todosRouter(): Router {
           notes: body.notes,
           activeForm: body.activeForm,
           contract: body.contract,
+          contracts: body.contracts,
           forceLock: body.forceLock,
           createdBy: 'user',
         });
@@ -93,7 +95,9 @@ export function todosRouter(): Router {
           priority: body.priority,
           notes: body.notes,
           contract: body.contract,
+          contracts: body.contracts,
           forceLock: body.forceLock,
+          deliveredFiles: body.deliveredFiles,
         });
         broadcastTodosState(session);
         res.json({ todo });

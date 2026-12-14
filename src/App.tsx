@@ -11,7 +11,7 @@ import { CompactionPanel } from './components/CompactionPanel';
 import { GoalsPanel } from './components/GoalsPanel';
 import { TodoPanel } from './components/TodoPanel';
 import { Sidebar } from './components/Sidebar';
-import { Thread } from './components/Thread';
+import { Thread, WorkspacePeerNotifPanel } from './components/Thread';
 import type { ThreadNavigation } from './components/Thread';
 import { TopBar } from './components/TopBar';
 import { attachmentRefWireUrl, pickNativeWorkspace, sendReminderPreset, steerWithParts } from './lib/api';
@@ -19,6 +19,7 @@ import { useChatController } from './hooks/useChatController';
 import { isProviderConfigured } from './lib/providerStatus';
 import { brandCatHeadSvgUrl } from './lib/brandAssets';
 import { applyAppearance, isMotionReduced } from './lib/appearance';
+import { ensureLivePolling } from './store/livePoller';
 import { bootConversationSync, useEffectiveSettings, useStore } from './store/useStore';
 import { LazyViewBoundary, LazyViewFallback, Modal } from './components/ui';
 import type { TurnAttachment } from './types';
@@ -164,6 +165,9 @@ export default function App() {
   const accent = useStore((state) => state.accent);
   const density = useStore((state) => state.density);
   const ambient = useStore((state) => state.ambient);
+  const wallpaper = useStore((state) => state.wallpaper);
+  const wallpaperAsset = useStore((state) => state.wallpaperAsset);
+  const loadWallpaperAsset = useStore((state) => state.loadWallpaperAsset);
   const reduceMotion = useStore((state) => state.reduceMotion);
   const fontFamily = useStore((state) => state.fontFamily);
   const pendingConfirmDelete = useStore((state) => state.pendingConfirmDelete);
@@ -239,6 +243,10 @@ export default function App() {
   useEffect(() => {
     void useStore.getState().ensureModelMeta();
   }, []);
+
+  useEffect(() => {
+    void loadWallpaperAsset();
+  }, [loadWallpaperAsset]);
 
   const { send, stop, stopRun, regenerate, regenerateFrom, compactNow } = useChatController();
 
@@ -463,12 +471,24 @@ export default function App() {
       (window as unknown as { __seenHarnessEvent?: number }).__seenHarnessEvent = frame.id ?? 0;
       const payload = frame.payload as {
         conversationId?: string;
-        event?: { id?: string; addonId?: string; level?: string; text?: string; at?: number };
+        event?: {
+          id?: string;
+          addonId?: string;
+          level?: string;
+          text?: string;
+          at?: number;
+          configMeta?: import('./types').HarnessConfigEventMeta;
+        };
       } | null;
       if (!payload?.conversationId || !payload.event?.id || !payload.event.text) return;
-      const known = useStore.getState().conversations.some((entry) => entry.id === payload.conversationId);
-      if (!known) return;
-      useStore.getState().upsertHarnessEvent(payload.conversationId, {
+      const storeNow = useStore.getState();
+      if (storeNow.genRunning[payload.conversationId]) return;
+      const targetConv = storeNow.conversations.find(
+        (entry) => entry.id === payload.conversationId,
+      );
+      if (!targetConv) return;
+      if (payload.event.addonId === 'harness-config' && targetConv.turns.length === 0) return;
+      storeNow.upsertHarnessEvent(payload.conversationId, {
         id: payload.event.id,
         role: 'user',
         kind: 'harness-event',
@@ -476,7 +496,26 @@ export default function App() {
         createdAt: payload.event.at ?? Date.now(),
         eventAddon: payload.event.addonId ?? 'addon',
         eventLevel: (payload.event.level ?? 'info') as 'info' | 'warn' | 'block',
+        ...(payload.event.configMeta ? { configMeta: payload.event.configMeta } : {}),
       } as import('./types').Turn);
+    };
+    const onWorkspacePeerActivity = (frame: { id?: number; payload?: Record<string, unknown> }) => {
+      const seen = (window as unknown as { __seenWsPeerEvent?: number }).__seenWsPeerEvent ?? 0;
+      if ((frame.id ?? 0) <= seen) return;
+      (window as unknown as { __seenWsPeerEvent?: number }).__seenWsPeerEvent = frame.id ?? 0;
+      const payload = frame.payload as {
+        workspaceId?: string;
+        workspacePath?: string;
+        peers?: import('./types').WorkspacePeerSession[];
+      } | null;
+      if (!payload || !Array.isArray(payload.peers)) return;
+      useStore.getState().syncWorkspacePeers(payload.peers, {
+        workspaceId: payload.workspaceId,
+        workspacePath: payload.workspacePath,
+      });
+      if (payload.peers.some((peer) => peer.running)) {
+        ensureLivePolling();
+      }
     };
     let unsubscribe: (() => void) | undefined;
     void import('./addons/host').then(({ onAddonBusFrame }) => {
@@ -484,6 +523,7 @@ export default function App() {
         if (frame.topic === 'council:stopped') onStop(frame);
         else if (frame.topic === 'council:wake') onWake(frame);
         else if (frame.topic === 'harness:event') onHarnessEvent(frame);
+        else if (frame.topic === 'workspace:peer-activity') onWorkspacePeerActivity(frame);
       });
     });
     return () => { unsubscribe?.(); };
@@ -957,6 +997,51 @@ export default function App() {
               ? activeConversation.title
               : 'Playground';
 
+  const showTopBar = !(typeof view === 'string' && view.startsWith('addon:'));
+  const displaySharpUrl = wallpaperAsset?.variants?.['display-sharp']?.url ?? null;
+  const displayBlurUrl = wallpaperAsset?.variants?.['display-blur']?.url ?? null;
+  const wallpaperActive = Boolean(wallpaper.enabled && displaySharpUrl);
+  const isPlaygroundView = view === 'playground';
+  const [wpChatFocused, setWpChatFocused] = useState(false);
+
+  const handleWorkspacePointerDown = useCallback(
+    (event: React.PointerEvent<HTMLDivElement>) => {
+      if (!wallpaperActive || !wallpaper.dynamicBlur || !isPlaygroundView) return;
+      if (event.button !== 0) return;
+      const targetEl =
+        event.target instanceof Element
+          ? event.target
+          : event.target instanceof Node
+            ? event.target.parentElement
+            : null;
+      if (!targetEl || !event.currentTarget.contains(targetEl)) return;
+      if (targetEl.closest('.cp-rail')) return;
+      const inConversation = Boolean(targetEl.closest('.wp-focus-zone, .addon-widget-slot'));
+      setWpChatFocused(inConversation);
+    },
+    [wallpaperActive, wallpaper.dynamicBlur, isPlaygroundView],
+  );
+
+  const workClassName = [
+    'work',
+    wallpaperActive && 'has-wallpaper',
+    wallpaperActive && wallpaper.dynamicBlur && 'wp-dynamic',
+    wallpaperActive && wallpaper.dynamicBlur && isPlaygroundView && wpChatFocused && 'wp-focus-active',
+    wallpaperActive && !isPlaygroundView && 'wp-view-steady',
+    !showTopBar && 'no-topbar',
+  ]
+    .filter(Boolean)
+    .join(' ');
+  const workWallpaperStyle: React.CSSProperties | undefined = wallpaperActive
+    ? ({
+        '--wp-pos-x': `${wallpaper.focalX}%`,
+        '--wp-pos-y': `${wallpaper.focalY}%`,
+        '--wp-focus-dim': String(wallpaper.focusDim),
+        '--wp-idle-dim': String(wallpaper.idleDim),
+        '--wp-ui-focus-alpha': String(wallpaper.surfaceContrast),
+      } as React.CSSProperties)
+    : undefined;
+
   return (
     <div className="app">
       {}
@@ -1057,10 +1142,38 @@ export default function App() {
       {}
         <main
         id="workspace"
-        className="work"
+        className={workClassName}
+        style={workWallpaperStyle}
       >
+        {wallpaperActive && displaySharpUrl ? (
+          <div className="ws-wp-bg" aria-hidden="true">
+            <img
+              className="ws-wp-img ws-wp-img-sharp"
+              src={displaySharpUrl}
+              alt=""
+              decoding="async"
+              draggable={false}
+              onError={() => {
+                void useStore.getState().loadWallpaperAsset();
+              }}
+            />
+            {displayBlurUrl ? (
+              <img
+                className="ws-wp-img ws-wp-img-blur"
+                src={displayBlurUrl}
+                alt=""
+                decoding="async"
+                draggable={false}
+                onError={() => {
+                  void useStore.getState().loadWallpaperAsset();
+                }}
+              />
+            ) : null}
+            <div className="ws-wp-scrim" />
+          </div>
+        ) : null}
         {}
-        {typeof view === 'string' && view.startsWith('addon:') ? null : (
+        {!showTopBar ? null : (
           <TopBar
             title={title}
             onPickWorkspace={handlePickWorkspace}
@@ -1081,6 +1194,7 @@ export default function App() {
           />
         )}
 
+        <div className="work-stage-body" onPointerDownCapture={handleWorkspacePointerDown}>
         {}
         {view === 'imagestudio' ? (
           <Suspense fallback={<LazyViewFallback label="Image Studio" />}>
@@ -1135,6 +1249,11 @@ export default function App() {
             )}
             {}
             <div ref={slotRef} style={{ flexShrink: 0, width: '100%' }}>
+              {!hasThread ? (
+                <div className="wp-focus-zone" style={{ maxWidth: 'var(--ctx-w, 760px)', margin: '0 auto 8px', padding: '0 16px', width: '100%' }}>
+                  <WorkspacePeerNotifPanel standalone />
+                </div>
+              ) : null}
               <AddonWidgetHost site="composer-band" streaming={streaming} />
               <Composer
                 draft={draft}
@@ -1200,6 +1319,7 @@ export default function App() {
             </div>
           </>
         )}
+        </div>
       </main>
 
 

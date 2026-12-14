@@ -7,7 +7,7 @@ import path from 'node:path';
 import { defineTool } from './registry.js';
 import { touchedFiles } from '../diagnostics-ledger.js';
 import { RULES_HINT } from './review-rules.js';
-import { approveCommand } from './terminal.js';
+import { approveCommand } from './shell.js';
 
 interface StepResult {
   step: string;

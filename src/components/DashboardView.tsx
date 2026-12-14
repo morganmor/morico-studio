@@ -209,7 +209,7 @@ export function DashboardView({ onOpenProviders }: { onOpenProviders: () => void
       </header>
 
       {providersError ? (
-        <div className="card" style={{ marginBottom: 24, padding: 16, borderColor: 'rgb(var(--c-danger) / 0.4)', background: 'rgb(var(--c-danger) / 0.05)' }}>
+        <div className="card" style={{ marginBottom: 24, padding: 16, borderColor: 'rgb(var(--c-danger) / 0.42)', background: 'color-mix(in srgb, rgb(var(--c-danger)) 10%, rgb(var(--c-field)))' }}>
           <div style={{ display: 'flex', alignItems: 'flex-start', gap: 10 }}>
             <AlertTriangle className="ic" style={{ marginTop: 2, color: 'rgb(var(--c-danger))' }} aria-hidden="true" />
             <div>

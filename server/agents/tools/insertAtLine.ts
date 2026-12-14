@@ -33,7 +33,7 @@ export async function insertAtLineTool(args: Record<string, unknown>, ctx: Agent
 
   const crlf = content.includes('\r\n');
   const base = crlf ? content.replace(/\r\n/g, '\n') : content;
-  // BUG (file kosong): base === '' dulu di-split jadi [''] sehingga append
+  // Empty-file guard: avoid splitting '' into [''] when appending.
   const rawLines = base === '' ? [] : base.split('\n');
   const view = rawLines.length > 1 && rawLines[rawLines.length - 1] === '' ? rawLines.slice(0, -1) : rawLines;
 

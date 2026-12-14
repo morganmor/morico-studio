@@ -116,6 +116,7 @@ function normalizeSettings(
     ...(enforcementRaw ? { enforcement: enforcementRaw } : {}),
     ...(source.lockdown ? { lockdown: source.lockdown as ChatSettingsDTO['lockdown'] } : {}),
     ...(source.probation ? { probation: source.probation as ChatSettingsDTO['probation'] } : {}),
+    ...(typeof source.muteOutput === 'boolean' ? { muteOutput: source.muteOutput } : {}),
   };
 
   if (enforcementLevel < 1) return base;

@@ -17,10 +17,10 @@ const {
 const { createTurnCompletionGate } = await import('../server/mcp/loop.js');
 const streamRegistry = await import('../server/streamRegistry.js');
 const {
-  taskStartTool,
   listBgTasks,
   stopBgTaskAsUser,
 } = await import('../server/agents/tools/bg-task.js');
+const { shellBackgroundTool } = await import('../server/agents/tools/shell.js');
 const { addWorkspace, setActiveWorkspace } = await import('../server/agents/workspace.js');
 const { decidePermission } = await import('../server/agents/permissions.js');
 
@@ -198,7 +198,7 @@ test('touchStream updates lastFrameAt so SSE heartbeats keep streams alive', asy
   streamRegistry.finishStream(streamId);
 });
 
-test('taskStartTool background server survives per-run AbortSignal', async () => {
+test('shellBackgroundTool shell survives per-run AbortSignal', async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'moriko-bg-survive-'));
   const sessionId = 'session-bg-survive';
   let startedTaskId: string | null = null;
@@ -215,7 +215,7 @@ test('taskStartTool background server survives per-run AbortSignal', async () =>
         : `'${process.execPath}' '${scriptPath}'`;
 
     const runAbort = new AbortController();
-    const res = await taskStartTool(
+    const res = await shellBackgroundTool(
       { command: cmd },
       {
         sessionId,
@@ -228,7 +228,7 @@ test('taskStartTool background server survives per-run AbortSignal', async () =>
     );
     assert.equal(res.ok, true, res.text);
 
-    const match = res.text.match(/Background task started:\s*([\w-]+)/);
+    const match = res.text.match(/Background shell started:\s*([\w-]+)/);
     startedTaskId = match?.[1] ?? listBgTasks(sessionId)[0]?.id ?? null;
     assert.ok(startedTaskId, 'must capture started background task id');
 

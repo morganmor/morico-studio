@@ -15,31 +15,51 @@
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="manifest" href="/site.webmanifest" />
     <script>
-      (function applyStoredTheme() {
+      (function applyStoredAppearance() {
         try {
-          var stored = JSON.parse(localStorage.getItem('nova.theme.v1') || '"dark"');
+          var root = document.documentElement;
+          var boot = null;
+          try {
+            boot = JSON.parse(localStorage.getItem('moriko.boot.appearance.v1') || 'null');
+          } catch (_) {}
+          var storedTheme =
+            boot && typeof boot.theme === 'string'
+              ? boot.theme
+              : JSON.parse(localStorage.getItem('nova.theme.v1') || '"dark"');
           var theme =
-            stored === 'light' || stored === 'mocha'
-              ? stored
-              : stored === 'system'
+            storedTheme === 'light' || storedTheme === 'mocha'
+              ? storedTheme
+              : storedTheme === 'system'
                 ? matchMedia('(prefers-color-scheme: dark)').matches
                   ? 'dark'
                   : 'light'
                 : 'dark';
-          document.documentElement.classList.toggle('dark', theme !== 'light');
-          document.documentElement.classList.toggle('mocha', theme === 'mocha');
-          document.documentElement.style.colorScheme = theme === 'light' ? 'light' : 'dark';
+          root.classList.toggle('dark', theme !== 'light');
+          root.classList.toggle('mocha', theme === 'mocha');
+          root.style.colorScheme = theme === 'light' ? 'light' : 'dark';
+          if (boot && (boot.fontFamily === 'inter' || boot.fontFamily === 'system' || boot.fontFamily === 'mono')) {
+            root.dataset.font = boot.fontFamily;
+          }
+          if (boot && typeof boot.accent === 'string' && boot.accent) {
+            root.dataset.accent = boot.accent;
+          }
+          if (boot && (boot.density === 'comfy' || boot.density === 'compact')) {
+            root.dataset.density = boot.density;
+          }
         } catch (error) {
           document.documentElement.classList.add('dark');
         }
       })();
     </script>
     <link rel="preload" href="/fonts/inter-latin-400-normal.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="preload" href="/fonts/inter-latin-500-normal.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="preload" href="/fonts/inter-latin-600-normal.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="preload" href="/fonts/inter-latin-700-normal.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="preload" href="/fonts/jetbrains-mono-latin-400-normal.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="preload" href="/fonts/jetbrains-mono-latin-500-normal.woff2" as="font" type="font/woff2" crossorigin />
     <style>
-      /* First-paint font-face block: lives in the HTML so fonts never gate
-         the stylesheet's usefulness (the app CSS arrives later anyway). */
+      /* First-paint font-face block: all local weights preloaded to prevent
+         mid-load font-family or weight swaps across the UI. */
       @font-face {
         font-family: 'Inter';
         font-style: normal;
@@ -78,7 +98,7 @@
       @font-face {
         font-family: 'JetBrains Mono';
         font-style: normal;
-        font-weight: 500;
+        font-weight: 500 700;
         font-display: swap;
         src: url('/fonts/jetbrains-mono-latin-500-normal.woff2') format('woff2');
       }

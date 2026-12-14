@@ -20,6 +20,22 @@ export function deviceContextBlock(): string {
 }
 
 
+export function ensureUserFramedMessages(
+  messages: ChatMessage[],
+  continuationPrompt: string,
+  leadingPrompt = 'Continue directly from the compaction checkpoint summaries and active workspace context.',
+): ChatMessage[] {
+  if (messages.length === 0) return messages;
+  let framed = messages;
+  if (framed[0]?.role !== 'user') {
+    framed = [{ role: 'user', content: leadingPrompt }, ...framed];
+  }
+  if (framed[framed.length - 1]?.role !== 'user') {
+    framed = [...framed, { role: 'user', content: continuationPrompt }];
+  }
+  return framed;
+}
+
 export function appendDeviceContext(messages: ChatMessage[]): ChatMessage[] {
   let index = -1;
   for (let i = messages.length - 1; i >= 0; i -= 1) {

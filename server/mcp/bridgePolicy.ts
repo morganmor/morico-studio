@@ -19,6 +19,7 @@ const READ_TOOLS = new Set([
   'glob',
   'read_file',
   'read_all',
+  'read_full',
   'read_symbol',
   'batch_read',
   'search',

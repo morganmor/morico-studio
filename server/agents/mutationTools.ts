@@ -28,23 +28,8 @@ export const FILE_MUTATION_TOOLS = new Set([
 ]);
 
 export const EXECUTION_TOOLS = new Set([
-  'run',
-  'exec',
-  'task_start',
-  'task_stop',
-  'task_output',
-]);
-
-export const READONLY_GIT = new Set([
-  'status',
-  'diff',
-  'log',
-  'show',
-  'blame',
-  'rev-parse',
-  'ls-files',
-  'describe',
-  'shortlog',
+  'shell_run',
+  'shell_background',
 ]);
 
 export const READONLY_ADDON_ACTIONS = new Set(['list', 'read', 'get']);
@@ -98,40 +83,26 @@ function pushUniqueTarget(out: MutationTarget[], root: string | null, raw: strin
   out.push(resolved);
 }
 
-function gitSubcommand(args: Record<string, unknown>): string {
-  const rawSub = typeof args.subcommand === 'string' ? args.subcommand : '';
-  const rawCmd = typeof args.command === 'string' ? args.command : '';
-  const raw = rawSub || rawCmd;
-  return raw.trim().toLowerCase().split(/\s+/)[0] ?? '';
-}
-
 function stripPatchPath(raw: string): string {
   const withoutTab = raw.split('\t')[0]?.trim() ?? '';
   if (!withoutTab || withoutTab === '/dev/null') return '';
   return withoutTab.replace(/^[ab]\//, '');
 }
 
-const FORCE_BLOCKED_EXECUTION_TOOLS = new Set(['run', 'exec', 'task_start']);
+// Shell tools are NOT hard-blocked under a Force-Todo lock; instead, pipeline.ts
+// routes them through a mandatory user Accept/Decline operator gate.
+export const FORCE_GATED_SHELL_TOOLS = new Set(['shell_run', 'shell_background', 'shell_wait']);
+
+export function isForceGatedShellTool(name: string): boolean {
+  return FORCE_GATED_SHELL_TOOLS.has(name);
+}
+
+const FORCE_BLOCKED_EXECUTION_TOOLS = new Set<string>();
 
 function isMutatingToolAction(name: string, args: Record<string, unknown>, includeReadOnlyTaskTools = true): string | null {
   if (FILE_MUTATION_TOOLS.has(name)) return 'it writes or modifies files';
   if (includeReadOnlyTaskTools ? EXECUTION_TOOLS.has(name) : FORCE_BLOCKED_EXECUTION_TOOLS.has(name)) {
     return 'it runs commands or mutates runtime state';
-  }
-
-  if (name === 'git') {
-    const sub = gitSubcommand(args);
-    if (!READONLY_GIT.has(sub)) {
-      return `it runs a mutating git command (${sub || 'unknown'})`;
-    }
-    return null;
-  }
-
-  if (name === 'lint') {
-    if (args.fix === true || args.fix === 'true') {
-      return 'it rewrites files via lint --fix';
-    }
-    return null;
   }
 
   if (name === 'addon_manage' || name === 'moriko_customize') {
@@ -205,23 +176,6 @@ export function describeToolMutation(
     return { isMutation: true, reason, targets, opaqueMutation: targets.length === 0 };
   }
 
-  if (name === 'lint') {
-    const rawPaths = Array.isArray(args.paths)
-      ? args.paths.filter((entry): entry is string => typeof entry === 'string' && entry.trim().length > 0)
-      : [];
-    const cwd = str(args, 'cwd').trim();
-    for (const entry of rawPaths) {
-      const combined = cwd && !path.isAbsolute(entry) ? path.join(cwd, entry) : entry;
-      pushUniqueTarget(targets, root, combined);
-    }
-    return {
-      isMutation: true,
-      reason,
-      targets,
-      opaqueMutation: rawPaths.length === 0 || targets.some((t) => t.relative === '.' || t.relative === ''),
-    };
-  }
-
   if (name === 'vault_restore') {
     const to = str(args, 'to').trim();
     if (to) pushUniqueTarget(targets, root, to);
@@ -232,7 +186,6 @@ export function describeToolMutation(
     name === 'undo' ||
     name === 'addon_manage' ||
     name === 'moriko_customize' ||
-    name === 'git' ||
     EXECUTION_TOOLS.has(name)
   ) {
     return { isMutation: true, reason, targets, opaqueMutation: true };
@@ -262,18 +215,22 @@ export function evaluateForceTodoLock(
   name: string,
   args: Record<string, unknown>,
   root: string | null,
-  forcedEntries: Array<{ todoId: string; todoText: string; expectedFile: string }>,
+  forcedEntries: Array<{ todoId: string; todoText: string; expectedFile: string; scopeFiles?: string[] }>,
 ): string | null {
   if (forcedEntries.length === 0) return null;
 
   const descriptor = describeToolMutation(name, args, root, { includeReadOnlyTaskTools: false });
   if (!descriptor.isMutation) return null;
 
-  // Read-only / inspection dry runs never write to disk, except still reject if user wants strict write gate:
-  // wait: dry_run=true does not write, but checking target paths on write tools keeps behavior predictable.
-  const allowedFiles = forcedEntries.map((entry) => entry.expectedFile);
+  // Each lock allows its locked file plus the user-approved scope files.
+  const allowedFiles = forcedEntries.flatMap((entry) => [entry.expectedFile, ...(entry.scopeFiles ?? [])]);
   const forcedList = forcedEntries
-    .map((entry) => `- "${entry.expectedFile}" (todo ${entry.todoId}: ${entry.todoText})`)
+    .map((entry) => {
+      const scope = entry.scopeFiles ?? [];
+      return scope.length > 0
+        ? `- "${entry.expectedFile}" (todo ${entry.todoId}: ${entry.todoText})\n  approved scope: ${scope.join(', ')}`
+        : `- "${entry.expectedFile}" (todo ${entry.todoId}: ${entry.todoText})`;
+    })
     .join('\n');
 
   if (descriptor.opaqueMutation) {
@@ -281,7 +238,8 @@ export function evaluateForceTodoLock(
       `FORCE TODO LOCK ACTIVE — agent__${name} was rejected (${descriptor.reason}).`,
       'A "Force this Todo" write lock is active on this session. All write/edit/mutation tools are restricted strictly to:',
       forcedList,
-      'Read tools remain available as normal. Use direct file edit/write tools targeting only the required file above.',
+      'Read tools remain available as normal. Use direct file edit/write tools targeting only the files above.',
+      'If the todo genuinely needs another file, request it with agent__todo_scope_add { "todo_id", "file" } — the user must Accept/Decline.',
     ].join('\n');
   }
 
@@ -299,8 +257,9 @@ export function evaluateForceTodoLock(
   const badList = disallowed.map((target) => `"${target.relative || target.raw}"`).join(', ');
   return [
     `FORCE TODO LOCK ACTIVE — agent__${name} rejected target file(s): ${badList}.`,
-    'This session has "Force this Todo" enabled. All edit and write tools ONLY accept the forced file:',
+    'This session has "Force this Todo" enabled. All edit and write tools ONLY accept the forced file(s) and their approved scope:',
     forcedList,
     'Read tools remain usable as normal. Nothing was written or modified.',
+    'If the todo genuinely needs another file, request it with agent__todo_scope_add { "todo_id", "file" } — the user must Accept/Decline.',
   ].join('\n');
 }

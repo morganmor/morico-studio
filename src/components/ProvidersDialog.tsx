@@ -581,7 +581,7 @@ export function ProvidersDialog({ open, onClose }: ProvidersDialogProps) {
                 ) : null))}
                 {visible.length === 0 ? (
                   <li style={{ padding: '10px 6px', fontSize: 12, color: 'var(--faint)', textAlign: 'center' }}>
-                    Tidak ada provider yang cocok.
+                    No matching providers.
                   </li>
                 ) : null}
               </ul>

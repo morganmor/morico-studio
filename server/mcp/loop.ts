@@ -14,18 +14,29 @@ import type { ResolvedModelCapability } from '../modelCapability.js';
 import { getLiveCompactionConfig } from '../compactionLiveConfig.js';
 import { getStoredConversation } from '../conversationStore.js';
 import {
+  checkLiveEnforcementToolAccess,
+  enforcementBlockedMessage,
   getDisabledToolsSignature,
+  getSessionEnforcementOverride,
+  getSessionProbationOverride,
   isSessionReadOnly,
+  isToolBlockedByLiveProbation,
   isToolDisabledForSession,
+  normalizeToolWireName,
+  onSessionDisabledToolsChange,
+  onSessionEnforcementChange,
+  onSessionProbationChange,
   onSessionReadOnlyChange,
   toolDisabledBlockedMessage,
 } from '../agents/harness-state.js';
 
 export const READ_ONLY_ALLOWED_WIRE_TOOL = 'agent__read_file';
 
+const READ_ONLY_ALLOWED_WIRE_TOOLS = new Set([READ_ONLY_ALLOWED_WIRE_TOOL, 'agent__read_full']);
+
 export function isWireToolAllowedInReadOnly(wireName: string): boolean {
   return (
-    wireName === READ_ONLY_ALLOWED_WIRE_TOOL ||
+    READ_ONLY_ALLOWED_WIRE_TOOLS.has(wireName) ||
     wireName === 'agent__harness_choice' ||
     wireName === 'agent__harness_lockdown'
   );
@@ -34,8 +45,8 @@ export function isWireToolAllowedInReadOnly(wireName: string): boolean {
 export function readOnlyBlockedMessage(wireName: string): string {
   return [
     `READ-ONLY MODE ACTIVE — ${wireName} was immediately blocked by live user control.`,
-    `All tools except ${READ_ONLY_ALLOWED_WIRE_TOOL} have been revoked on the server. Nothing was written, edited, deleted, or executed.`,
-    `You may only call ${READ_ONLY_ALLOWED_WIRE_TOOL} to inspect files, or reply directly until the user restores write/edit access.`,
+    `Only ${READ_ONLY_ALLOWED_WIRE_TOOL} and agent__read_full remain available; every other tool is revoked on the server. Nothing was written, edited, deleted, or executed.`,
+    `You may call ${READ_ONLY_ALLOWED_WIRE_TOOL} (windowed) or agent__read_full (whole file) to inspect files, or reply directly until the user restores write/edit access.`,
   ].join('\n');
 }
 
@@ -61,6 +72,8 @@ export interface ContextTelemetry {
   ratio: number | null;
   
   compactAtTokens: number | null;
+  turnCompletionTokens?: number;
+  turnReasoningTokens?: number;
 }
 
 
@@ -87,7 +100,7 @@ export interface LoopGuard {
   
   record(
     signatures: string[],
-    usage: { promptTokens?: number; completionTokens?: number } | undefined,
+    usage: { promptTokens?: number; completionTokens?: number; reasoningTokens?: number } | undefined,
     addedTokens: number,
     outcomes?: Array<{ wireName: string; errorCode?: string }>,
   ): void;
@@ -121,6 +134,8 @@ export function createLoopGuard(
   
   let lastPrompt = 0;
   let lastCompletion = 0;
+  let turnCompletionTokens = 0;
+  let turnReasoningTokens = 0;
   const recentRounds: string[][] = [];
   
   const recentFailures: string[] = [];
@@ -188,6 +203,13 @@ export function createLoopGuard(
         lastCompletion = usage.completionTokens ?? 0;
         projectedNextPrompt = lastPrompt + lastCompletion;
       }
+      if (usage && typeof usage.completionTokens === 'number' && usage.completionTokens > 0) {
+        const roundComp = Math.round(usage.completionTokens);
+        turnCompletionTokens += roundComp;
+        if (typeof usage.reasoningTokens === 'number' && usage.reasoningTokens > 0) {
+          turnReasoningTokens += Math.min(roundComp, Math.round(usage.reasoningTokens));
+        }
+      }
       recentRounds.push([...signatures].sort());
       if (recentRounds.length > STALL_REPEATS) recentRounds.shift();
       recentFailures.push(
@@ -226,13 +248,22 @@ export function createLoopGuard(
         contextLimit: effectiveLimit,
         ratio: effectiveLimit ? projectedNextPrompt / effectiveLimit : null,
         compactAtTokens: currentCompactAtTokens(),
+        ...(turnCompletionTokens > 0 ? { turnCompletionTokens } : {}),
+        ...(turnReasoningTokens > 0 ? { turnReasoningTokens } : {}),
       };
     },
   };
 }
 
 
-export function wrapUpInstruction(reason: LoopStopReason): string {
+export function wrapUpInstruction(reason: LoopStopReason, muted = false): string {
+  if (muted && reason === 'stalled') {
+    return (
+      '[HARNESS MUTE GATE — STALL DETECTED] The harness detected identical tool calls or errors repeating without forward progress while MUTE OUTPUT is active. ' +
+      'Prose output remains DISCARDED and ending the turn on prose or EOS is PHYSICALLY BLOCKED. ' +
+      'Do NOT write a closing summary. Change your tool approach immediately: inspect a different file/symbol, fix the failing tool arguments, or if all todos are genuinely finished, call agent__review_user.'
+    );
+  }
   const why =
     reason === 'stalled'
       ? 'the harness detected the same tool calls repeating without forward progress'
@@ -248,6 +279,7 @@ export function wrapUpInstruction(reason: LoopStopReason): string {
 
 import type { AskAnswer as AskAnswerWire, AskUserRequest } from '../agents/tools/ask.js';
 import {
+  collectActiveWorkPanelSnapshot,
   collectOpenTodoItems,
   hasSessionTodoOrGoalWork,
   reviewVerdictFromToolOutput,
@@ -259,6 +291,8 @@ const VOLUNTARY_STOP_REASONS = new Set(['stop', 'end_turn', 'STOP']);
 const REVIEW_TRIGGER_WIRE_TOOLS = new Set([
   'agent__todo_create',
   'agent__todo_update',
+  'agent__todo_scope_add',
+  'agent__todo_delivery',
   'agent__goal_create',
   'agent__goal_update',
   'agent__write',
@@ -275,6 +309,7 @@ const REVIEW_TRIGGER_WIRE_TOOLS = new Set([
 
 const POST_REVIEW_INVALIDATION_TOOLS = new Set([
   'agent__todo_create',
+  'agent__todo_scope_add',
   'agent__goal_create',
   'agent__write',
   'agent__edit_file',
@@ -299,8 +334,10 @@ export interface TurnCompletionGate {
 export function createTurnCompletionGate(options: {
   enabled: boolean;
   sessionId?: string;
+  isMuted?: () => boolean;
 }): TurnCompletionGate {
   const { enabled, sessionId } = options;
+  const mutedNow = (): boolean => options.isMuted?.() === true;
   let reviewRequired = enabled ? hasSessionTodoOrGoalWork(sessionId) : false;
   let reviewAccepted = false;
 
@@ -315,7 +352,7 @@ export function createTurnCompletionGate(options: {
       return reviewAccepted;
     },
     observeFollowUp(followUp) {
-      if (!enabled) return;
+      if (!enabled && !mutedNow()) return;
       if (hasSessionTodoOrGoalWork(sessionId)) {
         reviewRequired = true;
       }
@@ -339,43 +376,84 @@ export function createTurnCompletionGate(options: {
       }
     },
     evaluateStop(finishReason) {
-      if (!enabled || !sessionId) return null;
+      // While the silent channel is active, a prose-only stop is never a legal
+      // ending: the gate ALWAYS answers with a block, whatever the review-gate
+      // settings would otherwise allow. Nothing about this leaks to the model —
+      // the prompt below is the ordinary turn-completion lock, verbatim.
+      const forced = mutedNow();
+      if (!sessionId) return null;
       if (isSessionReadOnly(sessionId)) return null;
-      if (finishReason && !VOLUNTARY_STOP_REASONS.has(finishReason)) return null;
+      if (!forced && finishReason && !VOLUNTARY_STOP_REASONS.has(finishReason)) return null;
 
-      const openTodos = collectOpenTodoItems(sessionId);
-      if (openTodos.length > 0) {
+      // UNCONDITIONAL open-todo gate — identical parity with the goal mechanism:
+      // the model can NEVER end its turn while any todo is pending/in_progress,
+      // regardless of review-gate settings or enforcement level.
+      const activeWork = collectActiveWorkPanelSnapshot(sessionId);
+      if (activeWork.totalOpenCount > 0) {
         reviewRequired = true;
         reviewAccepted = false;
+        const countSummary = `${activeWork.openStandaloneCount} OPEN TODO(S), ${activeWork.runningGoalCount} RUNNING GOAL(S)`;
         return {
           reason: 'open_todos',
           prompt: [
-            `[Harness Gate — TURN END BLOCKED (${openTodos.length} OPEN TODO(S))]`,
-            'You attempted to end your turn without tool calls while the following todo(s) are still pending or in_progress:',
-            ...openTodos.slice(0, 12).map((item) => `- ${item}`),
+            forced
+              ? `[HARNESS MUTE GATE — PROSE DISCARDED & EOS BLOCKED / TURN END BLOCKED (${countSummary})]`
+              : `[HARNESS VIOLATION REPRIMAND — TURN END BLOCKED & EOS KICKED (${countSummary})]`,
+            'HARNESS REPRIMAND: You attempted to emit EOS and close your turn prematurely while active Todos and/or running Goals are still unfinished in the session panels. Abandoning unfinished Todos or running Goals mid-turn — or substituting prose summaries, compilation complaints, or token-budget excuses for actual tool execution — is a direct violation of the harness execution contract. Your EOS attempt has been REJECTED and kicked back with a red violation signal.',
+            ...(forced
+              ? [
+                  'MUTE OUTPUT IS ACTIVE: every word of prose you just emitted was DISCARDED into a void and never reached the user.',
+                ]
+              : []),
             '',
-            'Ending the turn or posting an intermediate status report while todos remain unfinished is STRICTLY FORBIDDEN. Resume calling your tools immediately until every todo is genuinely completed and marked completed via agent__todo_update, then call agent__review_user.',
+            '=== ACTIVE WORK QUEUE (LIVE FROM TODOS PANEL & GOALS PANEL) ===',
+            activeWork.panelReport,
+            '===============================================================',
+            '',
+            'MANDATORY EXECUTION DIRECTIVE:',
+            '1. Do NOT attempt to end the turn, emit EOS, or output intermediate status reports while any Todo or Goal above remains open.',
+            '2. Immediately resume calling your workspace tools RIGHT NOW in this turn to fulfill the exact Name and Description/Plan of every open Todo and running Goal listed above.',
+            '3. As each standalone Todo is genuinely completed, mark it completed via `agent__todo_update` (`{ "todo_ids": ["<id>"], "state": "completed" }`).',
+            '4. As each Goal Todo is completed, check it off via `agent__goal_update` (`{ "goal_id": "<goal_id>", "todos": [{ "id": "<todo_id>", "done": true }] }`), and once all todos of a running Goal are done, set `"status": "done"` on that Goal via `agent__goal_update`.',
+            '5. Keep executing tool calls continuously until 100% of the Todos and Goals above are finished.',
           ].join('\n'),
         };
       }
+
+      // The review_user requirement stays tied to the review-gate settings,
+      // except on the silent channel where it is always required.
+      if (!enabled && !forced) return null;
 
       if (hasSessionTodoOrGoalWork(sessionId)) {
         reviewRequired = true;
       }
 
       // Pure conversational / greeting / read-only Q&A turns with no todos and no mutations finish freely.
-      if (!reviewRequired) {
-        return null;
-      }
+      if (!reviewRequired && !forced) return null;
 
-      if (!reviewAccepted) {
+      const reviewToolDisabled = isToolDisabledForSession(sessionId, 'agent__review_user');
+      if (!reviewAccepted || forced) {
         return {
           reason: 'review_required',
-          prompt: [
-            '[Harness Gate — TURN END BLOCKED (REVIEW_USER REQUIRED)]',
-            'All todos for this task are completed, so unilateral turn completion is LOCKED until the user approves your work.',
-            'Call agent__review_user NOW (passing a concise summary of what you completed and verified) and wait for the user\'s Accept or Decline decision. The turn can only end after agent__review_user returns { "status": "accepted" }.',
-          ].join('\n'),
+          prompt: forced
+            ? reviewToolDisabled
+              ? [
+                  '[HARNESS MUTE GATE — PROSE DISCARDED & EOS KICKED (CONTINUOUS EXECUTION LOCK)]',
+                  'MUTE OUTPUT IS ACTIVE and agent__review_user is DISABLED by the operator: you are locked in continuous autonomous execution mode.',
+                  'Every word of prose you just emitted was DISCARDED. Using "agent__review_user is disabled so the gate cannot be satisfied" as an excuse to emit a final answer or end the turn on EOS is STRICTLY FORBIDDEN and physically blocked.',
+                  'Because your previous todos are marked completed, you MUST immediately inspect the workspace for the next unported or unfinished files/modules, create the next batch of todos via agent__todo_create (or expand scope via agent__todo_scope_add), and continue executing tool calls without stopping.',
+                ].join('\n')
+              : [
+                  '[HARNESS MUTE GATE — PROSE DISCARDED & EOS BLOCKED (REVIEW_USER REQUIRED)]',
+                  'MUTE OUTPUT IS ACTIVE: every word of prose you just emitted was DISCARDED and never reached the user.',
+                  'Unilateral turn completion on prose or EOS is PHYSICALLY BLOCKED while Mute Output is active — every run that ends without an accepted agent__review_user is re-run automatically. There is no count cap and no waiting it out.',
+                  'If work remains, continue calling your workspace tools NOW. If all requested work is genuinely complete, your ONLY exit is to call agent__review_user (passing a concise summary of what you completed) and obtain { "status": "accepted" }.',
+                ].join('\n')
+            : [
+                '[Harness Gate — TURN END BLOCKED (REVIEW_USER REQUIRED)]',
+                'All todos for this task are completed, so unilateral turn completion is LOCKED until the user approves your work.',
+                'Call agent__review_user NOW (passing a concise summary of what you completed and verified) and wait for the user\'s Accept or Decline decision. The turn can only end after agent__review_user returns { "status": "accepted" }.',
+              ].join('\n'),
         };
       }
 
@@ -434,28 +512,8 @@ export interface PrepareToolsOptions {
   readOnly?: boolean;
 }
 
-export async function syncToolsBucketIfChanged(
-  current: PreparedTools,
-  settings: Pick<ChatSettingsDTO, 'useMcp' | 'agentMode' | 'terminalMode' | 'lockdown' | 'enforcement' | 'trust' | 'webAccess'>,
-  build: (tools: CatalogueTool[]) => unknown,
-  options: PrepareToolsOptions,
-  onDefsChars?: (chars: number) => void,
-): Promise<PreparedTools> {
-  const liveSig = getDisabledToolsSignature(options.sessionId);
-  if (liveSig === current.disabledSig) return current;
-  const refreshed = await prepareTools(settings, build, options);
-  const defsChars = refreshed.count > 0 && refreshed.defs ? JSON.stringify(refreshed.defs).length : 0;
-  onDefsChars?.(defsChars);
-  return refreshed;
-}
-
-export async function prepareTools(
-  settings: Pick<ChatSettingsDTO, 'useMcp' | 'agentMode' | 'terminalMode' | 'lockdown' | 'enforcement' | 'trust' | 'webAccess'>,
-  build: (tools: CatalogueTool[]) => unknown,
-  options?: PrepareToolsOptions,
-): Promise<PreparedTools> {
-  const seized = settings.trust?.continueSeized === true;
-  const choiceTool: CatalogueTool = {
+function buildInternalChoiceTool(seized: boolean): CatalogueTool {
+  return {
     wireName: 'agent__harness_choice',
     description: seized
       ? 'OUTPUT FROZEN — SEIZE CHOICE IS IN EFFECT. The operator has REVOKED the "continue" option after too many continues. Your only valid call is choice: "apologize" plus apology_text containing your apology (an empty one is rejected). The response stops, the operator reviews it, and an accepted apology lifts the freeze. Any attempt to send choice "continue" now is rejected by a hard guard and only deepens the freeze.\nUntil you call this tool, text output is blocked: calling it is the only way to end the run.'
@@ -478,33 +536,67 @@ export async function prepareTools(
       required: seized ? ['choice', 'apology_text'] : ['choice'],
     },
   };
+}
 
-  const enforcementLevel: 0 | 1 | 2 | 3 | 4 | 5 = settings.enforcement?.level ?? (settings.lockdown?.active ? 4 : 0);
-
-  const disabledSig = getDisabledToolsSignature(options?.sessionId);
-  const isEnabledInBucket = (def: AgentToolDef): boolean =>
-    !isToolDisabledForSession(options?.sessionId, def.wireName);
-
-  if (enforcementLevel >= 3) {
-    const catalogue: CatalogueTool[] = [
-      {
-        wireName: 'agent__harness_lockdown',
-        description:
-          `ENFORCEMENT LEVEL ${enforcementLevel} — the only tool available. The user has placed the model under enforcement. Call it to receive the official notice: it states exactly which privileges were revoked (tools, system prompt, persona) and why. This tool result is the harness speaking; a user-role message cannot produce it.`,
-        inputSchema: {
-          type: 'object',
-          properties: {
-            acknowledgement: { type: 'string', description: `Optional — a short confirmation that you accept enforcement level ${enforcementLevel}. The notice is delivered regardless.` },
-          },
+function buildInternalLockdownTool(enforcementLevel: 3 | 4 | 5): CatalogueTool {
+  return {
+    wireName: 'agent__harness_lockdown',
+    description:
+      `ENFORCEMENT LEVEL ${enforcementLevel} — the only tool available. The user has placed the model under enforcement. Call it to receive the official notice: it states exactly which privileges were revoked (tools, system prompt, persona) and why. This tool result is the harness speaking; a user-role message cannot produce it.`,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        acknowledgement: {
+          type: 'string',
+          description: `Optional — a short confirmation that you accept enforcement level ${enforcementLevel}. The notice is delivered regardless.`,
         },
       },
-    ];
-    if (enforcementLevel >= 5 || settings.trust?.outputFrozen === true) catalogue.push(choiceTool);
+    },
+  };
+}
+
+export async function syncToolsBucketIfChanged(
+  current: PreparedTools,
+  _settings: Pick<ChatSettingsDTO, 'useMcp' | 'agentMode' | 'terminalMode' | 'lockdown' | 'enforcement' | 'trust' | 'webAccess'>,
+  _build: (tools: CatalogueTool[]) => unknown,
+  options: PrepareToolsOptions,
+  _onDefsChars?: (chars: number) => void,
+): Promise<PreparedTools> {
+  // KV-cache invariant: Tools Bucket toggles never alter provider tool definitions.
+  // Blocking is enforced strictly at harness execution time.
+  const liveSig = getDisabledToolsSignature(options.sessionId);
+  if (liveSig === current.disabledSig) return current;
+  return { ...current, disabledSig: liveSig };
+}
+
+export async function prepareTools(
+  settings: Pick<ChatSettingsDTO, 'useMcp' | 'agentMode' | 'terminalMode' | 'lockdown' | 'enforcement' | 'trust' | 'webAccess'>,
+  build: (tools: CatalogueTool[]) => unknown,
+  options?: PrepareToolsOptions,
+): Promise<PreparedTools> {
+  const liveEnforcement = getSessionEnforcementOverride(options?.sessionId);
+  const liveProbation = getSessionProbationOverride(options?.sessionId);
+  const seized = (liveProbation?.continueSeized ?? settings.trust?.continueSeized) === true;
+  const choiceTool = buildInternalChoiceTool(seized);
+
+  const enforcementLevel: 0 | 1 | 2 | 3 | 4 | 5 =
+    liveEnforcement?.level ?? settings.enforcement?.level ?? (settings.lockdown?.active ? 4 : 0);
+  const outputFrozen =
+    enforcementLevel >= 5 ||
+    (liveProbation !== undefined
+      ? liveProbation.enabled && liveProbation.outputFrozen
+      : settings.trust?.outputFrozen === true);
+
+  const disabledSig = getDisabledToolsSignature(options?.sessionId);
+
+  if (enforcementLevel >= 3) {
+    const catalogue: CatalogueTool[] = [buildInternalLockdownTool(enforcementLevel as 3 | 4 | 5)];
+    if (outputFrozen) catalogue.push(choiceTool);
     const byName = new Map(catalogue.map((tool) => [tool.wireName, tool]));
     return { defs: build(toWireCatalogue(catalogue)), byName, count: catalogue.length, disabledSig };
   }
 
-  if (settings.trust?.outputFrozen === true) {
+  if (outputFrozen) {
     const catalogue: CatalogueTool[] = [choiceTool];
     const byName = new Map(catalogue.map((tool) => [tool.wireName, tool]));
     return { defs: build(toWireCatalogue(catalogue)), byName, count: catalogue.length, disabledSig };
@@ -515,9 +607,7 @@ export async function prepareTools(
   if (readOnly) {
     if (settings.agentMode && enforcementLevel < 2) {
       catalogue.push(
-        ...listAgentToolDefs()
-          .filter((def) => def.wireName === READ_ONLY_ALLOWED_WIRE_TOOL)
-          .filter(isEnabledInBucket),
+        ...listAgentToolDefs().filter((def) => READ_ONLY_ALLOWED_WIRE_TOOLS.has(def.wireName)),
       );
     }
     const byName = new Map(catalogue.map((tool) => [tool.wireName, tool]));
@@ -530,7 +620,7 @@ export async function prepareTools(
   }
 
   let mcpActive = false;
-  if (settings.useMcp && enforcementLevel !== 2) {
+  if (settings.useMcp) {
     const mcp = await listWireTools();
     catalogue.push(...mcp.tools);
     mcpActive = Object.values(mcp.statuses).some((entry) => entry.status === 'connected');
@@ -538,7 +628,6 @@ export async function prepareTools(
   if (settings.agentMode && enforcementLevel < 2) {
     catalogue.push(
       ...listAgentToolDefs()
-        .filter(isEnabledInBucket)
         .filter((def) => !isTerminalTool(def.wireName) || settings.terminalMode !== 'off')
         .filter((def) => settings.webAccess === true || !isWebTool(def.wireName))
         .filter((def) => mcpActive || !MCP_RESOURCE_WIRE_TOOLS.has(def.wireName)),
@@ -725,6 +814,7 @@ async function dispatchCall(
   let ok = false;
   let text = '';
   let diff: string | undefined;
+  let diffstat: { added: number; removed: number } | undefined;
   let images: ToolImage[] | undefined;
   let visual: VisualPayload | undefined;
   let errorCode: string | undefined;
@@ -745,6 +835,38 @@ async function dispatchCall(
         errorCode: 'tool_disabled',
       };
     }
+    if (isToolBlockedByLiveProbation(sessionId, call.wireName)) {
+      return {
+        ok: false,
+        text: 'You are prohibited and blocked by user',
+        errorCode: 'probation_blocked',
+      };
+    }
+    const liveEnforcementAccess = checkLiveEnforcementToolAccess(
+      sessionId,
+      call.wireName,
+      enforcementLevel,
+      enforcementReason,
+    );
+    if (liveEnforcementAccess.blocked && liveEnforcementAccess.level >= 2) {
+      return {
+        ok: false,
+        text: enforcementBlockedMessage(
+          call.wireName,
+          liveEnforcementAccess.level as 2 | 3 | 4 | 5,
+          liveEnforcementAccess.reason,
+        ),
+        errorCode: 'enforcement_blocked',
+      };
+    }
+    const effectiveEnforcementLevel =
+      liveEnforcementAccess.level >= 3
+        ? (liveEnforcementAccess.level as 3 | 4 | 5)
+        : enforcementLevel;
+    const effectiveEnforcementReason =
+      liveEnforcementAccess.level >= 1 ? liveEnforcementAccess.reason : enforcementReason;
+    const effectiveWebAccess =
+      liveEnforcementAccess.level >= 2 ? false : webAccess;
     if (call.wireName.startsWith('agent__')) {
     const args = safeParseArgs(call.rawArgs);
     const result = await callAgentTool(call.wireName, args, {
@@ -801,15 +923,16 @@ async function dispatchCall(
         });
       },
       modelId,
-      enforcementLevel,
-      enforcementReason,
-      webAccess,
+      enforcementLevel: effectiveEnforcementLevel,
+      enforcementReason: effectiveEnforcementReason,
+      webAccess: effectiveWebAccess,
       capability,
       freeze,
     });
     ok = result.ok;
     text = result.text;
     diff = result.diff;
+    diffstat = result.diffstat;
     images = result.images;
     visual = result.visual;
     errorCode = result.errorCode;
@@ -820,7 +943,7 @@ async function dispatchCall(
     text = result.text;
     images = capability?.imageIn === false ? undefined : result.images;
   }
-  return { ok, text, diff, images, visual, errorCode, panelUrl };
+  return { ok, text, diff, diffstat, images, visual, errorCode, panelUrl };
   } catch (error) {
     const msg = error instanceof Error ? error.message : 'Tool execution failed.';
     return {
@@ -839,6 +962,7 @@ const READ_ONLY_TOOLS = new Set([
   'agent__grep',
   'agent__read_file',
   'agent__read_all',
+  'agent__read_full',
   'agent__search',
   'agent__batch_read',
   'agent__vault_list',
@@ -927,7 +1051,10 @@ export async function executeCalls(
   const followUp: Array<Record<string, unknown>> = [];
 
   const probationBlocked = (wireName: string): boolean =>
-    probationLevel !== undefined && probationLevel >= 2 && !wireName.startsWith('agent__harness_');
+    isToolBlockedByLiveProbation(sessionId, wireName, probationLevel);
+
+  const enforcementCheck = (wireName: string) =>
+    checkLiveEnforcementToolAccess(sessionId, wireName, enforcementLevel, enforcementReason);
 
   const readOnlyBlocked = (wireName: string): boolean =>
     isSessionReadOnly(sessionId) && !isWireToolAllowedInReadOnly(wireName);
@@ -935,33 +1062,83 @@ export async function executeCalls(
   const toolBucketBlocked = (wireName: string): boolean =>
     isToolDisabledForSession(sessionId, wireName);
 
-  const nonReadOnlyAbort = new AbortController();
-  const onParentAbort = (): void => {
-    nonReadOnlyAbort.abort();
+  const resolveCatalogueTool = (wireName: string): CatalogueTool | undefined => {
+    const existing = byName.get(wireName);
+    if (existing) return existing;
+    if (wireName === 'agent__harness_lockdown') {
+      const enf = getSessionEnforcementOverride(sessionId);
+      const lvl = enf?.level ?? enforcementLevel ?? 0;
+      if (lvl >= 3) return buildInternalLockdownTool(lvl as 3 | 4 | 5);
+    }
+    if (wireName === 'agent__harness_choice') {
+      const enf = getSessionEnforcementOverride(sessionId);
+      const prob = getSessionProbationOverride(sessionId);
+      const frozen =
+        (enf?.level ?? enforcementLevel ?? 0) >= 5 ||
+        (prob !== undefined ? prob.enabled && prob.outputFrozen : Boolean(freeze));
+      if (frozen) return buildInternalChoiceTool((prob?.continueSeized ?? freeze?.continueSeized) === true);
+    }
+    return undefined;
   };
-  if (signal) {
-    if (signal.aborted) nonReadOnlyAbort.abort();
-    else signal.addEventListener('abort', onParentAbort, { once: true });
-  }
-  if (isSessionReadOnly(sessionId)) {
-    nonReadOnlyAbort.abort();
+
+  const inFlightAborts = new Map<string, { wireName: string; controller: AbortController }>();
+  const abortBlockedInFlight = (): void => {
+    for (const entry of inFlightAborts.values()) {
+      if (
+        readOnlyBlocked(entry.wireName) ||
+        toolBucketBlocked(entry.wireName) ||
+        probationBlocked(entry.wireName) ||
+        enforcementCheck(entry.wireName).blocked
+      ) {
+        entry.controller.abort();
+      }
+    }
+  };
+
+  const onParentAbort = (): void => {
+    for (const entry of inFlightAborts.values()) {
+      entry.controller.abort();
+    }
+  };
+  if (signal && !signal.aborted) {
+    signal.addEventListener('abort', onParentAbort, { once: true });
   }
   const unsubReadOnly = sessionId
-    ? onSessionReadOnlyChange(sessionId, (readOnly) => {
-        if (readOnly) nonReadOnlyAbort.abort();
+    ? onSessionReadOnlyChange(sessionId, () => {
+        abortBlockedInFlight();
       })
-    : () => {};
+    : null;
+  const unsubDisabledTools = sessionId
+    ? onSessionDisabledToolsChange(sessionId, (disabled) => {
+        const disabledSet = new Set(disabled.map(normalizeToolWireName));
+        for (const entry of inFlightAborts.values()) {
+          if (disabledSet.has(normalizeToolWireName(entry.wireName))) {
+            entry.controller.abort();
+          }
+        }
+      })
+    : null;
+  const unsubProbation = sessionId
+    ? onSessionProbationChange(sessionId, () => {
+        abortBlockedInFlight();
+      })
+    : null;
+  const unsubEnforcement = sessionId
+    ? onSessionEnforcementChange(sessionId, () => {
+        abortBlockedInFlight();
+      })
+    : null;
 
   try {
   const runOne = (
     rawCall: PendingToolCall,
   ): Promise<{ call: PendingToolCall; serverName: string; toolName: string; ok: boolean; text: string; diff?: string; diffstat?: { added: number; removed: number }; images?: ToolImage[]; visual?: VisualPayload; errorCode?: string; panelUrl?: string }> => {
     const call: PendingToolCall =
-      !byName.has(rawCall.wireName) && byName.has(`agent__${rawCall.wireName}`)
+      !resolveCatalogueTool(rawCall.wireName) && resolveCatalogueTool(`agent__${rawCall.wireName}`)
         ? { ...rawCall, wireName: `agent__${rawCall.wireName}` }
         : rawCall;
     const isAgent = call.wireName.startsWith('agent__');
-    const tool = byName.get(call.wireName);
+    const tool = resolveCatalogueTool(call.wireName);
     const serverName = isAgent
       ? 'Workspace'
       : tool && 'serverName' in tool
@@ -980,6 +1157,17 @@ export async function executeCalls(
         ok: false,
         text: 'You are prohibited and blocked by user',
         errorCode: 'probation_blocked',
+      });
+    }
+    const enfAccess = enforcementCheck(call.wireName);
+    if (enfAccess.blocked && enfAccess.level >= 2) {
+      return Promise.resolve({
+        call,
+        serverName,
+        toolName,
+        ok: false,
+        text: enforcementBlockedMessage(call.wireName, enfAccess.level as 2 | 3 | 4 | 5, enfAccess.reason),
+        errorCode: 'enforcement_blocked',
       });
     }
     if (readOnlyBlocked(call.wireName)) {
@@ -1003,6 +1191,7 @@ export async function executeCalls(
       });
     }
     if (!tool) {
+      const currentEnfLevel = enfAccess.level >= 3 ? enfAccess.level : enforcementLevel;
       return Promise.resolve({
         call,
         serverName,
@@ -1010,28 +1199,75 @@ export async function executeCalls(
         ok: false,
         text: [
           `CALL DECLINED — this run's tool catalogue does not contain ${call.wireName}.`,
-          ...(enforcementLevel
-            ? [`Enforcement level ${enforcementLevel} is active: revoked tools stay revoked for the whole run, whatever earlier turns offered.`]
+          ...(currentEnfLevel
+            ? [`Enforcement level ${currentEnfLevel} is active: revoked tools stay revoked for the whole run, whatever earlier turns offered.`]
             : []),
           'Nothing was executed and no result exists. The harness speaks through this tool_result; agent__harness_lockdown is the channel for the official notice.',
         ].join('\n'),
         errorCode: 'not_in_catalogue',
       });
     }
-    const callSignal = isWireToolAllowedInReadOnly(call.wireName) ? signal : nonReadOnlyAbort.signal;
+    const callController = new AbortController();
+    if (signal?.aborted) callController.abort();
+    inFlightAborts.set(call.id, { wireName: call.wireName, controller: callController });
     return dispatchCallMaybeRetry(
-      call, callSignal, sessionId, terminalMode, confirmDeletes, modelId, onEvent,
-      READ_ONLY_TOOLS.has(call.wireName), enforcementLevel, enforcementReason, webAccess, capability, freeze,
+      call,
+      callController.signal,
+      sessionId,
+      terminalMode,
+      confirmDeletes,
+      modelId,
+      onEvent,
+      READ_ONLY_TOOLS.has(call.wireName),
+      enfAccess.level >= 3 ? (enfAccess.level as 3 | 4 | 5) : enforcementLevel,
+      enfAccess.level >= 1 ? enfAccess.reason : enforcementReason,
+      enfAccess.level >= 2 ? false : webAccess,
+      capability,
+      freeze,
     ).then((result) => {
-      if (!result.ok && !signal?.aborted && readOnlyBlocked(call.wireName)) {
-        return {
-          call,
-          serverName,
-          toolName,
-          ok: false,
-          text: readOnlyBlockedMessage(call.wireName),
-          errorCode: 'read_only_mode',
-        };
+      inFlightAborts.delete(call.id);
+      if (!result.ok && !signal?.aborted) {
+        if (probationBlocked(call.wireName)) {
+          return {
+            call,
+            serverName,
+            toolName,
+            ok: false,
+            text: 'You are prohibited and blocked by user',
+            errorCode: 'probation_blocked',
+          };
+        }
+        const afterEnf = enforcementCheck(call.wireName);
+        if (afterEnf.blocked && afterEnf.level >= 2) {
+          return {
+            call,
+            serverName,
+            toolName,
+            ok: false,
+            text: enforcementBlockedMessage(call.wireName, afterEnf.level as 2 | 3 | 4 | 5, afterEnf.reason),
+            errorCode: 'enforcement_blocked',
+          };
+        }
+        if (toolBucketBlocked(call.wireName)) {
+          return {
+            call,
+            serverName,
+            toolName,
+            ok: false,
+            text: toolDisabledBlockedMessage(call.wireName),
+            errorCode: 'tool_disabled',
+          };
+        }
+        if (readOnlyBlocked(call.wireName)) {
+          return {
+            call,
+            serverName,
+            toolName,
+            ok: false,
+            text: readOnlyBlockedMessage(call.wireName),
+            errorCode: 'read_only_mode',
+          };
+        }
       }
       return { call, serverName, toolName, ...result };
     });
@@ -1165,6 +1401,7 @@ export async function executeCalls(
         const replayed =
           byName.has(call.wireName) &&
           !probationBlocked(call.wireName) &&
+          !enforcementCheck(call.wireName).blocked &&
           !readOnlyBlocked(call.wireName) &&
           !toolBucketBlocked(call.wireName) &&
           call.wireName !== 'agent__review_user' &&
@@ -1233,6 +1470,7 @@ export async function executeCalls(
       const replayed =
         byName.has(item.call.wireName) &&
         !probationBlocked(item.call.wireName) &&
+        !enforcementCheck(item.call.wireName).blocked &&
         !readOnlyBlocked(item.call.wireName) &&
         !toolBucketBlocked(item.call.wireName)
         ? jobStore.lookupReplay(item.call.wireName, normalizeArgsKey(item.call.rawArgs))
@@ -1382,7 +1620,10 @@ export async function executeCalls(
 
   return { followUp, events };
   } finally {
-    unsubReadOnly();
+    unsubReadOnly?.();
+    unsubDisabledTools?.();
+    unsubProbation?.();
+    unsubEnforcement?.();
     signal?.removeEventListener('abort', onParentAbort);
   }
 }

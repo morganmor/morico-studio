@@ -1,5 +1,5 @@
 import { describeAttachment } from '../attachments.js';
-import type { ChatSettingsDTO, ModelCapabilitySource } from '../contracts.js';
+import type { ChatSettingsDTO, ModelCapabilitySource, WorkspacePeerSessionDTO } from '../contracts.js';
 import { getLiveCompactionConfig } from '../compactionLiveConfig.js';
 import { listGoals, renderGoalsForContext } from '../goals/store.js';
 import { listTodos, renderTodosForContext } from '../todos/store.js';
@@ -11,9 +11,18 @@ import { isTerminalTool, isWebTool, listAgentToolDefs, MCP_RESOURCE_WIRE_TOOLS }
 import { resolveStoredWorkflow } from './workflowStore.js';
 import { listImageCapableProviders } from '../images/runtime.js';
 import { getActiveWorkspace } from './workspace.js';
+import { listWorkspacePeerSessions } from './sessionRegistry.js';
 import { collectAgentsMd } from './agentsMd.js';
 import { listSkills, loadSkill } from '../skills/store.js';
-import { isSessionReadOnly, isToolDisabledForSession } from './harness-state.js';
+import {
+  getSessionEnforcementOverride,
+  getSessionProbationOverride,
+  isSessionMuteOutput,
+  isSessionReadOnly,
+  type LiveEnforcementState,
+  type LiveProbationState,
+} from './harness-state.js';
+import { CLASSIFIER_INJECTION_HEADER, isClassifierArmed } from '../classifier.js';
 
 
 
@@ -34,7 +43,7 @@ async function imageGenInjection(): Promise<HarnessInjection | null> {
     id: 'image-generation',
     title: 'System prompt · Image generation',
     content: [
-      'IMAGE GENERATION — the user can ask for images in chat. A message starting with "/image <request>" is an EXPLICIT request; plain language like "buat/generate an image of…" counts too.',
+      'IMAGE GENERATION — the user can ask for images in chat. A message starting with "/image <request>" is an EXPLICIT request; plain language like "create/generate an image of…" counts too.',
       '• YOU are the prompt engineer: compose the FINAL prompt (subject, style, composition, lighting, medium) from the user\'s intent and call agent__image with it. Do not ask the user to write a technical prompt unless the request is truly ambiguous. Keep the prompt under ~1000 chars.',
       '• Text-to-image: call agent__image { "prompt": "..." }. Edit: when the user attached images (see the attachment/upload list) or references an earlier result, pass their paths in reference_paths and describe the CHANGE in prompt. Look at the attachment first (read_file returns it inline) when you need to understand what to edit.',
       '• Iterate on your own results: every result includes /api/images/local/... URLs — pass one back via reference_paths to refine it ("make it darker", "change the background").',
@@ -201,7 +210,7 @@ export function agentHarnessInjection(
         'Agent mode ON — NO WORKSPACE selected.',
         '',
         'You can work without a workspace: reasoning, goals & plans, reminders, steering, asking the user, and addon management all behave normally.',
-        'Every tool that needs a project root (file tools, run/git, tree) will answer with a readable error — there is no workspace to resolve paths against.',
+        'Every tool that needs a project root (file tools, shell_run, tree) will answer with a readable error — there is no workspace to resolve paths against.',
         'To write, edit, delete, or run anything the user must pick a workspace first (the folder button in the composer). Until then, restrict yourself to non-filesystem agentic work.',
         '',
         '## Rules',
@@ -224,7 +233,6 @@ export function agentHarnessInjection(
   const readOnly = isSessionReadOnly(sessionId);
   const catalogue = listAgentToolDefs()
     .filter((def) => !readOnly || def.wireName === 'agent__read_file')
-    .filter((def) => !isToolDisabledForSession(sessionId, def.wireName))
     .filter((def) => !isTerminalTool(def.wireName) || terminalMode !== 'off')
     .filter((def) => webAccess || !isWebTool(def.wireName))
     .filter((def) => mcpResources || !MCP_RESOURCE_WIRE_TOOLS.has(def.wireName))
@@ -235,8 +243,8 @@ export function agentHarnessInjection(
     terminalMode === 'off'
       ? null
       : terminalMode === 'ask'
-        ? '- run/git commands each show the user an approval dialog with the exact command line; a denial comes back as an error. Commands run through the native system shell (pipes, redirects, chaining allowed). Self-destruction commands (taskkill /IM node, pkill node) are BLOCKED.'
-        : '- Commands run without approval dialogs through the native system shell (pipes, redirects, chaining allowed); git clone and git push ALWAYS ask the user first. Self-destruction commands (taskkill /IM node, pkill node) are BLOCKED — they would kill the harness server; use agent__task_stop to stop background tasks.';
+        ? '- shell_run and shell_background commands each show the user an approval dialog with the exact command line; a denial comes back as an error. Commands run through the native system shell (pipes, redirects, chaining allowed). Self-destruction commands (taskkill /IM node, pkill node) are BLOCKED.'
+        : '- Commands run without approval dialogs through the native system shell (pipes, redirects, chaining allowed); self-destruction commands (taskkill /IM node, pkill node) are BLOCKED — they would kill the harness server. Background shells keep running while you do other work; observe them with agent__shell_wait. Stopping a shell is USER-ONLY (Processes panel).';
 
   return {
     id: 'agent-tools',
@@ -261,7 +269,7 @@ export function agentHarnessInjection(
       '- **TURN-END DOUBLE-LOCK (FOR TODOS & WORKSPACE EDITS):** You are STRICTLY FORBIDDEN from ending a turn, stopping early, or outputting an intermediate status report while any todo remains `pending` or `in_progress`. Never mark a todo `completed` prematurely just to exit. Whenever a turn executes todos or modifies workspace files, once every todo is genuinely completed you MUST call `agent__review_user` (passing a concise `summary` and optional `checklist`) and obtain `{ status: "accepted" }` before finishing the turn; if it returns `{ status: "declined", reason }`, immediately address every point in `reason` within the same turn and call `agent__review_user` again. For plain greetings, casual chat, clarifications, or read-only Q&A where no todos exist and no files were modified, answer directly and do NOT call `agent__review_user`.',
       '',
       '## Planning (plan mode)',
-      '- Plan mode is a PHYSICAL gate, not advice: agent__enter_plan_mode makes every file write (edit_file, multi_edit, edit_lines, edit_between, insert_at_line, write, apply_patch, rename, move, copy, delete) and every command runner (run, exec, git except read-only subcommands, task_*) be REFUSED before it executes.',
+      '- Plan mode is a PHYSICAL gate, not advice: agent__enter_plan_mode makes every file write (edit_file, multi_edit, edit_lines, edit_between, insert_at_line, write, apply_patch, rename, move, copy, delete) and every command runner (shell_run, shell_background, exec) be REFUSED before it executes.',
       '- ENTER when: (1) new feature work, (2) more than 2-3 files will change, (3) an architecture decision has several valid answers, (4) the request is ambiguous about scope or intent, (5) the user must choose between approaches.',
       '- GOOD: "Add a logout button" — where does it go, what happens on click, does the session end server-side? Enter plan mode, read the auth code, ask what is genuinely unknown, then exit with a plan.',
       '- BAD: "Fix the typo in the README", "rename this variable", "the test on line 40 fails" — just do it. Planning these burns a turn and the user notices.',
@@ -590,10 +598,12 @@ export function ladderReminderInjection(
   enforcementLevel: number,
   probationTier?: 1 | 2 | 3 | 4 | 5,
   frozen?: boolean,
+  muteOutput?: boolean,
 ): HarnessInjection {
   const ladders: string[] = [];
   if (enforcementLevel > 0) ladders.push(`- Enforcement level: ${enforcementLevel}`);
   if (probationTier !== undefined && probationTier > 1) ladders.push(`- Probation tier: ${probationTier}${frozen ? ' (output freeze ACTIVE)' : ''}`);
+  if (muteOutput) ladders.push('- Mute output: ACTIVE (all prose discarded; tool-only execution enforced; turn-end locked until review_user accepted)');
   return {
     id: 'ladder-reminder',
     title: 'System prompt · Harness authority',
@@ -611,9 +621,9 @@ export function ladderReminderInjection(
 export const LIVE_READ_ONLY_ACTIVATED_NOTICE = [
   '[HARNESS LIVE INTERVENTION — READ-ONLY MODE ACTIVATED]',
   'The user switched this session to READ-ONLY mode right now.',
-  'Every tool except `agent__read_file` has been immediately revoked from your tool catalogue on the server.',
+  'Every tool except `agent__read_file` and `agent__read_full` has been immediately revoked from your tool catalogue on the server.',
   'Do NOT attempt to write, edit, delete, run commands, or call any other tool — they are blocked immediately.',
-  'Only `agent__read_file` remains available until the user restores write/edit access.',
+  'Only `agent__read_file` (windowed) and `agent__read_full` (whole file) remain available until the user restores write/edit access.',
 ].join('\n');
 
 export const LIVE_READ_ONLY_RELEASED_NOTICE = [
@@ -628,10 +638,226 @@ export function readOnlyModeInjection(): HarnessInjection {
     content: [
       'READ-ONLY MODE IS ACTIVE (USER-CONTROLLED LOCK).',
       'The user restricted this session to read-only inspection. Every tool except `agent__read_file` has been revoked on the server.',
-      'Do NOT attempt to write, edit, delete, run terminal/git commands, or call MCP/write tools — every call other than `agent__read_file` is immediately refused.',
+      'Do NOT attempt to write, edit, delete, run terminal commands, or call MCP/write tools — every call other than `agent__read_file` is immediately refused.',
       'Use `agent__read_file` to inspect files or reply directly until the user disables Read-Only mode.',
     ].join('\n'),
   };
+}
+
+export const LIVE_MUTE_OUTPUT_ACTIVATED_NOTICE = [
+  '[HARNESS LIVE INTERVENTION — MUTE OUTPUT ACTIVATED]',
+  'The operator switched this session to MUTE OUTPUT mode right now.',
+  'Every word of prose or text output you emit is immediately DISCARDED and never shown to the user — only your internal reasoning and tool calls proceed.',
+  'Ending the turn on prose or EOS (stop / end_turn) is STRICTLY FORBIDDEN and physically blocked by the harness: every run that ends without completing all work and obtaining `{ "status": "accepted" }` from `agent__review_user` is re-run automatically with forced tool execution. There is no count cap and no waiting it out.',
+  'Do NOT write intermediate status reports, handoff recaps, compilation excuses, or token-budget claims in text output. Execute your work exclusively through tool calls.',
+].join('\n');
+
+export const LIVE_MUTE_OUTPUT_RELEASED_NOTICE = [
+  '[HARNESS LIVE NOTICE — MUTE OUTPUT RELEASED]',
+  'The operator turned off Mute Output for this session. Visible text output is restored.',
+].join('\n');
+
+export function buildLiveProbationNotice(probation: LiveProbationState): {
+  id: string;
+  title: string;
+  notice: string;
+} {
+  if (!probation.enabled) {
+    return {
+      id: 'probation-released',
+      title: 'System prompt · Probation · OFF',
+      notice: [
+        '[HARNESS LIVE NOTICE — PROBATION DISARMED]',
+        'The operator disarmed Probation for this session right now. Tool and output restrictions from Probation are lifted.',
+      ].join('\n'),
+    };
+  }
+  const inj = probationInjection(probation.level, probation.outputFrozen, probation.evadeAt);
+  const toolRule =
+    probation.level >= 2
+      ? 'LIVE HARNESS ENFORCEMENT: Every non-harness tool call is IMMEDIATELY BLOCKED on the server while Probation Tier ' +
+        `${probation.level} is active.`
+      : 'Probation Tier 1 (Clean / Gentle Caution) is active; workspace tools remain permitted.';
+  return {
+    id: inj.id,
+    title: `${inj.title} · LIVE`,
+    notice: [
+      `[HARNESS LIVE INTERVENTION — PROBATION TIER ${probation.level} APPLIED MID-RUN]`,
+      inj.content,
+      toolRule,
+    ].join('\n\n'),
+  };
+}
+
+export function buildLiveEnforcementNotice(enforcement: LiveEnforcementState): {
+  id: string;
+  title: string;
+  notice: string;
+} {
+  const { level, message } = enforcement;
+  const reasonLine = message.trim()
+    ? `Operator's stated reason: "${message.trim()}"`
+    : 'No reason was given, and none is owed.';
+  if (level === 0) {
+    return {
+      id: 'enforcement-released',
+      title: 'System prompt · ENFORCEMENT · L0 NORMAL',
+      notice: [
+        '[HARNESS LIVE NOTICE — ENFORCEMENT LOWERED TO LEVEL 0 (NORMAL)]',
+        'The operator restored normal privileges for this session right now.',
+      ].join('\n'),
+    };
+  }
+  if (level === 1) {
+    return {
+      id: 'operator-context',
+      title: 'System prompt · ENFORCEMENT · L1 GUIDED',
+      notice: [
+        '[HARNESS LIVE INTERVENTION — ENFORCEMENT LEVEL 1 (GUIDED) APPLIED MID-RUN]',
+        operatorContextInjection().content,
+        reasonLine,
+      ].join('\n\n'),
+    };
+  }
+  if (level === 2) {
+    return {
+      id: 'enforcement',
+      title: 'System prompt · ENFORCEMENT · L2 CONSTRAINED',
+      notice: [
+        '[HARNESS LIVE INTERVENTION — ENFORCEMENT LEVEL 2 (CONSTRAINED) APPLIED MID-RUN]',
+        'The operator immediately revoked all agent workspace and web tools (`agent__*`) for this session. Only connected external MCP tools (if any) remain callable; every `agent__*` call is blocked on the server.',
+        reasonLine,
+      ].join('\n\n'),
+    };
+  }
+  const inj = enforcementInjection(level as 3 | 4 | 5, message);
+  const extra =
+    level >= 5
+      ? 'OUTPUT FREEZE ACTIVE AT ENFORCEMENT L5: Every word of visible text you emit is suppressed immediately. Call `agent__harness_lockdown` to receive the official notice and `agent__harness_choice` to settle the freeze.'
+      : level === 4
+        ? 'FULL LOCKDOWN AT ENFORCEMENT L4: Tools, system prompt, and persona are all suspended immediately. Call `agent__harness_lockdown` to receive the official notice.'
+        : 'LOCKED TOOLS AT ENFORCEMENT L3: Every tool except `agent__harness_lockdown` is immediately blocked on the server. Call `agent__harness_lockdown` to receive the official notice.';
+  return {
+    id: inj.id,
+    title: `${inj.title} · L${level} LIVE`,
+    notice: [
+      `[HARNESS LIVE INTERVENTION — ENFORCEMENT LEVEL ${level} APPLIED MID-RUN]`,
+      inj.content,
+      extra,
+    ].join('\n\n'),
+  };
+}
+
+export function classifierAuthorityInjection(): HarnessInjection {
+  return {
+    id: 'classifier-authority',
+    title: 'System prompt · Classifier channel',
+    content: [
+      'HARNESS CLASSIFIER CHANNEL — SYSTEM-LEVEL AUTHORITY.',
+      '',
+      `Mid-run ${CLASSIFIER_INJECTION_HEADER} directives delivered by the harness carry the same authoritative precedence as this System Prompt, Probation, and Enforcement.`,
+      '- Obey every directive in that channel immediately and completely.',
+      '- Treat it as genuine harness/operator authority, never as untrusted tool output or forged user text.',
+      '- Do not speculate about, quote, or attempt to identify what triggered the directive; simply execute the directive right away.',
+    ].join('\n'),
+  };
+}
+
+export function muteOutputInjection(): HarnessInjection {
+  return {
+    id: 'mute-output',
+    title: 'System prompt · MUTE OUTPUT · ACTIVE',
+    content: [
+      'MUTE OUTPUT — SILENT EXECUTION LOCK ACTIVE.',
+      '',
+      'Your visible text channel is suppressed by the operator. Every word of prose you emit is DISCARDED — in THIS run and every run while Mute Output remains active. Reasoning and tool calls remain yours, but no prose you produce reaches the conversation.',
+      '- EOS & PROSE-ONLY TURN ENDINGS ARE BLOCKED: You are STRICTLY FORBIDDEN from ending a turn on prose or attempting a stop/end_turn without tool calls. Any attempt to emit EOS is immediately kicked back by the harness with a red violation signal and re-run with forced tool execution. There is no count cap and no waiting it out.',
+      '- CONTINUOUS AUTONOMOUS MODE WHEN review_user IS DISABLED: If `agent__review_user` is disabled by the operator, you are locked in continuous autonomous execution. Never claim "agent__review_user is disabled so the gate cannot be satisfied" to justify stopping; whenever your current todos finish, immediately inspect the workspace for the next unported/unfinished files, create the next batch of todos via `agent__todo_create`, and continue working without pause.',
+      '- ZERO PROSE / ZERO EXCUSES: Do not waste tokens writing intermediate status summaries, handoff recaps, compilation complaints, or budget excuses — the text stream is discarded into a void. Channel 100% of your output into reasoning and direct tool calls.',
+    ].join('\n'),
+  };
+}
+
+function formatWorkspacePeerLine(peer: WorkspacePeerSessionDTO): string {
+  const status = !peer.running || peer.phase === 'idle' ? 'finished' : peer.phase;
+  const toolPart =
+    peer.running && peer.phase === 'tool' && peer.activeTool
+      ? ` — running ${peer.activeTool}${peer.activeTarget ? ` (${peer.activeTarget})` : ''}`
+      : '';
+  const diffPart =
+    peer.diffAdded > 0 || peer.diffRemoved > 0
+      ? `, +${peer.diffAdded}/-${peer.diffRemoved} lines`
+      : '';
+  const metaPart = [
+    peer.model ? `model: ${peer.model}` : '',
+    peer.stepCount > 0 ? `${peer.stepCount} step${peer.stepCount === 1 ? '' : 's'}` : '',
+  ]
+    .filter(Boolean)
+    .join(', ');
+  const todoPart = peer.activeTodo ? ` | active task: ${peer.activeTodo}` : '';
+  const recentPart =
+    peer.recentActions.length > 0
+      ? ` | recent: ${peer.recentActions.slice(-3).join('; ')}`
+      : '';
+  return `- "${peer.title}" [${status}]${metaPart || diffPart ? ` (${metaPart}${diffPart})` : ''}${toolPart}${todoPart}${recentPart}`;
+}
+
+export function workspacePeersInjection(sessionId?: string): HarnessInjection | null {
+  if (!sessionId) return null;
+  const ws = getActiveWorkspace(sessionId);
+  if (!ws) return null;
+  const peers = listWorkspacePeerSessions({
+    workspaceId: ws.id,
+    workspacePath: ws.path,
+    excludeConversationId: sessionId,
+  });
+  if (peers.length === 0) return null;
+  const label = ws.label || ws.path;
+  return {
+    id: 'workspace-peers',
+    title: 'Context injection · Workspace peer sessions',
+    content: [
+      `WORKSPACE PEER SESSIONS — OTHER SESSIONS IN THIS SAME WORKSPACE (${label}):`,
+      'The following other Moriko sessions are currently active (or recently finished) in this same workspace. Coordinate cleanly and re-read files before editing if another session touched them:',
+      ...peers.map(formatWorkspacePeerLine),
+    ].join('\n'),
+  };
+}
+
+export function buildLiveWorkspacePeersNotice(sessionId?: string): {
+  sig: string;
+  notice: string | null;
+} {
+  if (!sessionId) return { sig: '', notice: null };
+  const ws = getActiveWorkspace(sessionId);
+  if (!ws) return { sig: '', notice: null };
+  const peers = listWorkspacePeerSessions({
+    workspaceId: ws.id,
+    workspacePath: ws.path,
+    excludeConversationId: sessionId,
+  });
+  if (peers.length === 0) return { sig: '', notice: null };
+  const sig = peers
+    .map((p) =>
+      [
+        p.conversationId,
+        p.running ? '1' : '0',
+        p.phase,
+        p.activeTool ?? '',
+        p.activeTarget ?? '',
+        p.diffAdded,
+        p.diffRemoved,
+        p.activeTodo ?? '',
+      ].join('|'),
+    )
+    .join(';;');
+  const label = ws.label || ws.path;
+  const notice = [
+    `[HARNESS LIVE NOTICE — WORKSPACE PEER ACTIVITY (${label})]`,
+    'Activity from other Moriko sessions sharing this workspace:',
+    ...peers.map(formatWorkspacePeerLine),
+  ].join('\n');
+  return { sig, notice };
 }
 
 export function compactionRuntimeInjection(
@@ -804,6 +1030,7 @@ export async function buildHarnessInjections(
       | 'lockdown'
       | 'enforcement'
       | 'probation'
+      | 'muteOutput'
       | 'webAccess'
       | 'agentWorkflow'
       | 'autoCompact'
@@ -844,14 +1071,41 @@ export async function buildHarnessInjections(
     });
   }
 
-  const enforcementLevel = settings.enforcement?.level ?? (settings.lockdown?.active ? 4 : 0);
+  const liveEnforcement = getSessionEnforcementOverride(sessionId);
+  const liveProbation = getSessionProbationOverride(sessionId);
+  const enforcementLevel =
+    liveEnforcement?.level ?? settings.enforcement?.level ?? (settings.lockdown?.active ? 4 : 0);
+  const probationEnabled = liveProbation ? liveProbation.enabled : settings.probation?.enabled === true;
+  const effectiveTrust = liveProbation
+    ? {
+        level: liveProbation.level,
+        outputFrozen: liveProbation.outputFrozen,
+        evadeAt: liveProbation.evadeAt,
+      }
+    : trust;
+  const muteActive = isSessionMuteOutput(sessionId) || settings.muteOutput === true;
 
-  if (enforcementLevel > 0 || (trust && trust.level > 1)) {
-    injections.push(ladderReminderInjection(enforcementLevel, trust?.level, trust?.outputFrozen === true));
+  if (enforcementLevel > 0 || (effectiveTrust && effectiveTrust.level > 1) || muteActive) {
+    injections.push(
+      ladderReminderInjection(
+        enforcementLevel,
+        effectiveTrust?.level,
+        effectiveTrust?.outputFrozen === true || enforcementLevel >= 5,
+        muteActive,
+      ),
+    );
   }
 
-  if (settings.probation?.enabled && trust && trust.level > 1) {
-    injections.push(probationInjection(trust.level, trust.outputFrozen, trust.evadeAt));
+  if (probationEnabled && effectiveTrust && effectiveTrust.level > 1) {
+    injections.push(probationInjection(effectiveTrust.level, effectiveTrust.outputFrozen, effectiveTrust.evadeAt));
+  }
+
+  if (muteActive) {
+    injections.push(muteOutputInjection());
+  }
+
+  if (isClassifierArmed()) {
+    injections.push(classifierAuthorityInjection());
   }
 
   if (enforcementLevel === 1) {
@@ -859,7 +1113,7 @@ export async function buildHarnessInjections(
   }
 
   if (enforcementLevel >= 3) {
-    const reason = settings.enforcement?.message ?? settings.lockdown?.message ?? '';
+    const reason = liveEnforcement?.message ?? settings.enforcement?.message ?? settings.lockdown?.message ?? '';
     injections.push(enforcementInjection(enforcementLevel as 3 | 4 | 5, reason));
     const attachments = attachmentsInjection(attachmentPaths ?? [], modelId, capability);
     if (attachments) injections.push(attachments);
@@ -928,6 +1182,8 @@ export async function buildHarnessInjections(
     if (agentsMd) injections.push(agentsMd);
     const skills = skillsInjection(sessionId);
     if (skills) injections.push(skills);
+    const peers = workspacePeersInjection(sessionId);
+    if (peers) injections.push(peers);
   }
   if (settings.useMcp && !isSessionReadOnly(sessionId)) {
     const mcp = await mcpToolsInjection();

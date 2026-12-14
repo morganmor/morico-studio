@@ -1,13 +1,21 @@
 
 
-const DIFF_MAX_LINES = 4000;
 const CONTEXT_LINES = 3;
-const MAX_DIFF_LINES = 800;
+
+/**
+ * Cell budget (n*m) for ONE exact-LCS sub-problem. Larger gaps are split on
+ * unique common lines first (see `anchorOps`), and only a gap that still has
+ * no usable anchor becomes a plain delete-then-insert block. There is no cap on
+ * how many lines a diff may contain: every line of both sides is always
+ * emitted, so the caller never receives a shortened ("truncated") diff.
+ */
+const DP_CELL_BUDGET = 4_000_000;
+const MAX_ANCHOR_DEPTH = 48;
 
 type Op = { type: 'same' | 'add' | 'del'; text: string };
 
 
-function lineOps(before: string[], after: string[]): Op[] {
+function dpOps(before: string[], after: string[]): Op[] {
   const n = before.length;
   const m = after.length;
   const table: Uint32Array[] = [];
@@ -37,6 +45,81 @@ function lineOps(before: string[], after: string[]): Op[] {
   }
   while (i < n) ops.push({ type: 'del', text: before[i++] });
   while (j < m) ops.push({ type: 'add', text: after[j++] });
+  return ops;
+}
+
+
+function replaceAllOps(before: string[], after: string[]): Op[] {
+  const ops: Op[] = [];
+  for (const line of before) ops.push({ type: 'del', text: line });
+  for (const line of after) ops.push({ type: 'add', text: line });
+  return ops;
+}
+
+
+function gapOps(before: string[], after: string[], depth: number): Op[] {
+  if (before.length === 0) return after.map((line) => ({ type: 'add' as const, text: line }));
+  if (after.length === 0) return before.map((line) => ({ type: 'del' as const, text: line }));
+  if (before.length * after.length <= DP_CELL_BUDGET) return dpOps(before, after);
+  if (depth > MAX_ANCHOR_DEPTH) return replaceAllOps(before, after);
+  return anchorOps(before, after, depth);
+}
+
+
+function anchorOps(before: string[], after: string[], depth: number): Op[] {
+  const beforeCounts = new Map<string, number>();
+  for (const line of before) beforeCounts.set(line, (beforeCounts.get(line) ?? 0) + 1);
+  const afterCounts = new Map<string, number>();
+  const afterIndex = new Map<string, number>();
+  for (let j = 0; j < after.length; j += 1) {
+    const line = after[j];
+    afterCounts.set(line, (afterCounts.get(line) ?? 0) + 1);
+    afterIndex.set(line, j);
+  }
+  const chain: Array<{ i: number; j: number }> = [];
+  let lastI = -1;
+  let lastJ = -1;
+  for (let i = 0; i < before.length; i += 1) {
+    const line = before[i];
+    if ((beforeCounts.get(line) ?? 0) !== 1) continue;
+    if ((afterCounts.get(line) ?? 0) !== 1) continue;
+    const j = afterIndex.get(line);
+    if (j === undefined) continue;
+    if (i <= lastI || j <= lastJ) continue;
+    chain.push({ i, j });
+    lastI = i;
+    lastJ = j;
+  }
+  if (chain.length === 0) return replaceAllOps(before, after);
+
+  const ops: Op[] = [];
+  let i = 0;
+  let j = 0;
+  for (const anchor of chain) {
+    for (const op of gapOps(before.slice(i, anchor.i), after.slice(j, anchor.j), depth + 1)) ops.push(op);
+    ops.push({ type: 'same', text: before[anchor.i] });
+    i = anchor.i + 1;
+    j = anchor.j + 1;
+  }
+  for (const op of gapOps(before.slice(i), after.slice(j), depth + 1)) ops.push(op);
+  return ops;
+}
+
+
+function lineOps(before: string[], after: string[]): Op[] {
+  let start = 0;
+  const shortest = Math.min(before.length, after.length);
+  while (start < shortest && before[start] === after[start]) start += 1;
+  let endBefore = before.length;
+  let endAfter = after.length;
+  while (endBefore > start && endAfter > start && before[endBefore - 1] === after[endAfter - 1]) {
+    endBefore -= 1;
+    endAfter -= 1;
+  }
+  const ops: Op[] = [];
+  for (let i = 0; i < start; i += 1) ops.push({ type: 'same', text: before[i] });
+  for (const op of gapOps(before.slice(start, endBefore), after.slice(start, endAfter), 0)) ops.push(op);
+  for (let i = endBefore; i < before.length; i += 1) ops.push({ type: 'same', text: before[i] });
   return ops;
 }
 
@@ -88,10 +171,6 @@ export function diffStatFromOps(before: string, after: string): DiffStat | undef
   if (before === after) return undefined;
   const beforeLines = before.split('\n');
   const afterLines = after.split('\n');
-  if (beforeLines.length > DIFF_MAX_LINES || afterLines.length > DIFF_MAX_LINES) {
-    const added = Math.max(0, afterLines.length - beforeLines.length);
-    return { added, removed: 0 };
-  }
   const ops = lineOps(beforeLines, afterLines);
   let added = 0;
   let removed = 0;
@@ -107,12 +186,9 @@ export function diffStatFromOps(before: string, after: string): DiffStat | undef
 export function buildUnifiedDiff(before: string, after: string, label?: string | DiffOptions): string {
   const options = typeof label === 'string' ? { label } : label ?? {};
   const name = options.label ?? 'file';
+  if (before === after) return '(no textual change)';
   const beforeLines = before.split('\n');
   const afterLines = after.split('\n');
-  if (before === after) return '(no textual change)';
-  if (beforeLines.length > DIFF_MAX_LINES || afterLines.length > DIFF_MAX_LINES) {
-    return `diff too large to render (${beforeLines.length} → ${afterLines.length} lines; limit ${DIFF_MAX_LINES}).`;
-  }
 
   const ops = lineOps(beforeLines, afterLines);
   const changeIndexes: number[] = [];
@@ -120,20 +196,16 @@ export function buildUnifiedDiff(before: string, after: string, label?: string |
     if (ops[index].type !== 'same') changeIndexes.push(index);
   }
 
-  const lines: string[] = [`--- a/${name}`, `+++ b/${name}`];
-  let emitted = 0;
-  let truncated = false;
+  // Cumulative line numbers: exactly what counting the ops before an index
+  // yields, but computed once so a diff of any size stays linear.
+  const beforeAt = new Int32Array(ops.length + 1);
+  const afterAt = new Int32Array(ops.length + 1);
+  for (let index = 0; index < ops.length; index += 1) {
+    beforeAt[index + 1] = beforeAt[index] + (ops[index].type === 'add' ? 0 : 1);
+    afterAt[index + 1] = afterAt[index] + (ops[index].type === 'del' ? 0 : 1);
+  }
 
-  const beforeBefore = (index: number): number => {
-    let count = 0;
-    for (let i = 0; i < index; i += 1) if (ops[i].type !== 'add') count += 1;
-    return count;
-  };
-  const afterBefore = (index: number): number => {
-    let count = 0;
-    for (let i = 0; i < index; i += 1) if (ops[i].type !== 'del') count += 1;
-    return count;
-  };
+  const lines: string[] = [`--- a/${name}`, `+++ b/${name}`];
 
   const moveAnnotations = new Map<number, string>();
   {
@@ -152,27 +224,34 @@ export function buildUnifiedDiff(before: string, after: string, label?: string |
         addRuns.push({ start, texts });
       } else i += 1;
     }
+    const runKey = (texts: string[]): string => `${texts.length}\u0000${texts.join('\n')}`;
+    const addRunIndex = new Map<string, number[]>();
+    for (let a = 0; a < addRuns.length; a += 1) {
+      const key = runKey(addRuns[a].texts);
+      const bucket = addRunIndex.get(key);
+      if (bucket) bucket.push(a);
+      else addRunIndex.set(key, [a]);
+    }
     const usedAdds = new Set<number>();
     for (const delRun of delRuns) {
       if (delRun.texts.length < 3) continue;
-      const key = delRun.texts.join('\n');
-      for (let a = 0; a < addRuns.length; a += 1) {
+      const bucket = addRunIndex.get(runKey(delRun.texts));
+      if (!bucket) continue;
+      for (const a of bucket) {
         if (usedAdds.has(a)) continue;
-        if (addRuns[a].texts.length === delRun.texts.length && addRuns[a].texts.join('\n') === key) {
-          usedAdds.add(a);
-          const fromLine = beforeBefore(delRun.start) + 1;
-          moveAnnotations.set(
-            addRuns[a].start,
-            `      \u21c4 moved from before:${fromLine} — identical ${delRun.texts.length}-line block (not a rewrite)`,
-          );
-          break;
-        }
+        usedAdds.add(a);
+        const fromLine = beforeAt[delRun.start] + 1;
+        moveAnnotations.set(
+          addRuns[a].start,
+          `      \u21c4 moved from before:${fromLine} — identical ${delRun.texts.length}-line block (not a rewrite)`,
+        );
+        break;
       }
     }
   }
 
   let clusterStart = 0;
-  while (clusterStart < changeIndexes.length && !truncated) {
+  while (clusterStart < changeIndexes.length) {
     let clusterEnd = clusterStart;
     while (
       clusterEnd + 1 < changeIndexes.length &&
@@ -186,32 +265,20 @@ export function buildUnifiedDiff(before: string, after: string, label?: string |
     const delCount = hunk.filter((op) => op.type !== 'add').length;
     const addCount = hunk.filter((op) => op.type !== 'del').length;
     lines.push(
-      `@@ -${beforeBefore(from) + 1},${delCount} +${afterBefore(from) + 1},${addCount} @@`,
+      `@@ -${beforeAt[from] + 1},${delCount} +${afterAt[from] + 1},${addCount} @@`,
     );
     const useWordDiff = options.wordLevel !== false;
     for (let idx = 0; idx < hunk.length; idx += 1) {
-      if (emitted >= MAX_DIFF_LINES) {
-        truncated = true;
-        break;
-      }
       const op = hunk[idx];
       lines.push(`${op.type === 'same' ? ' ' : op.type === 'add' ? '+' : '-'}${op.text}`);
-      emitted += 1;
       const moveNote = moveAnnotations.get(from + idx);
-      if (moveNote) {
-        lines.push(moveNote);
-        emitted += 1;
-      }
+      if (moveNote) lines.push(moveNote);
       if (useWordDiff && op.type === 'add' && idx > 0 && hunk[idx - 1].type === 'del') {
         const annotation = wordDiff(hunk[idx - 1].text, op.text);
-        if (annotation) {
-          lines.push(annotation);
-          emitted += 1;
-        }
+        if (annotation) lines.push(annotation);
       }
     }
     clusterStart = clusterEnd + 1;
   }
-  if (truncated) lines.push(`…(diff truncated at ${MAX_DIFF_LINES} lines)`);
   return lines.join('\n');
 }

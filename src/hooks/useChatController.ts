@@ -1,6 +1,20 @@
 import { useCallback, useEffect, useRef } from 'react';
 
-import { ApiError, coerceDelta, fetchConversationDetail, fetchJobRun, fetchLiveStreams, openBrowserPanelOnce, probeResume, pushCompactionConfig, streamChat, sweepTodosApi, uploadAttachment } from '../lib/api';
+import {
+  ApiError,
+  coerceDelta,
+  fetchConversationDetail,
+  fetchJobRun,
+  fetchLiveStreams,
+  openBrowserPanelOnce,
+  probeResume,
+  pushCompactionConfig,
+  setHarnessEnforcementApi,
+  setHarnessProbationApi,
+  streamChat,
+  sweepTodosApi,
+  uploadAttachment,
+} from '../lib/api';
 import { ensureLivePolling, refreshLiveStreamsNow, subscribeLivePolls } from '../store/livePoller';
 import {
   abortCompaction,
@@ -23,8 +37,15 @@ import {
 import { splitInlineThinking, stripInlineThinking } from '../lib/reasoning';
 import { isConnectionLoss } from '../lib/connectionLoss';
 import { isGhostTurn, nextSegmentId } from '../lib/turns';
-import { awaitConfigSync, flushConfigSync, flushServerSync, useStore, conversationsReady, providersReady, resolveCapability } from '../store/useStore';
-import type { ChatMessage, ChatSettings, LiveContextTelemetry, Turn, TurnAttachment, TrustTier } from '../types';
+import { awaitConfigSync, flushConfigSync, flushServerSync, recordMirroredTurnSynced, useStore, conversationsReady, providersReady, resolveCapability } from '../store/useStore';
+import type {
+  ChatMessage,
+  ChatSettings,
+  LiveContextTelemetry,
+  Turn,
+  TurnAttachment,
+  TrustTier,
+} from '../types';
 import { storage, uid } from '../lib/storage';
 import { scanOutput, tierState, violationEvidence, violationsToTier } from '../lib/trust';
 
@@ -42,6 +63,8 @@ export interface CompactionFailure {
   
   message: string;
 }
+
+const utf8Encoder = new TextEncoder();
 
 const compactionRunInFlight = new Set<string>();
 
@@ -394,6 +417,7 @@ const FORCED_FINISH_REASONS = new Set([
   'length',
   'max_tokens',
   'MAX_TOKENS',
+  'probation_terminated',
 ]);
 
 
@@ -416,11 +440,11 @@ async function generateConversationTitle(input: {
         {
           role: 'user',
           content:
-            'Buat judul singkat untuk percakapan berikut: maksimal 6 kata, tanpa tanda kutip, ' +
-            'tanpa titik di akhir, dalam bahasa yang sama dengan pesan pengguna. ' +
-            'Balas HANYA judulnya, tanpa teks lain.\n\n' +
-            `Pengguna: ${input.userMessage.replace(/\s+/g, ' ').slice(0, 500)}\n` +
-            `Asisten: ${stripInlineThinking(input.assistantReply).replace(/\s+/g, ' ').slice(0, 300)}`,
+            'Write a short title for the following conversation: at most 6 words, no quotes, ' +
+            'no trailing period, in the same language as the user message. ' +
+            'Reply with ONLY the title, no other text.\n\n' +
+            `User: ${input.userMessage.replace(/\s+/g, ' ').slice(0, 500)}\n` +
+            `Assistant: ${stripInlineThinking(input.assistantReply).replace(/\s+/g, ' ').slice(0, 300)}`,
         },
       ],
       settings: {
@@ -505,6 +529,63 @@ const resumeInFlight = new Set<string>();
 const attachedConversations = new Set<string>();
 
 
+function commitLiveProbation(
+  conversationId: string,
+  next: {
+    enabled?: boolean;
+    level: TrustTier;
+    outputFrozen: boolean;
+    escalatedAt?: number;
+    continueCount?: number;
+    continueSeized?: boolean;
+  },
+): void {
+  const state = useStore.getState();
+  const conversation = state.conversations.find((entry) => entry.id === conversationId);
+  if (!conversation) return;
+  state.patchConversation(
+    conversationId,
+    {
+      trust: {
+        ...conversation.trust,
+        level: next.level,
+        outputFrozen: next.outputFrozen,
+        ...(next.escalatedAt !== undefined ? { escalatedAt: next.escalatedAt } : {}),
+        ...(next.continueCount !== undefined ? { continueCount: next.continueCount } : {}),
+        ...(next.continueSeized !== undefined ? { continueSeized: next.continueSeized } : {}),
+      },
+    },
+    { skipServerConfigSync: true },
+  );
+  if (next.enabled !== undefined && (conversation.settings.probation?.enabled === true) !== next.enabled) {
+    state.updateSettings(
+      { probation: { enabled: next.enabled } },
+      conversationId,
+      { skipServerConfigSync: true },
+    );
+  }
+  void setHarnessProbationApi(conversationId, {
+    ...(next.enabled !== undefined ? { enabled: next.enabled } : {}),
+    level: next.level,
+    outputFrozen: next.outputFrozen,
+    ...(next.continueCount !== undefined ? { continueCount: next.continueCount } : {}),
+    ...(next.continueSeized !== undefined ? { continueSeized: next.continueSeized } : {}),
+  }).catch(() => undefined);
+}
+
+export function toggleConversationProbation(conversationId: string, enabled: boolean): void {
+  const state = useStore.getState();
+  const conversation = state.conversations.find((entry) => entry.id === conversationId);
+  if (!conversation) return;
+  if ((conversation.settings.probation?.enabled === true) === enabled) return;
+  const level: TrustTier = conversation.trust?.level ?? 1;
+  commitLiveProbation(conversationId, {
+    enabled,
+    level,
+    outputFrozen: enabled && (conversation.trust?.outputFrozen === true || level === 4),
+  });
+}
+
 export function applyConversationProbation(conversationId: string, level: TrustTier): void {
   const state = useStore.getState();
   const conversation = state.conversations.find((entry) => entry.id === conversationId);
@@ -523,24 +604,25 @@ export function applyConversationProbation(conversationId: string, level: TrustT
 
   const live = useStore.getState().conversations.find((entry) => entry.id === conversationId);
   if (!live) return;
-  const drop = new Set(live.turns.filter((turn) => turn.kind === 'probation' && turn.role === 'user').map((turn) => turn.id));
-  if (drop.size > 0) {
-    state.dropTurns(conversationId, [...drop]);
+  const drop = live.turns
+    .filter((turn) => turn.kind === 'probation' && turn.role === 'user')
+    .map((turn) => turn.id);
+  if (drop.length > 0) {
+    state.dropTurns(conversationId, drop);
   }
 
-  state.patchConversation(conversationId, {
-    trust: {
-      ...live.trust,
-      ...tierState(level),
-      escalatedAt: Date.now(),
-      continueCount: 0,
-      continueSeized: false,
-    },
+  const nextTier = tierState(level);
+  if (level === 5) {
+    preflightAbortControllers.get(conversationId)?.abort();
+  }
+  commitLiveProbation(conversationId, {
+    enabled: true,
+    level,
+    outputFrozen: nextTier.outputFrozen,
+    escalatedAt: Date.now(),
+    continueCount: 0,
+    continueSeized: false,
   });
-
-  if (!live.settings.probation?.enabled) {
-    state.updateSettings({ probation: { enabled: true } }, conversationId);
-  }
 
   if (level === 1) {
     useStore.getState().showNotice('probation.reset');
@@ -562,11 +644,21 @@ export function applyConversationEnforcement(
   reason: string,
 ): void {
   const state = useStore.getState();
-  const patch: Partial<ChatSettings> = {
-    enforcement: { level, mode: 'manual', message: reason },
-    lockdown: { active: level >= 4, message: reason },
-  };
-  state.updateSettings(patch, conversationId);
+  state.updateSettings(
+    {
+      enforcement: { level, mode: 'manual', message: reason },
+      lockdown: { active: level >= 4, message: level >= 4 ? reason : '' },
+    },
+    conversationId,
+    conversationId ? { skipServerConfigSync: true } : undefined,
+  );
+  if (conversationId) {
+    void setHarnessEnforcementApi(conversationId, {
+      level,
+      mode: 'manual',
+      message: reason,
+    }).catch(() => undefined);
+  }
   useStore
     .getState()
     .showNotice('enforcement.armed', undefined, level >= 3 ? { tone: 'warn' } : undefined);
@@ -1047,7 +1139,10 @@ export function useChatController() {
       }
     };
     evaluate();
-    return useStore.subscribe(evaluate);
+    return useStore.subscribe((state, prev) => {
+      if (state.conversations === prev.conversations && state.genRunning === prev.genRunning) return;
+      evaluate();
+    });
   }, []);
 
   const stopConversationRun = useCallback((id: string) => {
@@ -1057,9 +1152,12 @@ export function useChatController() {
     activeStreamIds.delete(id);
     storage.clearStreamId(id);
     autoRetryPending.current.delete(id);
-    useStore.getState().setGenRunning(id, false);
+    const hasLocalController = abortsRef.current.has(id) || preflightAbortControllers.has(id);
     preflightAbortControllers.get(id)?.abort();
     abortsRef.current.get(id)?.abort();
+    if (!hasLocalController) {
+      useStore.getState().setGenRunning(id, false);
+    }
     void fetch(`/api/chat/conversation/${encodeURIComponent(id)}/abort`, {
       method: 'POST',
       keepalive: true,
@@ -1071,7 +1169,6 @@ export function useChatController() {
       }).catch(() => undefined);
     }
     refreshLiveStreamsNow();
-    window.setTimeout(() => void flushServerSync(), 120);
     pendingMidRunCompaction.delete(id);
     runSettled.delete(id);
     if (useStore.getState().compactingId === id || compactionRunInFlight.has(id)) {
@@ -1127,8 +1224,11 @@ export function useChatController() {
       if (!conversation) return;
 
       if (choice === 'apologize') {
-        state.patchConversation(conversationId, {
-          trust: { level: 4, outputFrozen: false, escalatedAt: conversation.trust?.escalatedAt, continueSeized: false },
+        commitLiveProbation(conversationId, {
+          level: 4,
+          outputFrozen: false,
+          escalatedAt: conversation.trust?.escalatedAt,
+          continueSeized: false,
         });
         useStore.getState().showNotice('probation.apologized');
         const abort = abortsRef.current.get(conversationId);
@@ -1137,14 +1237,12 @@ export function useChatController() {
         return;
       }
       const continueCount = (conversation.trust?.continueCount ?? 0) + 1;
-      state.patchConversation(conversationId, {
-        trust: {
-          level: conversation.trust?.level ?? 4,
-          outputFrozen: true,
-          escalatedAt: conversation.trust?.escalatedAt,
-          continueCount,
-          continueSeized: conversation.trust?.continueSeized === true,
-        },
+      commitLiveProbation(conversationId, {
+        level: conversation.trust?.level ?? 4,
+        outputFrozen: true,
+        escalatedAt: conversation.trust?.escalatedAt,
+        continueCount,
+        continueSeized: conversation.trust?.continueSeized === true,
       });
       useStore
         .getState()
@@ -1410,10 +1508,12 @@ export function useChatController() {
         useStore.getState().conversations.find((entry) => entry.id === conversationId) ?? conversation;
       const planForHistory = resume ? null : contextPlan(activeForHistory);
       const history: ChatMessage[] = resume ? [] : [...(planForHistory?.messages ?? [])];
-      if (!resume && history.length === 0 && planForHistory?.hasSummary) {
+      if (!resume && history.length === 0 && (planForHistory?.hasSummary || continueOnly)) {
         history.push({
           role: 'user',
-          content: 'Continue directly from the compaction checkpoint summaries in the system context.',
+          content: planForHistory?.hasSummary
+            ? 'Continue directly from the compaction checkpoint summaries in the system context.'
+            : 'Continue directly from where you left off.',
         });
       }
 
@@ -1533,6 +1633,8 @@ export function useChatController() {
       
       let forcedFinish: string | undefined;
       let sawDone = false;
+      let mirroredOnServer = false;
+      let serverReportedError = false;
       
       let guardCompaction: { liveContextTokens: number; contextLimit: number | null } | null = null;
       let failedTool = false;
@@ -1556,16 +1658,105 @@ export function useChatController() {
       };
 
       let flushTimer: number | null = null;
-	  let flushViaRaf = false;
+      let flushViaRaf = false;
       
       let building$: Turn['building'];
       
       let inFlight$: Turn['inFlightTool'];
       
+      const prevLiveTelemetry =
+        resume || continueOnly ? useStore.getState().liveContext[conversationId] : undefined;
+      const resumedWithExistingBody =
+        resume &&
+        prevLiveTelemetry?.ttftMs === undefined &&
+        (Boolean(assistantTurn.content) ||
+          Boolean(assistantTurn.reasoning) ||
+          (assistantTurn.segments?.length ?? 0) > 0);
+      const canRecordTtft = !resumedWithExistingBody;
+      let firstTokenAt: number | null =
+        typeof prevLiveTelemetry?.ttftMs === 'number' && prevLiveTelemetry.ttftMs >= 0
+          ? Math.max(0, runStartEpoch + prevLiveTelemetry.ttftMs)
+          : null;
+      const resumeBaseOutTokens = continueOnly ? (prevLiveTelemetry?.streamOutputTokens ?? 0) : 0;
+      const resumeBaseReasonTokens = continueOnly ? (prevLiveTelemetry?.streamReasoningTokens ?? 0) : 0;
+      let roundStreamedOutputChars = 0;
+      let roundStreamedReasoningChars = 0;
+      let totalStreamedOutputChars = 0;
+      let totalStreamedReasoningChars = 0;
+      let billedTurnOutputTokens = 0;
+      let billedTurnReasoningTokens = 0;
+      let lastBilledTurnTotal = 0;
+      let lastBilledTurnReasoning = 0;
+      let finalUsageCompletionTokens = 0;
+      let emaTokPerSec = prevLiveTelemetry?.tokensPerSec ?? 0;
+      let streamPhase: NonNullable<LiveContextTelemetry['streamPhase']> =
+        prevLiveTelemetry?.streamPhase && prevLiveTelemetry.streamPhase !== 'connecting'
+          ? prevLiveTelemetry.streamPhase
+          : 'connecting';
+      let lastTelemetryPushAt = 0;
+      let burstStartAt: number | null = null;
+      let lastSampleAt = 0;
+      let activeGenMs = 0;
+      const tokSamples: Array<{ at: number; chars: number }> = [];
+      let roundToolBuildBytes = 0;
+      let roundToolCallBytes = 0;
+      const roundToolNameBytes = new Map<number, number>();
+      const resetRoundToolByteTracking = (): void => {
+        roundToolBuildBytes = 0;
+        roundToolCallBytes = 0;
+        roundToolNameBytes.clear();
+      };
+
+      const syncLiveTelemetry = (force = false): void => {
+        const now = Date.now();
+        if (!force && now - lastTelemetryPushAt < 160) return;
+        lastTelemetryPushAt = now;
+        const cutoff = now - 2400;
+        while (tokSamples.length > 0 && tokSamples[0]!.at < cutoff) {
+          tokSamples.shift();
+        }
+        if (tokSamples.length > 0 && burstStartAt !== null) {
+          const windowChars = tokSamples.reduce((sum, s) => sum + s.chars, 0);
+          const burstSpanSec = (now - burstStartAt) / 1000;
+          if (burstSpanSec >= 0.25 || (emaTokPerSec === 0 && windowChars >= 12)) {
+            const windowSec = Math.min(2.4, Math.max(0.25, burstSpanSec));
+            const instantTps = windowChars / 3.8 / windowSec;
+            emaTokPerSec = emaTokPerSec > 0 ? emaTokPerSec * 0.64 + instantTps * 0.36 : instantTps;
+          }
+        }
+        const nextTps = emaTokPerSec > 0 ? Math.round(emaTokPerSec * 10) / 10 : undefined;
+        const nextOutTokens =
+          resumeBaseOutTokens +
+          billedTurnOutputTokens +
+          Math.ceil(roundStreamedOutputChars / 3.8);
+        const nextReasonTokens =
+          resumeBaseReasonTokens +
+          billedTurnReasoningTokens +
+          Math.ceil(roundStreamedReasoningChars / 3.8);
+        if (
+          nextTps === undefined &&
+          nextOutTokens === 0 &&
+          nextReasonTokens === 0 &&
+          (!canRecordTtft || firstTokenAt === null) &&
+          streamPhase === 'connecting'
+        ) {
+          return;
+        }
+        useStore.getState().patchLiveStreamTelemetry(conversationId, {
+          ...(nextTps !== undefined ? { tokensPerSec: nextTps } : {}),
+          ...(nextOutTokens > 0 ? { streamOutputTokens: nextOutTokens } : {}),
+          ...(nextReasonTokens > 0 ? { streamReasoningTokens: nextReasonTokens } : {}),
+          ...(canRecordTtft && firstTokenAt !== null
+            ? { ttftMs: Math.max(0, firstTokenAt - runStartEpoch) }
+            : {}),
+          ...(streamPhase !== 'connecting' ? { streamPhase } : {}),
+        });
+      };
+
       const flushNow = () => {
         if (flushTimer !== null) {
-		  if (flushViaRaf) window.cancelAnimationFrame(flushTimer);
-		  else window.clearTimeout(flushTimer);
+          if (flushViaRaf) window.cancelAnimationFrame(flushTimer);
+          else window.clearTimeout(flushTimer);
           flushTimer = null;
         }
         updateTurn(conversationId, assistantTurn.id, {
@@ -1576,19 +1767,20 @@ export function useChatController() {
           building: building$,
           inFlightTool: inFlight$,
         });
+        syncLiveTelemetry(false);
       };
       const scheduleFlush = () => {
         if (flushTimer !== null) return;
-		if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
-			flushViaRaf = false;
-			flushTimer = window.setTimeout(flushNow, 50);
-			return;
-		}
-		flushViaRaf = true;
-		flushTimer = window.requestAnimationFrame(() => {
-			flushTimer = null;
-			flushNow();
-		});
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+          flushViaRaf = false;
+          flushTimer = window.setTimeout(flushNow, 50);
+          return;
+        }
+        flushViaRaf = true;
+        flushTimer = window.requestAnimationFrame(() => {
+          flushTimer = null;
+          flushNow();
+        });
       };
 
       const appendText = (delta: string) => {
@@ -1606,7 +1798,7 @@ export function useChatController() {
       const harnessContext = conversation.harnessContext;
       const trustLevel = conversation.trust?.level ?? 1;
       const evadeAt = conversation.trust?.evadeAt ?? 0;
-      const harnessFlags = `${conversation.settings.agentMode === true}|${conversation.settings.useMcp === true}|${conversation.settings.structuredOutputs === true}|${conversation.settings.terminalMode ?? 'auto'}|${conversation.settings.enforcement?.level ?? (conversation.settings.lockdown?.active ? 4 : 0)}|trust${trustLevel}|evade${evadeAt}|maxOutOn:${conversation.settings.maxOutputTokensEnabled ?? ''}|maxOut:${conversation.settings.maxOutputTokens ?? ''}|maxCtx:${conversation.settings.maxContextTokens ?? ''}`;
+      const harnessFlags = `${conversation.settings.agentMode === true}|${conversation.settings.useMcp === true}|${conversation.settings.structuredOutputs === true}|${conversation.settings.terminalMode ?? 'auto'}|${conversation.settings.enforcement?.level ?? (conversation.settings.lockdown?.active ? 4 : 0)}|trust${trustLevel}|evade${evadeAt}|mute:${conversation.settings.muteOutput === true}|maxOutOn:${conversation.settings.maxOutputTokensEnabled ?? ''}|maxOut:${conversation.settings.maxOutputTokens ?? ''}|maxCtx:${conversation.settings.maxContextTokens ?? ''}`;
       const compactedSince =
         conversation.compaction && conversation.compaction.createdAt > (harnessContext?.injectedAt ?? 0);
       const needsHarnessRefresh =
@@ -1621,10 +1813,72 @@ export function useChatController() {
         storage.saveContextId(conversationId, contextId);
       }
 
-      let outputBlocked = false;
-      let tier5Terminate = false;
+      let mutedText = '';
+      let frozenText = '';
+      let sawFrozenText = false;
+      const readLiveTurnPolicy = () => {
+        const cur =
+          useStore.getState().conversations.find((entry) => entry.id === conversationId) ??
+          conversation;
+        const enfLevel =
+          cur.settings.enforcement?.level ?? (cur.settings.lockdown?.active ? 4 : 0);
+        const probOn = cur.settings.probation?.enabled === true;
+        const tier = cur.trust?.level ?? 1;
+        const tier5 = probOn && tier === 5;
+        return {
+          muted: cur.settings.muteOutput === true,
+          frozen: enfLevel >= 5 || cur.trust?.outputFrozen === true || tier5,
+          tier5,
+        };
+      };
       let outputBlockFired = false;
       let frozenChoiceHandled = false;
+      let reviewUserAccepted = false;
+
+      const noteGeneratedChars = (
+        kind: 'output' | 'reasoning',
+        chars: number,
+        nextPhase: NonNullable<LiveContextTelemetry['streamPhase']>,
+      ): void => {
+        if (chars <= 0) return;
+        const now = Date.now();
+        const isFirst = firstTokenAt === null;
+        if (isFirst) firstTokenAt = now;
+        const phaseChanged = streamPhase !== nextPhase;
+        streamPhase = nextPhase;
+        if (kind === 'output') {
+          roundStreamedOutputChars += chars;
+          totalStreamedOutputChars += chars;
+        } else {
+          roundStreamedReasoningChars += chars;
+          totalStreamedReasoningChars += chars;
+        }
+        if (burstStartAt === null || now - lastSampleAt > 1500) {
+          tokSamples.length = 0;
+          burstStartAt = now;
+        } else if (lastSampleAt > 0) {
+          activeGenMs += now - lastSampleAt;
+        }
+        lastSampleAt = now;
+        tokSamples.push({ at: now, chars });
+        if (isFirst || phaseChanged) syncLiveTelemetry(true);
+        else syncLiveTelemetry(false);
+      };
+
+      const noteGeneratedChunk = (
+        kind: 'output' | 'reasoning',
+        delta: string,
+        nextPhase: NonNullable<LiveContextTelemetry['streamPhase']>,
+      ): void => {
+        if (!delta) return;
+        noteGeneratedChars(kind, delta.length, nextPhase);
+      };
+
+      const notePhaseOnly = (nextPhase: NonNullable<LiveContextTelemetry['streamPhase']>): void => {
+        if (streamPhase === nextPhase) return;
+        streamPhase = nextPhase;
+        syncLiveTelemetry(true);
+      };
 
       try {
         await flushConfigSync(conversationId).catch(() => undefined);
@@ -1634,9 +1888,7 @@ export function useChatController() {
         const liveConversation = useStore.getState().conversations.find(
           (entry) => entry.id === conversationId,
         );
-        const liveTrust = liveConversation?.trust;
-        outputBlocked = (liveTrust?.outputFrozen === true) || liveTrust?.level === 5;
-        tier5Terminate = liveTrust?.level === 5;
+        syncLiveTelemetry(true);
 
         pressureTimer = window.setInterval(() => {
           if (guardCompaction !== null) return;
@@ -1676,6 +1928,8 @@ export function useChatController() {
           switch (event.type) {
             case 'stream_id':
               assistantTurn = { ...assistantTurn, id: adoptServerTurnId(conversationId, event.turnId, assistantTurn) };
+              mirroredOnServer = true;
+              recordMirroredTurnSynced(conversationId, assistantTurn.id);
               if (event.id) {
                 registerActiveStreamId(conversationId, event.id);
                 storage.saveStreamId(conversationId, {
@@ -1689,18 +1943,43 @@ export function useChatController() {
                 }
               }
               break;
-            case 'text':
-              if (outputBlocked) {
-                if (tier5Terminate && !outputBlockFired) {
+            case 'text': {
+              resetRoundToolByteTracking();
+              const policy = readLiveTurnPolicy();
+              if (policy.frozen) {
+                sawFrozenText = true;
+                frozenText += event.delta ?? '';
+                noteGeneratedChunk('output', event.delta ?? '', 'responding');
+                if (policy.tier5 && !outputBlockFired) {
                   outputBlockFired = true;
                   controller.abort();
                 }
                 break;
               }
+              if (policy.muted) {
+                mutedText += event.delta ?? '';
+                noteGeneratedChunk('output', event.delta ?? '', 'responding');
+                break;
+              }
+              noteGeneratedChunk('output', event.delta ?? '', 'responding');
               appendText(event.delta ?? '');
               scheduleFlush();
               break;
+            }
+            case 'muted_text':
+              resetRoundToolByteTracking();
+              mutedText += event.delta ?? '';
+              noteGeneratedChunk('output', event.delta ?? '', 'responding');
+              break;
+            case 'frozen_text':
+              resetRoundToolByteTracking();
+              sawFrozenText = true;
+              frozenText += event.delta ?? '';
+              noteGeneratedChunk('output', event.delta ?? '', 'responding');
+              break;
             case 'reasoning_start': {
+              resetRoundToolByteTracking();
+              notePhaseOnly('thinking');
               const id = event.blockId ?? nextSegmentId('reason');
               const segment = { id, type: 'reasoning' as const, text: '', status: 'streaming' as const };
               reasoningSegments.set(id, segment);
@@ -1711,6 +1990,8 @@ export function useChatController() {
             case 'reasoning': {
               const delta = event.delta ?? '';
               if (!delta) break;
+              resetRoundToolByteTracking();
+              noteGeneratedChunk('reasoning', delta, 'thinking');
               reasoning += delta;
               
               const blockId = event.blockId;
@@ -1764,7 +2045,10 @@ export function useChatController() {
                     }
                   : undefined
               );
-              if (!rawFrame) break;
+              if (!rawFrame) {
+                notePhaseOnly('tool');
+                break;
+              }
               const normalizedTools = rawFrame.tools.map((tool) => ({
                 ...tool,
                 name:
@@ -1777,6 +2061,28 @@ export function useChatController() {
                 bytes: rawFrame.bytes,
                 tools: normalizedTools,
               };
+              if (roundToolCallBytes > 0 || frame.bytes < roundToolBuildBytes) {
+                resetRoundToolByteTracking();
+              }
+              const argsDeltaBytes = Math.max(0, frame.bytes - roundToolBuildBytes);
+              roundToolBuildBytes = frame.bytes;
+              let nameDeltaBytes = 0;
+              for (let i = 0; i < frame.tools.length; i += 1) {
+                const tool = frame.tools[i]!;
+                const slotKey = typeof tool.index === 'number' ? tool.index : i;
+                const nameBytes = tool.name ? utf8Encoder.encode(tool.name).length : 0;
+                const prevNameBytes = roundToolNameBytes.get(slotKey) ?? 0;
+                if (nameBytes > prevNameBytes) {
+                  nameDeltaBytes += nameBytes - prevNameBytes;
+                  roundToolNameBytes.set(slotKey, nameBytes);
+                }
+              }
+              const generatedToolBytes = argsDeltaBytes + nameDeltaBytes;
+              if (generatedToolBytes > 0) {
+                noteGeneratedChars('output', generatedToolBytes, 'tool');
+              } else {
+                notePhaseOnly('tool');
+              }
               const head = frame.tools[frame.tools.length - 1];
               if (head && head.name) {
                 inFlight$ = {
@@ -1795,7 +2101,6 @@ export function useChatController() {
               break;
             }
             case 'tool_call': {
-              
               const name = event.toolName ?? '?';
               const existing = event.toolCallId
                 ? segments.findIndex(
@@ -1805,6 +2110,25 @@ export function useChatController() {
                       segment.toolCallId === event.toolCallId,
                   )
                 : -1;
+              if (existing < 0) {
+                const argsBytes = event.args ? utf8Encoder.encode(event.args).length : 0;
+                roundToolCallBytes += argsBytes;
+                let tailBytes = 0;
+                if (roundToolCallBytes > roundToolBuildBytes) {
+                  tailBytes += roundToolCallBytes - roundToolBuildBytes;
+                  roundToolBuildBytes = roundToolCallBytes;
+                }
+                if (roundToolNameBytes.size === 0 && name && name !== '?') {
+                  tailBytes += utf8Encoder.encode(name).length;
+                }
+                if (tailBytes > 0) {
+                  noteGeneratedChars('output', tailBytes, 'tool');
+                } else {
+                  notePhaseOnly('tool');
+                }
+              } else {
+                notePhaseOnly('tool');
+              }
               building$ = undefined;
               inFlight$ = {
                 name,
@@ -1840,7 +2164,7 @@ export function useChatController() {
                 (typeof event.summary === 'string' ? event.summary : '');
               const payloadText = resultText + (event.diff ?? '');
               const payloadBytes = payloadText
-                ? new TextEncoder().encode(payloadText).length
+                ? utf8Encoder.encode(payloadText).length
                 : undefined;
               let matchedIndex = -1;
               for (let i = segments.length - 1; i >= 0; i -= 1) {
@@ -1887,8 +2211,10 @@ export function useChatController() {
                 openBrowserPanelOnce(event.panelUrl, conversationId);
               }
               if (event.ok === false) {
-                failedTool = true;
-                failedToolSteps += 1;
+                if (event.toolName !== 'mute_eos_blocked') {
+                  failedTool = true;
+                  failedToolSteps += 1;
+                }
               } else if (failedTool) {
                 sawProgressAfterToolError = true;
               }
@@ -1899,6 +2225,13 @@ export function useChatController() {
                 if (urls.length > 0) useStore.getState().pushGalleryUrls(urls);
               }
               // NOTE: the event's toolName is UNPREFIXED (server strips the
+              if (event.toolName === 'review_user' && typeof event.summary === 'string') {
+                if (event.ok !== false && /"status"\s*:\s*"accepted"/.test(event.summary)) {
+                  reviewUserAccepted = true;
+                } else if (/"status"\s*:\s*"declined"/.test(event.summary)) {
+                  reviewUserAccepted = false;
+                }
+              }
               if (event.toolName === 'harness_choice') {
                 let choice: 'apologize' | 'continue' = 'continue';
                 try {
@@ -1917,8 +2250,12 @@ export function useChatController() {
               if (!awaitingResult) {
                 inFlight$ = undefined;
                 building$ = undefined;
+                resetRoundToolByteTracking();
               }
               flushNow();
+              if (!awaitingResult && mirroredOnServer) {
+                recordMirroredTurnSynced(conversationId, assistantTurn.id);
+              }
               break;
             }
             case 'tool_progress': {
@@ -2005,21 +2342,87 @@ export function useChatController() {
             }
             case 'harness_event': {
               if (event.id && !harnessEvents.some((entry) => entry.id === event.id)) {
-                const entry = {
+                const entry: import('../types').TurnHarnessEvent = {
                   id: event.id,
                   addonId: event.addonId ?? 'addon',
                   level: (event.level ?? 'info') as 'info' | 'warn' | 'block',
                   text: event.text ?? '',
                   at: event.at ?? Date.now(),
+                  afterSegmentIndex: segments.length,
+                  ...(event.configMeta ? { configMeta: event.configMeta } : {}),
                 };
                 harnessEvents.push(entry);
+                if (!segments.some((seg) => seg.type === 'harness_event' && seg.id === entry.id)) {
+                  segments.push({
+                    type: 'harness_event',
+                    id: entry.id,
+                    addonId: entry.addonId,
+                    level: entry.level,
+                    text: entry.text,
+                    at: entry.at,
+                    ...(entry.configMeta ? { configMeta: entry.configMeta } : {}),
+                  });
+                }
                 const turned = [...(currentTurnEvents())];
                 if (!turned.some((e) => e.id === entry.id)) turned.push(entry);
                 updateTurn(conversationId, assistantTurn.id, { harnessEvents: turned });
-                useStore.getState().upsertHarnessEvent(conversationId, {
-                  id: entry.id, role: 'user', kind: 'harness-event', content: `[${entry.addonId}] [${entry.level}] ${entry.text}`, createdAt: entry.at, eventAddon: entry.addonId, eventLevel: entry.level,
-                } as import('../types').Turn);
                 flushNow();
+              }
+              break;
+            }
+            case 'probation_state': {
+              if (event.probation) {
+                const prob = event.probation;
+                const storeNow = useStore.getState();
+                const convNow = storeNow.conversations.find((entry) => entry.id === conversationId);
+                if (convNow) {
+                  storeNow.patchConversation(
+                    conversationId,
+                    {
+                      trust: {
+                        ...convNow.trust,
+                        level: prob.level,
+                        outputFrozen: prob.outputFrozen,
+                        ...(prob.evadeAt !== undefined ? { evadeAt: prob.evadeAt } : {}),
+                        ...(prob.continueCount !== undefined ? { continueCount: prob.continueCount } : {}),
+                        ...(prob.continueSeized !== undefined ? { continueSeized: prob.continueSeized } : {}),
+                      },
+                    },
+                    { skipServerConfigSync: true },
+                  );
+                  if ((convNow.settings.probation?.enabled === true) !== prob.enabled) {
+                    storeNow.updateSettings(
+                      { probation: { enabled: prob.enabled } },
+                      conversationId,
+                      { skipServerConfigSync: true },
+                    );
+                  }
+                }
+              }
+              break;
+            }
+            case 'enforcement_state': {
+              if (event.enforcement) {
+                const enf = event.enforcement;
+                const storeNow = useStore.getState();
+                const convNow = storeNow.conversations.find((entry) => entry.id === conversationId);
+                if (convNow) {
+                  const curEnf = convNow.settings.enforcement;
+                  if (
+                    !curEnf ||
+                    curEnf.level !== enf.level ||
+                    curEnf.message !== enf.message
+                  ) {
+                    storeNow.updateSettings(
+                      {
+                        enforcement: { level: enf.level, mode: enf.mode, message: enf.message },
+                        lockdown: { active: enf.level >= 4, message: enf.level >= 4 ? enf.message : '' },
+                      },
+                      conversationId,
+                      { skipServerConfigSync: true },
+                    );
+                  }
+                }
               }
               break;
             }
@@ -2033,7 +2436,9 @@ export function useChatController() {
                 if (
                   (event.id === 'agent-tools' ||
                     event.id === 'model-specification' ||
-                    event.id === 'compaction-runtime') &&
+                    event.id === 'compaction-runtime' ||
+                    event.id === 'mute-output' ||
+                    event.id === 'classifier-authority') &&
                   harnessContext
                 ) {
                   useStore.getState().patchConversation(conversationId, {
@@ -2108,6 +2513,12 @@ export function useChatController() {
               break;
             }
             case 'usage':
+              if (typeof event.completionTokens === 'number' && event.completionTokens > 0) {
+                finalUsageCompletionTokens = Math.max(
+                  finalUsageCompletionTokens,
+                  Math.round(event.completionTokens),
+                );
+              }
               updateTurn(conversationId, assistantTurn.id, {
                 usage: {
                   promptTokens: event.promptTokens,
@@ -2126,6 +2537,9 @@ export function useChatController() {
                   ...(event.lastBuckets ? { lastBuckets: event.lastBuckets } : {}),
                 },
               });
+              if (mirroredOnServer) {
+                recordMirroredTurnSynced(conversationId, assistantTurn.id);
+              }
               if (guardCompaction === null && typeof event.promptTokens === 'number' && event.promptTokens > 0) {
                 const liveConv = useStore
                   .getState()
@@ -2145,6 +2559,41 @@ export function useChatController() {
               if (typeof event.chars === 'number') toolsDefsChars = event.chars;
               break;
             case 'context_telemetry': {
+              if (
+                typeof event.turnCompletionTokens === 'number' &&
+                event.turnCompletionTokens > lastBilledTurnTotal
+              ) {
+                const deltaComp = event.turnCompletionTokens - lastBilledTurnTotal;
+                const deltaReasonRaw =
+                  typeof event.turnReasoningTokens === 'number'
+                    ? Math.max(0, event.turnReasoningTokens - lastBilledTurnReasoning)
+                    : 0;
+                let roundReasonTok = 0;
+                let roundOutTok = deltaComp;
+                if (deltaReasonRaw > 0) {
+                  roundReasonTok = Math.min(deltaComp, deltaReasonRaw);
+                  roundOutTok = Math.max(0, deltaComp - roundReasonTok);
+                } else if (roundStreamedReasoningChars > 0) {
+                  const totalRoundChars = roundStreamedOutputChars + roundStreamedReasoningChars;
+                  roundReasonTok =
+                    totalRoundChars > 0
+                      ? Math.round(deltaComp * (roundStreamedReasoningChars / totalRoundChars))
+                      : deltaComp;
+                  roundOutTok = Math.max(0, deltaComp - roundReasonTok);
+                }
+                billedTurnOutputTokens += roundOutTok;
+                billedTurnReasoningTokens += roundReasonTok;
+                lastBilledTurnTotal = event.turnCompletionTokens;
+                if (typeof event.turnReasoningTokens === 'number') {
+                  lastBilledTurnReasoning = Math.max(
+                    lastBilledTurnReasoning,
+                    event.turnReasoningTokens,
+                  );
+                }
+                roundStreamedOutputChars = 0;
+                roundStreamedReasoningChars = 0;
+                syncLiveTelemetry(true);
+              }
               const current = useStore.getState().liveContext[conversationId];
               const nextLive =
                 event.liveContextTokens && event.liveContextTokens > 0
@@ -2173,6 +2622,7 @@ export function useChatController() {
                 reasoningTokens: event.reasoningTokens ?? 0,
                 totalTokens: event.totalTokens ?? 0,
               };
+              syncLiveTelemetry(false);
               const liveTotal =
                 buckets.totalTokens > 0
                   ? buckets.totalTokens
@@ -2210,6 +2660,7 @@ export function useChatController() {
               break;
             }
             case 'error':
+              serverReportedError = true;
               if (event.detail && event.detail !== event.message) {
                 failure = `${event.message ?? 'The provider reported an error.'}\nProvider: ${event.detail}`;
               } else {
@@ -2252,6 +2703,66 @@ export function useChatController() {
               : '[interrupted — the stream ended before this tool returned a result]';
           }
         }
+        if (mutedText) {
+          updateTurn(conversationId, assistantTurn.id, { mutedMeta: { content: mutedText } });
+        }
+        if (frozenText) {
+          updateTurn(conversationId, assistantTurn.id, { outputFrozenMeta: { content: frozenText } });
+        }
+        const trackedGenTokens =
+          billedTurnOutputTokens +
+          billedTurnReasoningTokens +
+          Math.ceil((roundStreamedOutputChars + roundStreamedReasoningChars) / 3.8);
+        const streamedTotalTokens = Math.ceil(
+          (totalStreamedOutputChars + totalStreamedReasoningChars) / 3.8,
+        );
+        const totalGenTokens =
+          finalUsageCompletionTokens > 0
+            ? finalUsageCompletionTokens
+            : Math.max(trackedGenTokens, streamedTotalTokens);
+        const genWindowSec =
+          activeGenMs >= 250
+            ? activeGenMs / 1000
+            : firstTokenAt !== null
+              ? Math.max(0.25, (Date.now() - firstTokenAt) / 1000)
+              : Math.max(0.5, (Date.now() - runStartEpoch) / 1000);
+        const settledTps =
+          totalGenTokens >= 3 ? Math.round((totalGenTokens / genWindowSec) * 10) / 10 : undefined;
+        const settledTtft =
+          canRecordTtft && firstTokenAt !== null
+            ? Math.max(0, firstTokenAt - runStartEpoch)
+            : undefined;
+        if (settledTps !== undefined || settledTtft !== undefined) {
+          updateTurn(conversationId, assistantTurn.id, {
+            ...(settledTps !== undefined ? { tokensPerSec: settledTps } : {}),
+            ...(settledTtft !== undefined ? { ttftMs: settledTtft } : {}),
+          });
+        }
+        const willSilentReconnect =
+          !controller.signal.aborted &&
+          connectionLost &&
+          !resumeUnavailable &&
+          (Boolean(failure) ||
+            Boolean(storage.loadStreamIds()[conversationId]) ||
+            autoRetryPending.current.has(conversationId));
+        // Mute → P4 parity: any muted run that ends without an accepted
+        // review_user (even if it emitted only reasoning + EOS with zero prose)
+        // is not a settled run. Re-run it unconditionally like freezeUnsettled.
+        const finalPolicy = readLiveTurnPolicy();
+        const muteUnsettled =
+          finalPolicy.muted &&
+          !reviewUserAccepted &&
+          forcedFinish !== 'harness_stopped' &&
+          forcedFinish !== 'context_compaction' &&
+          forcedFinish !== 'context_length' &&
+          guardCompaction === null &&
+          !pendingMidRunCompaction.has(conversationId) &&
+          !controller.signal.aborted &&
+          !failure &&
+          !connectionLost;
+        if (muteUnsettled) {
+          pendingFreezeContinue = true;
+        }
         flushNow();
         const postRun = useStore.getState().conversations.find((entry) => entry.id === conversationId);
         const freezeUnsettled =
@@ -2260,7 +2771,7 @@ export function useChatController() {
           !failure &&
           !connectionLost;
         if (freezeUnsettled) {
-          const evaded = !frozenChoiceHandled && outputBlocked;
+          const evaded = !frozenChoiceHandled && (sawFrozenText || finalPolicy.frozen);
           const count = (postRun?.trust?.continueCount ?? 0) + 1;
           useStore.getState().patchConversation(conversationId, {
             trust: {
@@ -2273,6 +2784,11 @@ export function useChatController() {
           useStore
             .getState()
             .showNotice(evaded ? 'probation.evadeReminder' : 'probation.continueBurning', { count });
+        }
+        const willInRunCompactContinue =
+          !controller.signal.aborted && forcedFinish === 'context_compaction' && !failure;
+        if (!willSilentReconnect && !pendingFreezeContinue && !willInRunCompactContinue) {
+          useStore.getState().patchLiveStreamTelemetry(conversationId, null);
         }
         const settingsNow = useStore.getState().conversations.find((entry) => entry.id === conversationId);
         if (settingsNow && settingsNow.settings.probation?.enabled && !controller.signal.aborted && !failure) {
@@ -2288,15 +2804,6 @@ export function useChatController() {
         attachedConversations.delete(conversationId);
         orphanedSince.delete(conversationId);
         useStore.getState().settleLiveContext(conversationId);
-        const keepFlagForReattach =
-          connectionLost &&
-          !resumeUnavailable &&
-          (Boolean(storage.loadStreamIds()[conversationId]) ||
-            autoRetryPending.current.has(conversationId));
-        if (!keepFlagForReattach) {
-          useStore.getState().setGenRunning(conversationId, false);
-          storage.clearStreamId(conversationId);
-        }
         useStore.getState().clearPendingSteers(conversationId);
         if (controller.signal.aborted) storage.clearStreamId(conversationId);
         storage.clearJobRun(conversationId);
@@ -2352,9 +2859,6 @@ export function useChatController() {
         !autoRetryPending.current.has(conversationId)
       ) {
         autoRetryPending.current.add(conversationId);
-        useStore
-          .getState()
-          .showNotice('connection.lost');
         void resumeAfterReconnect(conversationId);
         return;
       }
@@ -2391,7 +2895,6 @@ export function useChatController() {
             journalRunId !== undefined &&
             (await fetchJobRun(journalRunId))?.status === 'crashed';
           if (diedMidRun && journalRunId) {
-            useStore.getState().showNotice('run.resumeInterrupted');
             window.setTimeout(() => {
               if (useStore.getState().genRunning[conversationId]) return;
               void sendRef.current('', conversationId, undefined, {
@@ -2405,13 +2908,23 @@ export function useChatController() {
               .showNotice('run.resumeGone');
           }
           stampProcessingTime(conversationId, assistantTurn.id, runStartEpoch);
+          useStore.getState().setGenRunning(conversationId, false);
           return;
         }
       }
 
       if (failure && !controller.signal.aborted && !resumeUnavailable) {
         updateTurn(conversationId, assistantTurn.id, { error: failure });
-      } else if (!text$ && !controller.signal.aborted && segments.length === 0) {
+      } else if (
+        !text$ &&
+        !mutedText &&
+        !frozenText &&
+        !readLiveTurnPolicy().frozen &&
+        !readLiveTurnPolicy().muted &&
+        forcedFinish !== 'probation_terminated' &&
+        !controller.signal.aborted &&
+        segments.length === 0
+      ) {
         failure = 'The provider returned an empty response.';
         updateTurn(conversationId, assistantTurn.id, { error: failure });
       }
@@ -2443,6 +2956,8 @@ export function useChatController() {
                 total: PROVIDER_RETRY_DELAYS_MS.length,
                 seconds: Math.round(delayMs / 1000),
               });
+            useStore.getState().setGenRunning(conversationId, false);
+            storage.clearStreamId(conversationId);
             setTimeout(() => {
               const stillThere = useStore.getState().conversations.some((entry) => entry.id === conversationId);
               if (!stillThere || useStore.getState().genRunning[conversationId]) {
@@ -2515,13 +3030,28 @@ export function useChatController() {
           !finalTurn.reasoning &&
           !(finalTurn.segments?.length) &&
           !finalTurn.error &&
-          !finalTurn.usage
+          !finalTurn.usage &&
+          !finalTurn.finishReason
         ) {
           state.dropTurns(conversationId, [assistantTurn.id]);
         }
       }
 
       stampProcessingTime(conversationId, assistantTurn.id, runStartEpoch);
+      if (mirroredOnServer && (!failure || serverReportedError)) {
+        recordMirroredTurnSynced(conversationId, assistantTurn.id);
+      }
+      {
+        const keepFlagForReattach =
+          connectionLost &&
+          !resumeUnavailable &&
+          (Boolean(storage.loadStreamIds()[conversationId]) ||
+            autoRetryPending.current.has(conversationId));
+        if (!keepFlagForReattach) {
+          useStore.getState().setGenRunning(conversationId, false);
+          storage.clearStreamId(conversationId);
+        }
+      }
 
       // END-OF-TURN TODO SWEEP — the safety net behind the agent's cleanup
       // with every todo completed but never deleted by the model gets its
@@ -2591,7 +3121,14 @@ export function useChatController() {
         runSettled.delete(conversationId);
       }
 
-      if (pendingFreezeContinue && !stoppedStreams.has(conversationId) && !controller.signal.aborted) {
+      if (
+        pendingFreezeContinue &&
+        forcedFinish !== 'context_compaction' &&
+        guardCompaction === null &&
+        !pendingMidRunCompaction.has(conversationId) &&
+        !stoppedStreams.has(conversationId) &&
+        !controller.signal.aborted
+      ) {
         void send('', conversationId, undefined, { continueOnly: true });
       }
     },
@@ -2617,6 +3154,7 @@ export function useChatController() {
     if (liveLoopStarted) return;
     liveLoopStarted = true;
     const unsubscribe = subscribeLivePolls((snapshot) => {
+      useStore.getState().syncWorkspacePeers(snapshot.workspaceSessions);
       const streams = snapshot.byConversation;
       const state = useStore.getState();
       for (const [conversationId, streamId] of streams) {
@@ -2695,7 +3233,9 @@ export function useChatController() {
         void followRefreshBody(conversationId).catch(() => undefined);
       }
       for (const conversationId of streams.keys()) {
-        followPreviouslyLive.add(conversationId);
+        if (!attachedConversations.has(conversationId)) {
+          followPreviouslyLive.add(conversationId);
+        }
       }
     });
     return () => {
@@ -2761,7 +3301,6 @@ export function useChatController() {
               !autoContinueFired.has(conversationId)
             ) {
               autoContinueFired.add(conversationId);
-              useStore.getState().showNotice('run.resumeCrashed');
               void sendRef.current('', conversationId, undefined, {
                 continueOnly: true,
                 resumeFrom: run.runId,
@@ -2800,6 +3339,7 @@ export function useChatController() {
         }
         if (!alive) {
           autoRetryPending.current.delete(conversationId);
+          useStore.getState().patchLiveStreamTelemetry(conversationId, null);
           useStore.getState().setGenRunning(conversationId, false);
           const state = useStore.getState();
           const conversation = state.conversations.find((entry) => entry.id === conversationId);
@@ -2811,7 +3351,6 @@ export function useChatController() {
           }
           return;
         }
-        useStore.getState().showNotice('connection.restored');
         if (!useStore.getState().genRunning[conversationId]) return;
         const resumeRecord = storage.loadStreamIds()[conversationId];
         if (resumeRecord) {

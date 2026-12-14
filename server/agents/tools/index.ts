@@ -6,7 +6,7 @@ export { listAgentToolDefs } from './catalogue.js';
 export { callAgentTool } from './dispatcher.js';
 
 export { MCP_RESOURCE_WIRE_TOOLS } from './mcp-resources.js';
-export { isTerminalTool } from './terminal.js';
+export { isTerminalTool } from './shell.js';
 export { isWebTool } from './web-access.js';
 
 export { harnessReloadNow } from '../reload.js';

@@ -4,12 +4,14 @@ import type {
   Conversation,
   Density,
   FontFamily,
+  GateAutoDecisionMode,
   ImageSizeMode,
   ProviderDraft,
   RightPanelMode,
   SavedPrompt,
   ThemeMode,
   ViewId,
+  WallpaperSettings,
 } from '../types';
 
 
@@ -47,6 +49,7 @@ const DEVICE_KEYS = {
   accent: 'accent',
   density: 'density',
   ambient: 'ambient',
+  wallpaper: 'wallpaper',
   reduceMotion: 'reduceMotion',
   confirmDel: 'confirmDel',
   sidebar: 'sidebarCollapsed',
@@ -83,6 +86,7 @@ const DEVICE_KEYS = {
   
   viewAnchors: 'viewAnchors',
   pendingSettings: 'pendingSettings',
+  gateAutoDecision: 'gateAutoDecision',
 } as const;
 
 
@@ -394,6 +398,11 @@ function normalizeStoredConversation(conversation: Conversation): Conversation {
             message: conversation.settings?.enforcement?.message ?? '',
           },
         probation: conversation.settings?.probation ?? { enabled: false },
+        gateAutoDecision:
+          conversation.settings?.gateAutoDecision === 'accept' ||
+          conversation.settings?.gateAutoDecision === 'reject'
+            ? conversation.settings.gateAutoDecision
+            : 'off',
       },
   };
 }
@@ -426,6 +435,10 @@ export const storage = {
   loadAmbient: (): boolean => read<unknown>(DEVICE_KEYS.ambient, true) !== false,
   saveAmbient: (ambient: boolean): void => write(DEVICE_KEYS.ambient, ambient),
 
+  loadWallpaper: (): WallpaperSettings => normalizeWallpaperSettings(read<unknown>(DEVICE_KEYS.wallpaper, null)),
+  saveWallpaper: (wallpaper: WallpaperSettings): void =>
+    write(DEVICE_KEYS.wallpaper, normalizeWallpaperSettings(wallpaper)),
+
   
   loadReduceMotion: (): boolean | null => {
     const value = read<unknown>(DEVICE_KEYS.reduceMotion, null);
@@ -437,6 +450,12 @@ export const storage = {
   
   loadConfirmDel: (): boolean => read<unknown>(DEVICE_KEYS.confirmDel, false) === true,
   saveConfirmDel: (confirmDel: boolean): void => write(DEVICE_KEYS.confirmDel, confirmDel),
+
+  loadGateAutoDecision: (): GateAutoDecisionMode => {
+    const value = read<unknown>(DEVICE_KEYS.gateAutoDecision, 'off');
+    return value === 'accept' || value === 'reject' ? value : 'off';
+  },
+  saveGateAutoDecision: (mode: GateAutoDecisionMode): void => writeImmediate(DEVICE_KEYS.gateAutoDecision, mode),
 
   loadSidebarCollapsed: (): boolean => read<boolean>(DEVICE_KEYS.sidebar, false),
   saveSidebarCollapsed: (collapsed: boolean): void => write(DEVICE_KEYS.sidebar, collapsed),
@@ -677,6 +696,41 @@ export interface JobRunRecord {
   at: number;
 }
 
+
+export const DEFAULT_WALLPAPER_SETTINGS: WallpaperSettings = {
+  enabled: true,
+  dynamicBlur: true,
+  focusBlur: 22,
+  focusDim: 0.44,
+  idleDim: 0.06,
+  surfaceContrast: 0.92,
+  focalX: 50,
+  focalY: 50,
+};
+
+function clampNum(value: unknown, min: number, max: number, fallback: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  return Math.min(max, Math.max(min, value));
+}
+
+export function normalizeWallpaperSettings(raw: unknown): WallpaperSettings {
+  const source = raw && typeof raw === 'object' && !Array.isArray(raw)
+    ? (raw as Partial<WallpaperSettings>)
+    : {};
+  return {
+    enabled: typeof source.enabled === 'boolean' ? source.enabled : DEFAULT_WALLPAPER_SETTINGS.enabled,
+    dynamicBlur:
+      typeof source.dynamicBlur === 'boolean' ? source.dynamicBlur : DEFAULT_WALLPAPER_SETTINGS.dynamicBlur,
+    focusBlur: Math.round(clampNum(source.focusBlur, 8, 40, DEFAULT_WALLPAPER_SETTINGS.focusBlur)),
+    focusDim: Number(clampNum(source.focusDim, 0, 0.8, DEFAULT_WALLPAPER_SETTINGS.focusDim).toFixed(2)),
+    idleDim: Number(clampNum(source.idleDim, 0, 0.6, DEFAULT_WALLPAPER_SETTINGS.idleDim).toFixed(2)),
+    surfaceContrast: Number(
+      clampNum(source.surfaceContrast, 0.4, 1, DEFAULT_WALLPAPER_SETTINGS.surfaceContrast).toFixed(2),
+    ),
+    focalX: Math.round(clampNum(source.focalX, 0, 100, DEFAULT_WALLPAPER_SETTINGS.focalX)),
+    focalY: Math.round(clampNum(source.focalY, 0, 100, DEFAULT_WALLPAPER_SETTINGS.focalY)),
+  };
+}
 
 export function uid(prefix = 'id'): string {
   const random =

@@ -52,7 +52,14 @@ import {
   VIDEO_OMITTED_NOTE,
 } from './visionGate.js';
 import { ToolBuildTracker } from './toolCallProgress.js';
-import { createAdapterOutputGate, type AdapterOutputGate } from './muteOutput.js';
+import { createAdapterOutputGate, createLiveHarnessMonitor, type AdapterOutputGate } from './muteOutput.js';
+import {
+  buildOpenAiWireMessagesWithClassifier,
+  nextClassifierWireTierOnError,
+  takeEphemeralClassifierInjection,
+  type ClassifierWireTier,
+} from '../classifier.js';
+import { buildSystemInstruction } from './openai.js';
 import { isSessionReadOnly, onSessionReadOnlyChange } from '../agents/harness-state.js';
 import { LIVE_READ_ONLY_ACTIVATED_NOTICE, LIVE_READ_ONLY_RELEASED_NOTICE } from '../agents/systemPrompt.js';
 
@@ -127,16 +134,7 @@ const MAX_ALIAS_LEN = Math.max(...ALL_ALIAS_TAGS.map((tag) => tag.length));
 
 const RETRYABLE_DOWNGRADE_LIMIT = 4;
 
-function buildSystemInstruction(params: StreamParams): string {
-  const stable = params.settings.systemInstruction?.trim() ?? '';
-  const volatile = params.harnessInjections
-    .map((injection) => injection.content)
-    .filter(Boolean)
-    .join('\n\n');
-  return [stable, volatile].filter(Boolean).join('\n\n');
-}
-
-function splitContentBlocks(content: unknown): ContentBlockSplit {
+function splitNineRouterContentBlocks(content: unknown): ContentBlockSplit {
   if (!Array.isArray(content)) return { reasoning: null, text: null };
   let reasoning = '';
   let text = '';
@@ -441,7 +439,7 @@ export function createNineRouterStreamProcessor(params: {
   return {
     ingestDelta(delta) {
       if (!delta) return;
-      const blocks = splitContentBlocks(delta.content);
+      const blocks = splitNineRouterContentBlocks(delta.content);
       const nativeReasoning = extractNineRouterReasoning(delta, blocks);
       if (nativeReasoning) {
         const routed = scrubThinkingFragment(nativeReasoning, nativeScrub);
@@ -816,11 +814,12 @@ export async function streamNineRouter(
   const guard = createLoopGuard(params.contextLimit, params.compactGuard);
   let forcedStop: LoopStopReason | null = null;
   let compactRequested = false;
+  let classifierWireTier: ClassifierWireTier = 'system';
 
   if (prepared.count > 0 && prepared.defs) {
     const defsChars = JSON.stringify(prepared.defs).length;
     onEvent({ type: 'context_tools', chars: defsChars });
-    meter.addToolChars(defsChars);
+    meter.addToolDefsChars(defsChars);
   }
   meter.flush(onEvent);
 
@@ -829,7 +828,9 @@ export async function streamNineRouter(
     usageAcc.flush(onEvent, meter);
   };
 
-  const frozen = params.settings.trust?.outputFrozen === true;
+  const liveHarness = createLiveHarnessMonitor(params, () => {
+    activeStreamIdle?.abort();
+  });
   let choiceMade = false;
   const freeze = {
     continueCount: params.settings.trust?.continueCount ?? 0,
@@ -839,8 +840,9 @@ export async function streamNineRouter(
   const completionGate = createTurnCompletionGate({
     enabled:
       params.reviewGateEnabled ??
-      Boolean(params.sessionId && settings.agentMode === true && !frozen && (settings.enforcement?.level ?? 0) < 2),
+      Boolean(params.sessionId && settings.agentMode === true && !liveHarness.isFrozen() && liveHarness.enforcementLevel() < 2),
     sessionId: params.sessionId,
+    isMuted: () => outputGate?.isMuted() === true && !liveHarness.isFrozen(),
   });
 
   try {
@@ -851,9 +853,19 @@ export async function streamNineRouter(
         onEvent({ type: 'done', finishReason: 'aborted' });
         return;
       }
+      if (liveHarness.isTerminated()) {
+        meter.flush(onEvent);
+        flushUsage();
+        onEvent({ type: 'done', finishReason: 'probation_terminated' });
+        return;
+      }
+      if (liveHarness.consumeFreezeChoiceReset()) {
+        choiceMade = false;
+      }
 
       const liveReadOnly = isSessionReadOnly(params.sessionId);
-      if (liveReadOnly !== lastPreparedReadOnly) {
+      const readOnlyChanged = liveReadOnly !== lastPreparedReadOnly;
+      if (readOnlyChanged || liveHarness.consumeCatalogueRefresh()) {
         prepared = await prepareTools(settings, buildTools, {
           sessionId: params.sessionId,
           readOnly: liveReadOnly,
@@ -861,15 +873,17 @@ export async function streamNineRouter(
         lastPreparedReadOnly = liveReadOnly;
         const defsChars = prepared.count > 0 && prepared.defs ? JSON.stringify(prepared.defs).length : 0;
         onEvent({ type: 'context_tools', chars: defsChars });
-        const notice = liveReadOnly ? LIVE_READ_ONLY_ACTIVATED_NOTICE : LIVE_READ_ONLY_RELEASED_NOTICE;
-        onEvent({
-          type: 'harness_injection',
-          id: liveReadOnly ? 'read-only-mode-live' : 'read-only-mode-released',
-          title: liveReadOnly ? 'System prompt · READ-ONLY MODE (LIVE)' : 'System prompt · WRITE/EDIT RESTORED',
-          content: notice,
-        });
-        meter.addInputChars(notice.length);
-        convo.push({ role: 'user', content: notice });
+        if (readOnlyChanged) {
+          const notice = liveReadOnly ? LIVE_READ_ONLY_ACTIVATED_NOTICE : LIVE_READ_ONLY_RELEASED_NOTICE;
+          onEvent({
+            type: 'harness_injection',
+            id: liveReadOnly ? 'read-only-mode-live' : 'read-only-mode-released',
+            title: liveReadOnly ? 'System prompt · READ-ONLY MODE (LIVE)' : 'System prompt · WRITE/EDIT RESTORED',
+            content: notice,
+          });
+          meter.addInputChars(notice.length);
+          convo.push({ role: 'user', content: notice });
+        }
       } else {
         prepared = await syncToolsBucketIfChanged(
           prepared,
@@ -879,6 +893,17 @@ export async function streamNineRouter(
           (chars) => onEvent({ type: 'context_tools', chars }),
         );
       }
+
+      const muteNotice = outputGate.pollLiveNotice();
+      if (muteNotice) {
+        meter.addInputChars(muteNotice.length);
+        convo.push({ role: 'user', content: muteNotice });
+      }
+      const ephemeralClassifier = takeEphemeralClassifierInjection({
+        injection: reasoningBlocks.consumeClassifierInjection(),
+        isCompaction: params.isCompaction === true,
+        onEvent,
+      });
 
       readOnlyInterrupted = false;
       outputGate.resetRound();
@@ -892,13 +917,24 @@ export async function streamNineRouter(
         outputGate,
       });
 
+      const buildWireMessages = (): Array<Record<string, unknown>> => {
+        const built = buildOpenAiWireMessagesWithClassifier(convo, ephemeralClassifier, classifierWireTier);
+        if (!strippedMessageReasoning) return built;
+        return built.map((msg) => {
+          if (!('reasoning_content' in msg)) return msg;
+          const { reasoning_content: _drop, ...rest } = msg;
+          return rest;
+        });
+      };
+
       try {
-        const useTools = prepared.count > 0 && !forcedStop;
+        const frozenNow = liveHarness.isFrozen();
+        const useTools = prepared.count > 0 && (!forcedStop || outputGate.isMuted() || frozenNow);
         const body: Record<string, unknown> = {
           model,
           stream: true,
           ...(strippedStreamOptions ? {} : { stream_options: { include_usage: true } }),
-          messages: convo,
+          messages: buildWireMessages(),
           ...(!omitSampling && settings.temperatureEnabled !== false
             ? { temperature: settings.temperature }
             : {}),
@@ -912,9 +948,11 @@ export async function streamNineRouter(
             ? {
                 tools: prepared.defs,
                 tool_choice:
-                  frozen && !choiceMade
+                  frozenNow && !choiceMade
                     ? { type: 'function', function: { name: 'agent__harness_choice' } }
-                    : 'auto',
+                    : outputGate.shouldForceTool()
+                      ? 'required'
+                      : 'auto',
               }
             : {}),
         };
@@ -960,8 +998,15 @@ export async function streamNineRouter(
           strippedMessageReasoning = downgradeState.strippedMessageReasoning;
 
           if (action === 'none') {
-            await assertOk(new Response(detail, { status: response.status }), '9Router');
-            break;
+            const nextTier: ClassifierWireTier | null = ephemeralClassifier
+              ? nextClassifierWireTierOnError(classifierWireTier, response.status, detail)
+              : null;
+            if (!nextTier) {
+              await assertOk(new Response(detail, { status: response.status }), '9Router');
+              break;
+            }
+            classifierWireTier = nextTier;
+            body.messages = buildWireMessages();
           }
           response = await fetch(endpointUrl, {
             method: 'POST',
@@ -986,7 +1031,11 @@ export async function streamNineRouter(
             const pending = callsByIndex.get(index) ?? { name: '', arguments: '' };
             if (fragment.id) pending.id = fragment.id;
             const nameFragment = coerceText(fragment.function?.name);
-            if (nameFragment) pending.name += nameFragment;
+            if (nameFragment) {
+              pending.name += nameFragment;
+              meter.addStreamingToolChars(nameFragment.length);
+              meter.maybeEmit(onEvent);
+            }
             const argsFragment = stringifyToolArgsFragment(fragment.function?.arguments);
             if (argsFragment) {
               let argScrub = argsScrub.get(index);
@@ -1056,10 +1105,31 @@ export async function streamNineRouter(
             ingestToolFragments(delta?.tool_calls);
             if (choice?.finish_reason) finishReason = choice.finish_reason;
             if (chunk.usage) sawUsage = parseUsage(chunk.usage);
-            if (reasoningBlocks.violation || readOnlyInterrupted) break;
+            if (reasoningBlocks.violation || readOnlyInterrupted || liveHarness.isInterrupted()) break;
           }
         }
 
+        if (liveHarness.isTerminated() && !signal?.aborted) {
+          processor.endReasoningBlock();
+          meter.flush(onEvent);
+          flushUsage();
+          onEvent({ type: 'done', finishReason: 'probation_terminated' });
+          return;
+        }
+        if (liveHarness.consumeInterrupt() && !signal?.aborted) {
+          processor.endReasoningBlock();
+          const textNow = processor.getText();
+          const reasoningNow = processor.getTurnReasoning();
+          const assistantReasoning = reasoningNow || (!strippedMessageReasoning && requiresReasoningContent ? '' : undefined);
+          meter.advanceRound({ keepReasoning: Boolean(assistantReasoning) });
+          convo.push({
+            role: 'assistant',
+            content: outputGate.blockedAssistantText(textNow, '[Interrupted: live harness intervention applied mid-stream]'),
+            ...(assistantReasoning !== undefined ? { reasoning_content: assistantReasoning } : {}),
+          });
+          meter.flush(onEvent);
+          continue;
+        }
         if (readOnlyInterrupted && !signal?.aborted) {
           processor.endReasoningBlock();
           readOnlyInterrupted = false;
@@ -1146,6 +1216,7 @@ export async function streamNineRouter(
         if (!wantsTools || !useTools) {
           const gateBlock = !wantsTools && useTools && !signal?.aborted ? completionGate.evaluateStop(finishReason) : null;
           if (gateBlock) {
+            outputGate.onGateBlock({ iteration, finishReason, discardedText: text, gateBlock });
             if (sawUsage) {
               guard.record([`__turn_gate__:${gateBlock.reason}`], sawUsage, 0);
               meter.recordUsage(sawUsage);
@@ -1158,7 +1229,7 @@ export async function streamNineRouter(
             meter.advanceRound({ keepReasoning: Boolean(assistantReasoning) });
             convo.push({
               role: 'assistant',
-              content: text || '',
+              content: outputGate.blockedAssistantText(text),
               ...(assistantReasoning !== undefined ? { reasoning_content: assistantReasoning } : {}),
             });
             const steered = drainSteers(params.sessionId);
@@ -1196,7 +1267,7 @@ export async function streamNineRouter(
               return;
             }
             if (forcedStop) {
-              convo.push({ role: 'user', content: wrapUpInstruction(forcedStop) });
+              convo.push({ role: 'user', content: wrapUpInstruction(forcedStop, outputGate?.isMuted() === true) });
             }
             meter.flush(onEvent);
             continue;
@@ -1214,6 +1285,7 @@ export async function streamNineRouter(
           return;
         }
 
+        outputGate.onToolCallRound();
         const toolRequests = pendingCalls.map((call, index) => {
           if (!call.id) call.id = `call_${iteration}_${index}`;
           return {
@@ -1231,7 +1303,7 @@ export async function streamNineRouter(
 
         const assistantEntry: Record<string, unknown> = {
           role: 'assistant',
-          content: text || '',
+          content: outputGate.toolRoundAssistantText(text),
           ...(assistantReasoning !== undefined ? { reasoning_content: assistantReasoning } : {}),
         };
         convo.push(assistantEntry);
@@ -1276,13 +1348,11 @@ export async function streamNineRouter(
           params.settings.terminalMode ?? 'auto',
           params.settings.confirmDeletes !== false,
           params.model,
-          params.settings.enforcement?.level && params.settings.enforcement.level >= 3
-            ? (params.settings.enforcement.level as 3 | 4 | 5)
-            : undefined,
-          params.settings.enforcement?.message ?? params.settings.lockdown?.message,
-          params.settings.webAccess,
+          liveHarness.enforcementLevel3Plus(),
+          liveHarness.enforcementReason(),
+          liveHarness.webAccess(),
           params.capability,
-          params.settings.trust?.level,
+          liveHarness.probationLevel(),
           freeze,
         );
 
@@ -1316,7 +1386,7 @@ export async function streamNineRouter(
           onEvent(event as Parameters<StreamHandler>[0]);
         }
 
-        if (frozen) {
+        if (liveHarness.isFrozen()) {
           for (const event of executed.events) {
             if (event.type === 'tool_call' && event.toolName === 'harness_choice') {
               try {
@@ -1341,6 +1411,22 @@ export async function streamNineRouter(
           }
         }
 
+        if (outputGate?.isMuted()) {
+          const reviewAccepted = executed.followUp.some(
+            (output) =>
+              output.wireName === 'agent__review_user' &&
+              output.ok !== false &&
+              typeof output.text === 'string' &&
+              /"status"\s*:\s*"accepted"/.test(output.text),
+          );
+          if (reviewAccepted) {
+            meter.flush(onEvent);
+            flushUsage();
+            onEvent({ type: 'done', finishReason: 'harness_stopped' });
+            return;
+          }
+        }
+
         completionGate.observeFollowUp(executed.followUp);
         guard.record(
           toolRequests.map((call) => toolCallSignature(call.name, call.rawArgs)),
@@ -1357,7 +1443,7 @@ export async function streamNineRouter(
             ? extractPrimaryToolError(output.text as string, output.errorCode as string | undefined)
             : (output.text as string),
         );
-        meter.addToolChars(modelToolTexts.reduce((sum, item) => sum + item.length, 0));
+        meter.addToolOutputChars(modelToolTexts.reduce((sum, item) => sum + item.length, 0));
         forcedStop = guard.stopReason();
 
         {
@@ -1400,7 +1486,7 @@ export async function streamNineRouter(
         }
 
         if (forcedStop) {
-          convo.push({ role: 'user', content: wrapUpInstruction(forcedStop) });
+          convo.push({ role: 'user', content: wrapUpInstruction(forcedStop, outputGate?.isMuted() === true) });
         }
         if (compactRequested) {
           flushUsage();
@@ -1409,6 +1495,27 @@ export async function streamNineRouter(
           return;
         }
       } catch (error) {
+        if (liveHarness.isTerminated() && !signal?.aborted) {
+          processor.endReasoningBlock();
+          meter.flush(onEvent);
+          flushUsage();
+          onEvent({ type: 'done', finishReason: 'probation_terminated' });
+          return;
+        }
+        if (liveHarness.consumeInterrupt() && !signal?.aborted) {
+          processor.endReasoningBlock();
+          const textNow = processor.getText();
+          const reasoningNow = processor.getTurnReasoning();
+          const assistantReasoning = reasoningNow || (!strippedMessageReasoning && requiresReasoningContent ? '' : undefined);
+          meter.advanceRound({ keepReasoning: Boolean(assistantReasoning) });
+          convo.push({
+            role: 'assistant',
+            content: outputGate.blockedAssistantText(textNow, '[Interrupted: live harness intervention applied mid-stream]'),
+            ...(assistantReasoning !== undefined ? { reasoning_content: assistantReasoning } : {}),
+          });
+          meter.flush(onEvent);
+          continue;
+        }
         if (readOnlyInterrupted && !signal?.aborted) {
           readOnlyInterrupted = false;
           processor.endReasoningBlock();
@@ -1467,5 +1574,6 @@ export async function streamNineRouter(
     }
   } finally {
     unsubscribeReadOnly();
+    liveHarness.dispose();
   }
 }

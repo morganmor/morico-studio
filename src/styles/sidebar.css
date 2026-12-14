@@ -1,36 +1,7 @@
 /* ---------------------------------------------------------------------------
- * LEFT SIDEBAR — verbatim port of moriko-design-1-sidebar.html (the attached
- * reference). Rule bodies follow the reference 1:1; only the token SOURCES are
- * remapped onto the app palette: --muted/--faint/--line/--sh1/--sh2/--a-*
- * derive from --c-* (--c-line -> --c-hairline, --c-ok -> --c-success).
- * Unlayered on purpose: it outranks Tailwind's layered utilities.
+ * LEFT SIDEBAR — tokens come from base.css so density/theme/font cascade
+ * consistently across the entire shell without re-declaring :root.
  * ------------------------------------------------------------------------ */
-:root {
-  --row: 34px;
-  --rail-w: 260px;
-  --r-sm: 9px;
-  --r-md: 12px;
-  --r-lg: 16px;
-  --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
-  --spring: cubic-bezier(0.34, 1.56, 0.64, 1);
-  --a-muted: 0.64;
-  --a-faint: 0.44;
-  --c-shadow: 24 24 32;
-  --a-sh: 0.08;
-  --muted: rgb(var(--c-ink) / var(--a-muted));
-  --faint: rgb(var(--c-ink) / var(--a-faint));
-  --line: rgb(var(--c-hairline));
-  --sh1: 0 1px 2px rgb(var(--c-shadow) / var(--a-sh)),
-    0 8px 24px -12px rgb(var(--c-shadow) / var(--a-sh));
-  --sh2: 0 2px 6px rgb(var(--c-shadow) / var(--a-sh)),
-    0 24px 60px -18px rgb(var(--c-shadow) / calc(var(--a-sh) * 1.6));
-}
-.dark {
-  --a-muted: 0.64;
-  --a-faint: 0.40;
-  --c-shadow: 0 0 0;
-  --a-sh: 0.55;
-}
 
 .ic {
   width: 16px;
@@ -333,6 +304,8 @@
   padding: 0 10px;
   border-radius: var(--r-sm);
   color: var(--muted);
+  font-size: 13px;
+  font-weight: 500;
   text-align: left;
 }
 .ws-h:hover {

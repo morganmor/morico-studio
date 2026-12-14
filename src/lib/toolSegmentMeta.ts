@@ -99,6 +99,7 @@ export function resolveToolDisplayTarget(
   if (!args) return null;
   const pathVal = argStr(args, 'path');
   switch (segment.toolName) {
+    case 'read_full':
     case 'read_all':
     case 'read_file':
     case 'edit_file':
@@ -118,6 +119,8 @@ export function resolveToolDisplayTarget(
       return argStr(args, 'to') || pathVal || null;
     case 'review_user':
       return argStr(args, 'summary').slice(0, 72) || 'User review';
+    case 'mute_eos_blocked':
+      return argStr(args, 'target').slice(0, 88) || 'EOS kicked by Mute gate';
     case 'list':
     case 'glob':
       if (!pathVal || pathVal === '.' || pathVal === './') return workspaceName ?? 'workspace root';
@@ -135,6 +138,17 @@ export function resolveToolDisplayTarget(
       return argStr(args, 'title') || null;
     case 'goal_update':
       return argStr(args, 'goalId') ? `goal ${argStr(args, 'goalId')}` : null;
+    case 'todo_delivery': {
+      const files = Array.isArray(args.files)
+        ? args.files.filter((entry): entry is string => typeof entry === 'string' && entry.trim().length > 0)
+        : [];
+      const single = argStr(args, 'file');
+      const count = files.length + (single && !files.includes(single) ? 1 : 0);
+      const todoId = argStr(args, 'todoId');
+      if (count > 1) return `${count} files${todoId ? ` → ${todoId}` : ''}`;
+      const first = single || files[0] || '';
+      return first ? `${first}${todoId ? ` → ${todoId}` : ''}` : todoId || null;
+    }
     default: {
       for (const value of Object.values(args)) {
         if (typeof value === 'string' && value.trim()) return value.slice(0, 60);

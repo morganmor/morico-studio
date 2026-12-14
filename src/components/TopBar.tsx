@@ -534,8 +534,8 @@ export function TopBar({ title, onShare, onOpenNav, onPickWorkspace, workspaceLa
         }}
         title={
           pendingReviewCount > 0
-            ? `Review User (${pendingReviewCount} menunggu keputusan)`
-            : 'Buka panel Review User'
+            ? `Review User (${pendingReviewCount} pending)`
+            : 'Open Review User panel'
         }
         aria-label="Review User"
         aria-expanded={reviewWindowOpen}
@@ -560,7 +560,7 @@ export function TopBar({ title, onShare, onOpenNav, onPickWorkspace, workspaceLa
         <button
           type="button"
           data-compaction-toggle
-          className={cx('ib', compactionPanelOpen && 'on')}
+          className={cx('ib', compactionCheckpoints.length > 0 && 'ib-counter', compactionPanelOpen && 'on')}
           onClick={() => {
             if (onToggleCompactionPanel) {
               onToggleCompactionPanel();
@@ -573,9 +573,12 @@ export function TopBar({ title, onShare, onOpenNav, onPickWorkspace, workspaceLa
               ? `Compaction Summaries (${injectedCompactionCount}/${compactionCheckpoints.length} injected)`
               : 'Open Compaction Summaries'
           }
-          aria-label="Compaction Summaries"
+          aria-label={
+            compactionCheckpoints.length > 0
+              ? `Compaction Summaries (${injectedCompactionCount} of ${compactionCheckpoints.length} injected)`
+              : 'Compaction Summaries'
+          }
           aria-expanded={compactionPanelOpen}
-          style={{ position: 'relative' }}
         >
           <Archive
             className="ic"
@@ -583,11 +586,12 @@ export function TopBar({ title, onShare, onOpenNav, onPickWorkspace, workspaceLa
             aria-hidden="true"
           />
           {compactionCheckpoints.length > 0 ? (
-            <span
-              className="badge"
-              style={{ position: 'absolute', top: -3, right: -3, minWidth: 15, height: 15, padding: '0 4px', fontSize: 9, lineHeight: '15px' }}
-            >
-              {injectedCompactionCount}/{compactionCheckpoints.length}
+            <span className="ib-counter-num" aria-hidden="true">
+              <span className={cx('ib-counter-active', injectedCompactionCount === 0 && 'zero')}>
+                {injectedCompactionCount}
+              </span>
+              <span className="ib-counter-sep">/</span>
+              <span className="ib-counter-total">{compactionCheckpoints.length}</span>
             </span>
           ) : null}
         </button>

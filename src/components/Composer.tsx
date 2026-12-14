@@ -687,7 +687,7 @@ export function Composer({
       )}
     >
       {}
-      <div style={{ margin: '0 auto', width: '100%', maxWidth: 'var(--composer-w)' }}>
+      <div className="composer-zone wp-focus-zone" style={{ margin: '0 auto', width: '100%', maxWidth: 'var(--composer-w)' }}>
         {}
         {blockedReason ? (
           <p style={{ margin: '0 0 8px', fontSize: 12, color: 'rgb(var(--c-warn))' }} role="status">
@@ -1063,7 +1063,6 @@ export function Composer({
                               flex: 1,
                               borderRadius: 9,
                               padding: '0 8px',
-                              fontFamily: 'var(--f-mono)',
                               fontSize: 12,
                               fontWeight: 500,
                               textTransform: 'capitalize',
@@ -1669,7 +1668,7 @@ function ContextChip({ streaming }: { streaming: boolean }) {
     [conversation],
   );
   if (!activeConversation || !breakdown || !reasoning) return null;
-  const fmt = (value: number): string => Math.round(value).toLocaleString('id-ID');
+  const fmt = (value: number): string => Math.round(value).toLocaleString();
   const ratio =
     breakdown.effectiveLimit && breakdown.effectiveLimit > 0
       ? Math.min(breakdown.activeTokens / breakdown.effectiveLimit, 1)

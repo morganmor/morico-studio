@@ -1,6 +1,5 @@
 
 import './read-symbol.js';
-import './lint.js';
 import './review-diff.js';
 import './verify.js';
 import './skills.js';

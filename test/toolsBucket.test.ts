@@ -36,6 +36,7 @@ test('Tools Bucket toggles apply in real time across dispatcher, nested exec, sy
 
   // Initially all harness tools are enabled
   let prepared = await prepareTools(settings, (tools) => tools, { sessionId });
+  const initialDefsJson = JSON.stringify(prepared.defs);
   assert.equal(prepared.byName.has('agent__exec'), true);
   assert.equal(prepared.byName.has('agent__vault_restore'), true);
   assert.equal(prepared.byName.has('agent__read_file'), true);
@@ -69,7 +70,8 @@ test('Tools Bucket toggles apply in real time across dispatcher, nested exec, sy
   assert.equal(batchResult.ok, false);
   assert.match(batchResult.summary, /TOOL DISABLED BY USER/);
 
-  // syncToolsBucketIfChanged immediately refreshes the live catalogue for the next round
+  // KV-cache preservation: syncToolsBucketIfChanged and prepareTools keep the complete
+  // provider tool catalogue byte-identical; blocking stays strictly at harness level.
   let emittedChars = -1;
   prepared = await syncToolsBucketIfChanged(
     prepared,
@@ -80,16 +82,22 @@ test('Tools Bucket toggles apply in real time across dispatcher, nested exec, sy
       emittedChars = chars;
     },
   );
-  assert.ok(emittedChars > 0);
-  assert.equal(prepared.byName.has('agent__exec'), false);
-  assert.equal(prepared.byName.has('agent__vault_restore'), false);
+  assert.equal(emittedChars, -1);
+  assert.equal(JSON.stringify(prepared.defs), initialDefsJson);
+  assert.equal(prepared.byName.has('agent__exec'), true);
+  assert.equal(prepared.byName.has('agent__vault_restore'), true);
   assert.equal(prepared.byName.has('agent__read_file'), true);
 
-  // System prompt omits disabled tools
+  const freshPrepared = await prepareTools(settings, (tools) => tools, { sessionId });
+  assert.equal(JSON.stringify(freshPrepared.defs), initialDefsJson);
+  assert.equal(freshPrepared.byName.has('agent__exec'), true);
+  assert.equal(freshPrepared.byName.has('agent__vault_restore'), true);
+
+  // System prompt keeps the complete built-in tools list so KV-cache prefix never breaks
   const prompt = agentHarnessInjection('auto', sessionId);
   assert.ok(prompt);
-  assert.doesNotMatch(prompt.content, /- agent__exec:/);
-  assert.doesNotMatch(prompt.content, /- agent__vault_restore:/);
+  assert.match(prompt.content, /- agent__exec:/);
+  assert.match(prompt.content, /- agent__vault_restore:/);
   assert.match(prompt.content, /- agent__read_file:/);
 
   // 2. Re-enable exec, keep write disabled -> nested tools.write() INSIDE exec is STILL blocked live!
@@ -215,6 +223,31 @@ test('Tools Bucket HTTP routes list all harness tools, validate inputs strictly,
     assert.deepEqual(afterPayload.disabledTools, ['agent__exec']);
     assert.equal(afterPayload.tools.find((t) => t.wireName === 'agent__exec')?.enabled, false);
     assert.equal(afterPayload.tools.find((t) => t.wireName === 'agent__read_file')?.enabled, true);
+
+    // Bulk toggle atomically seizes and restores tools in one request
+    const bulkRes = await fetch(`${base}/api/agent/tools-bucket`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sessionId,
+        updates: [
+          { wireName: 'agent__exec', enabled: true },
+          { wireName: 'agent__write', enabled: false },
+          { wireName: 'agent__delete', enabled: false },
+        ],
+      }),
+    });
+    assert.equal(bulkRes.status, 200);
+    const bulkPayload = (await bulkRes.json()) as {
+      ok: boolean;
+      seizedTools: string[];
+      restoredTools: string[];
+      disabledTools: string[];
+    };
+    assert.equal(bulkPayload.ok, true);
+    assert.deepEqual(bulkPayload.seizedTools.sort(), ['agent__delete', 'agent__write']);
+    assert.deepEqual(bulkPayload.restoredTools, ['agent__exec']);
+    assert.deepEqual(bulkPayload.disabledTools, ['agent__delete', 'agent__write']);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }

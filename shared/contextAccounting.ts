@@ -59,20 +59,21 @@ function measureContentWeight(
 /**
  * Measures structural char-equivalent weights per message in a single uniform unit
  * strictly matching Moriko Studio's 5-bucket domain rules:
- * - role='tool' -> tools
+ * - tools (Tool definitions): reserved strictly for the tool catalog / schema definitions (`toolDefsChars`)
  * - role='user' -> input
- * - role='assistant' text -> output; tool_calls -> tools; reasoning_content -> reasoning (only when included)
+ * - role='assistant' text & tool_calls -> output; reasoning_content -> reasoning (only when included)
+ * - role='tool' (tool outputs / results) -> output
  */
 export function measureMessageWeights(
   message: PriceMessage,
   options?: { includeReasoning?: boolean },
 ): FrameBuckets {
   const buckets: FrameBuckets = { tools: 0, input: 0, output: 0, reasoning: 0 };
-  const body = message.role === 'tool' ? 'tools' : message.role === 'user' ? 'input' : 'output';
+  const body = message.role === 'user' ? 'input' : 'output';
   const bodyWeight = FRAME_CHAR_WEIGHT + measureContentWeight(message.content, message.role);
   buckets[body] += bodyWeight;
   for (const call of message.tool_calls ?? []) {
-    buckets.tools +=
+    buckets.output +=
       CALL_FRAME_CHAR_WEIGHT +
       (call.function.name?.length ?? 0) +
       (call.function.arguments?.length ?? 0);
@@ -149,7 +150,7 @@ export function apportionBuckets<K extends string>(
 
 export function priceFrame(message: PriceMessage): FrameBuckets {
   const buckets: FrameBuckets = { tools: 0, input: 0, output: 0, reasoning: 0 };
-  const body = message.role === 'tool' ? 'tools' : message.role === 'user' ? 'input' : 'output';
+  const body = message.role === 'user' ? 'input' : 'output';
   buckets[body] += MESSAGE_FRAME_TOKENS;
   const content = message.content;
   if (typeof content === 'string') {
@@ -164,7 +165,7 @@ export function priceFrame(message: PriceMessage): FrameBuckets {
     }
   }
   for (const call of message.tool_calls ?? []) {
-    buckets.tools += TOOL_CALL_FRAME_TOKENS + estimateTokens(`${call.function.name}${call.function.arguments}`);
+    buckets.output += TOOL_CALL_FRAME_TOKENS + estimateTokens(`${call.function.name}${call.function.arguments}`);
   }
   if (message.reasoning_content) buckets.reasoning += estimateTokens(message.reasoning_content);
   return buckets;

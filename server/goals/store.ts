@@ -445,11 +445,12 @@ export function deleteGoal(sessionId: string, goalId: string): boolean {
   return true;
 }
 
-export function renderGoalsForContext(goals: Goal[]): string {
+export function renderGoalsForContext(goals: Goal[], options?: { onlyOpenTodos?: boolean }): string {
   return goals
     .map((goal) => {
-      const todos = goal.todos.length
-        ? goal.todos
+      const visibleTodos = options?.onlyOpenTodos ? goal.todos.filter((t) => !t.done) : goal.todos;
+      const todos = visibleTodos.length
+        ? visibleTodos
             .map((todo) => {
               const line = `  - [${todo.done ? 'x' : ' '}] (${todo.id})${todo.priority && todo.priority !== 'medium' ? ` [${todo.priority}]` : ''} ${todo.text}`;
               const notes = todo.notes ? `\n      notes: ${todo.notes}` : '';
@@ -459,7 +460,9 @@ export function renderGoalsForContext(goals: Goal[]): string {
               return line + notes + subs;
             })
             .join('\n')
-        : '  (no todos yet)';
+        : options?.onlyOpenTodos && goal.todos.length > 0
+          ? `  (all ${goal.todos.length} sub-todos checked, but Goal status is still "${goal.status}" — mark status "done" via agent__goal_update once Plan is 100% delivered)`
+          : '  (no todos yet)';
       return [
         `### Goal "${goal.title}" — status: ${goal.status} (id: ${goal.id})`,
         goal.plan ? `Plan:\n${goal.plan}` : '(no plan written)',

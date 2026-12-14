@@ -158,7 +158,11 @@ test('Req 3: live mid-run Read-Only toggle aborts active generation immediately 
     (tools) => tools.map((t) => t.wireName),
     { sessionId: sid },
   );
-  assert.deepEqual(preparedRo.defs, ['agent__read_file'], 'Read-Only prepareTools must expose ONLY agent__read_file');
+  assert.deepEqual(
+    preparedRo.defs,
+    ['agent__read_file', 'agent__read_full'],
+    'Read-Only prepareTools must expose ONLY agent__read_file and agent__read_full',
+  );
 
   const blockedWrite = await callAgentTool('write', { path: 'evil.txt', content: 'nope' }, { sessionId: sid });
   assert.equal(blockedWrite.ok, false);
@@ -314,8 +318,8 @@ test('Req 3: live mid-run Read-Only toggle aborts active generation immediately 
   assert.ok(observedToolNamesPerRound[0]!.includes('agent__write'), 'Round 1 initially had agent__write');
   assert.deepEqual(
     observedToolNamesPerRound[1],
-    ['agent__read_file'],
-    'Round 2 of the SAME turn must immediately revoke all tools except agent__read_file',
+    ['agent__read_file', 'agent__read_full'],
+    'Round 2 of the SAME turn must immediately revoke all tools except agent__read_file and agent__read_full',
   );
   assert.equal(round1AbortedOnServer, true, 'Round 1 upstream stream must be aborted immediately mid-generation');
   assert.equal(existsSync(path.join(TEMP_WS, 'must_not_exist.txt')), false, 'no write tool may execute after Read-Only toggle');

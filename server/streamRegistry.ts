@@ -3,6 +3,9 @@ import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync
 import path from 'node:path';
 
 import { runsDir as RUNS_DIR } from './paths.js';
+import { publishBusEvent } from './addons/bus.js';
+import { enqueueSessionLiveNotice } from './agents/harness-state.js';
+import type { HarnessConfigEventMetaDTO } from './contracts.js';
 
 
 
@@ -283,6 +286,48 @@ export function broadcastConversationEvent(conversationId: string, payload: unkn
     delivered += 1;
   }
   return delivered;
+}
+
+export function emitConversationHarnessEvent(
+  conversationId: string,
+  event: {
+    id: string;
+    addonId: string;
+    level: 'info' | 'warn' | 'block';
+    text: string;
+    at: number;
+    configMeta?: HarnessConfigEventMetaDTO;
+  },
+): void {
+  if (!conversationId) return;
+  const delivered = broadcastConversationEvent(conversationId, {
+    type: 'harness_event',
+    ...event,
+  });
+  // When no SSE stream is currently open, publish on the global bus so idle sessions
+  // receive real-time config updates without racing an active stream's tail turn order.
+  if (delivered === 0) {
+    void publishBusEvent('harness:event', { conversationId, event }, event.addonId);
+  }
+
+  // If a run is currently active, enqueue non-specialized harness events into the model's
+  // live context notice queue so the running model receives them immediately at the next round.
+  if (delivered > 0) {
+    const kind = event.configMeta?.kind;
+    const handledByDedicatedMonitor =
+      kind === 'probation' ||
+      kind === 'enforcement' ||
+      kind === 'mute_output' ||
+      kind === 'read_only';
+    if (!handledByDedicatedMonitor && kind !== 'system_prompt' && kind !== 'tools_bucket' && kind !== 'workflow') {
+      enqueueSessionLiveNotice(conversationId, {
+        id: `live-ev-${event.id}`,
+        title: `Context injection · ${event.configMeta?.title ?? event.addonId}`,
+        content: `[HARNESS LIVE NOTIFICATION · ${event.addonId}]\n${event.text}`,
+        at: event.at,
+      });
+    }
+  }
 }
 
 

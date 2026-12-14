@@ -1,6 +1,7 @@
 
 
-import { fetchLiveStreams, type LiveStreamInfo } from '../lib/api';
+import { fetchLiveStreamsPayload, type LiveStreamInfo } from '../lib/api';
+import type { WorkspacePeerSession } from '../types';
 
 
 export interface LiveStreamSnapshot {
@@ -8,6 +9,8 @@ export interface LiveStreamSnapshot {
   byConversation: Map<string, string>;
   
   streams: LiveStreamInfo[];
+
+  workspaceSessions: WorkspacePeerSession[];
 }
 
 type LivePollSubscriber = (snapshot: LiveStreamSnapshot) => boolean | void;
@@ -15,7 +18,7 @@ type LivePollSubscriber = (snapshot: LiveStreamSnapshot) => boolean | void;
 const subscribers = new Set<LivePollSubscriber>();
 
 
-let lastSnapshot: LiveStreamSnapshot = { byConversation: new Map(), streams: [] };
+let lastSnapshot: LiveStreamSnapshot = { byConversation: new Map(), streams: [], workspaceSessions: [] };
 
 let timer: number | undefined;
 let inFlight = false;
@@ -62,22 +65,23 @@ async function tick(): Promise<void> {
   }
   inFlight = true;
   try {
-    const streams = await fetchLiveStreams();
+    const live = await fetchLiveStreamsPayload();
     if (!visible) {
       enterRest();
       return;
     }
-    if (streams === null) {
+    if (live === null) {
       if (Date.now() - lastLiveAt < REST_AFTER_MS) armNext(COOLDOWN_MS);
       else enterRest();
       return;
     }
+    const { streams, workspaceSessions } = live;
     const byConversation = new Map<string, string>();
     for (const stream of streams) {
       if (stream.conversationId) byConversation.set(stream.conversationId, stream.id);
     }
-    if (streams.length > 0) lastLiveAt = Date.now();
-    lastSnapshot = { byConversation, streams };
+    if (streams.length > 0 || workspaceSessions.some((s) => s.running)) lastLiveAt = Date.now();
+    lastSnapshot = { byConversation, streams, workspaceSessions };
     for (const subscriber of [...subscribers]) {
       if (subscriber(lastSnapshot) === false) subscribers.delete(subscriber);
     }

@@ -41,6 +41,8 @@ export const agentsFile = path.join(HOME_ROOT, 'agents.json');
 
 export const settingsFile = path.join(HOME_ROOT, 'settings.json');
 
+export const classifierFile = path.join(HOME_ROOT, 'classifier.json');
+
 export const remindersFile = path.join(HOME_ROOT, 'reminders.json');
 
 export const workflowsFile = path.join(HOME_ROOT, 'workflows.json');
@@ -92,6 +94,10 @@ export const imageTaskJournalFile = path.join(imageSessionDir, 'tasks.jsonl');
 export const galleryDir = path.join(HOME_ROOT, 'gallery');
 
 export const galleryFile = path.join(galleryDir, 'data.json');
+
+export const wallpaperDir = path.join(HOME_ROOT, 'wallpaper');
+
+export const wallpaperMetaFile = path.join(wallpaperDir, 'meta.json');
 
 
 export const appDataDir = HOME_ROOT;

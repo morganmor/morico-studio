@@ -616,6 +616,94 @@ export async function probeJsonTailCursorFromDisk(
   });
 }
 
+export interface TurnTerminalTailMeta {
+  finishReason?: string | null;
+  error?: string | null;
+  usage?: unknown;
+  steers?: unknown[];
+  injections?: unknown[];
+}
+
+/**
+ * Seal an active assistant turn at its `segments` array tail (`cursor.arrayCloseOffset`)
+ * by appending any remaining unflushed segments, closing `"segments":[...]`, and writing
+ * terminal metadata (`finishReason`, `error`, `usage`) right before `}]}\n` —
+ * rewriting ZERO bytes of already-flushed segments or earlier turns.
+ */
+export async function sealTurnAtJsonTail(
+  cursor: JsonTailCursor,
+  remainingSegments: readonly Record<string, unknown>[],
+  terminalMeta: TurnTerminalTailMeta,
+): Promise<TailAppendOutcome> {
+  return enqueueFileWrite(cursor.filePath, async () => {
+    const segSerialized =
+      remainingSegments.length > 0
+        ? `${cursor.hasItems ? ',' : ''}${remainingSegments.map((segment) => JSON.stringify(segment)).join(',')}`
+        : '';
+
+    const footerParts: string[] = [];
+    if (Array.isArray(terminalMeta.injections) && terminalMeta.injections.length > 0) {
+      footerParts.push(`"injections":${JSON.stringify(terminalMeta.injections)}`);
+    }
+    if (Array.isArray(terminalMeta.steers) && terminalMeta.steers.length > 0) {
+      footerParts.push(`"steers":${JSON.stringify(terminalMeta.steers)}`);
+    }
+    if (terminalMeta.usage !== undefined && terminalMeta.usage !== null) {
+      footerParts.push(`"usage":${JSON.stringify(terminalMeta.usage)}`);
+    }
+    if (typeof terminalMeta.error === 'string' && terminalMeta.error.length > 0) {
+      footerParts.push(`"error":${JSON.stringify(terminalMeta.error)}`);
+    }
+    if (typeof terminalMeta.finishReason === 'string' && terminalMeta.finishReason.length > 0) {
+      footerParts.push(`"finishReason":${JSON.stringify(terminalMeta.finishReason)}`);
+    }
+
+    const hasFooter = footerParts.length > 0;
+    const payloadStr = hasFooter
+      ? `${segSerialized}],${footerParts.join(',')}}${TURNS_CLOSE_SENTINEL}`
+      : `${segSerialized}${TAIL_SENTINEL}`;
+    const payload = Buffer.from(payloadStr, 'utf8');
+
+    let handle: FileHandle | null = null;
+    try {
+      handle = await open(cursor.filePath, 'r+');
+      const stats = await handle.stat();
+      const expectedSize = cursor.arrayCloseOffset + TAIL_SENTINEL_BYTES.length;
+      if (stats.size !== expectedSize) {
+        return { ok: false, reason: `size_mismatch:${stats.size}!=${expectedSize}` };
+      }
+      const probe = Buffer.alloc(TAIL_SENTINEL_BYTES.length);
+      const readRes = await handle.read(probe, 0, probe.length, cursor.arrayCloseOffset);
+      if (readRes.bytesRead !== TAIL_SENTINEL_BYTES.length || Buffer.compare(probe, TAIL_SENTINEL_BYTES) !== 0) {
+        return { ok: false, reason: 'tail_sentinel_mismatch' };
+      }
+      await handle.write(payload, 0, payload.length, cursor.arrayCloseOffset);
+      const newSize = cursor.arrayCloseOffset + payload.length;
+      await handle.truncate(newSize);
+      const nextSegmentCount = cursor.segmentCount + remainingSegments.length;
+      return {
+        ok: true,
+        bytesWritten: payload.length,
+        cursor: {
+          ...cursor,
+          arrayCloseOffset: hasFooter ? -1 : newSize - TAIL_SENTINEL_BYTES.length,
+          hasItems: cursor.hasItems || remainingSegments.length > 0,
+          segmentCount: nextSegmentCount,
+        },
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        reason: error instanceof Error ? error.message : String(error),
+      };
+    } finally {
+      if (handle) {
+        await handle.close();
+      }
+    }
+  });
+}
+
 export async function appendSegmentsToJsonTail(
   cursor: JsonTailCursor,
   newSegments: readonly Record<string, unknown>[],
@@ -818,21 +906,23 @@ export function hydrateTurnTextFromSegments(record: Record<string, unknown>): vo
   for (const rawTurn of turns) {
     if (!rawTurn || typeof rawTurn !== 'object') continue;
     const turn = rawTurn as Record<string, unknown>;
-    if (turn.role !== 'assistant' || !Array.isArray(turn.segments) || turn.segments.length === 0) continue;
+    if (turn.role !== 'assistant') continue;
+    if (typeof turn.content !== 'string') turn.content = '';
+    if (typeof turn.reasoning !== 'string') turn.reasoning = '';
+    if (!Array.isArray(turn.segments) || turn.segments.length === 0) continue;
     const segments = turn.segments as Array<{ type?: unknown; text?: unknown }>;
-    if (typeof turn.content !== 'string' || turn.content.length === 0) {
-      let text = '';
-      for (const seg of segments) {
-        if (seg && seg.type === 'text' && typeof seg.text === 'string') text += seg.text;
-      }
-      if (text.length > 0) turn.content = text;
+    let text = '';
+    let reasoning = '';
+    for (const seg of segments) {
+      if (!seg) continue;
+      if (seg.type === 'text' && typeof seg.text === 'string') text += seg.text;
+      else if (seg.type === 'reasoning' && typeof seg.text === 'string') reasoning += seg.text;
     }
-    if (typeof turn.reasoning !== 'string' || turn.reasoning.length === 0) {
-      let reasoning = '';
-      for (const seg of segments) {
-        if (seg && seg.type === 'reasoning' && typeof seg.text === 'string') reasoning += seg.text;
-      }
-      if (reasoning.length > 0) turn.reasoning = reasoning;
+    if (text.length > 0 && (turn.content as string).length < text.length) {
+      turn.content = text;
+    }
+    if (reasoning.length > 0 && (turn.reasoning as string).length < reasoning.length) {
+      turn.reasoning = reasoning;
     }
   }
 }

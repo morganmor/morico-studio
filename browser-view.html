@@ -1,14 +1,70 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-font="inter">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Moriko Browser — Live Panel</title>
+    <script>
+      (function applyBootFont() {
+        try {
+          var boot = JSON.parse(localStorage.getItem('moriko.boot.appearance.v1') || 'null');
+          if (boot && (boot.fontFamily === 'inter' || boot.fontFamily === 'system' || boot.fontFamily === 'mono')) {
+            document.documentElement.dataset.font = boot.fontFamily;
+          }
+        } catch (_) {}
+      })();
+    </script>
+    <link rel="preload" href="/fonts/inter-latin-400-normal.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="preload" href="/fonts/inter-latin-500-normal.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="preload" href="/fonts/inter-latin-600-normal.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="preload" href="/fonts/jetbrains-mono-latin-400-normal.woff2" as="font" type="font/woff2" crossorigin />
     <style>
+      @font-face {
+        font-family: 'Inter';
+        font-style: normal;
+        font-weight: 400;
+        font-display: swap;
+        src: url('/fonts/inter-latin-400-normal.woff2') format('woff2');
+      }
+      @font-face {
+        font-family: 'Inter';
+        font-style: normal;
+        font-weight: 500;
+        font-display: swap;
+        src: url('/fonts/inter-latin-500-normal.woff2') format('woff2');
+      }
+      @font-face {
+        font-family: 'Inter';
+        font-style: normal;
+        font-weight: 600;
+        font-display: swap;
+        src: url('/fonts/inter-latin-600-normal.woff2') format('woff2');
+      }
+      @font-face {
+        font-family: 'JetBrains Mono';
+        font-style: normal;
+        font-weight: 400;
+        font-display: swap;
+        src: url('/fonts/jetbrains-mono-latin-400-normal.woff2') format('woff2');
+      }
+      @font-face {
+        font-family: 'JetBrains Mono';
+        font-style: normal;
+        font-weight: 500 700;
+        font-display: swap;
+        src: url('/fonts/jetbrains-mono-latin-500-normal.woff2') format('woff2');
+      }
       /* Critical CSS inline: the panel must paint its frame chrome before the
          JS bundle arrives — a white flash in a dark theme reads as broken. */
-      :root { color-scheme: dark; }
-      html, body { margin: 0; height: 100%; background: #17181b; color: #eef0f5; }
+      :root {
+        color-scheme: dark;
+        --f-ui: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+        --f-mono: "JetBrains Mono", ui-monospace, "Cascadia Code", Consolas, monospace;
+        --f: var(--f-ui);
+      }
+      [data-font=system] { --f: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+      [data-font=mono] { --f: var(--f-mono); }
+      html, body { margin: 0; height: 100%; background: #17181b; color: #eef0f5; font-family: var(--f); }
       #root { height: 100%; }
     </style>
   </head>

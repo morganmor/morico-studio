@@ -34,20 +34,24 @@ import { loadAllAddons } from './addons/loader.js';
 import { aggregateUsage, dailyUsage, USAGE_WINDOWS } from './usageLedger.js';
 import { listReminders, renderReminder, takeDueReminders } from './reminders/store.js';
 import { getLiveCompactionConfig, setLiveCompactionConfig } from './compactionLiveConfig.js';
+import { isClassifierArmed } from './classifier.js';
 import { asyncRoute, HttpError } from './http.js';
 import { guardedJsonParser } from './bodyParsers.js';
 import { subscribeTree } from './agents/treeIndex.js';
 import {
   buildHarnessInjections,
+  classifierAuthorityInjection,
   compactionRuntimeInjection,
   modelSpecificationInjection,
   readOnlyModeInjection,
+  muteOutputInjection,
   ladderReminderInjection,
   operatorDirectiveInjection,
   agentHarnessInjection,
   agentsMdInjection,
   skillCommandFromText,
   harnessStreamReprimandInjection,
+  workspacePeersInjection,
 } from './agents/systemPrompt.js';
 import {
   buildCompactionSystemInjection,
@@ -56,7 +60,21 @@ import {
   stripCompactionInjections,
 } from '../shared/compactionChain.js';
 import type { PlanCompaction } from '../shared/contextPlan.js';
-import { isSessionReadOnly, setSessionMuteOutput, takeStreamReprimands } from './agents/harness-state.js';
+import {
+  buildEnforcementConfigEvent,
+  buildProbationConfigEvent,
+  enqueueSessionLiveNotice,
+  getSessionMuteOutputOverride,
+  isSessionMuteOutput,
+  isSessionReadOnly,
+  normalizeEnforcementLevel,
+  normalizeProbationLevel,
+  setSessionEnforcement,
+  setSessionMuteOutput,
+  setSessionProbation,
+  takeStreamReprimands,
+} from './agents/harness-state.js';
+import { collectActiveWorkPanelSnapshot } from './agents/tools/reviewUser.js';
 import { attachmentsInjection } from './agents/systemPrompt.js';
 import { jobStore, withRun } from './agents/journal.js';
 import {
@@ -78,9 +96,10 @@ import type {
   ChatSettingsDTO,
   ProviderPublic,
   StreamEvent,
+  WorkspacePeerSessionDTO,
 } from './contracts.js';
 import { augmentWithWebContent } from './webFetch.js';
-import { appendDeviceContext } from './deviceContext.js';
+import { appendDeviceContext, ensureUserFramedMessages } from './deviceContext.js';
 import { collectAttachmentInputs, persistAttachments } from './attachments.js';
 import {
   capWireImages,
@@ -90,6 +109,17 @@ import {
 } from './attachmentStore.js';
 import { getUiState, patchUiState } from './uiState.js';
 import { getStorageLocation, setStorageLocation } from './storageLocation.js';
+import {
+  deleteWallpaperCopy,
+  getWallpaperMeta,
+  isWallpaperVariantName,
+  readWallpaperAsset,
+  readWallpaperVariant,
+  saveWallpaperCopy,
+  saveWallpaperVariant,
+  toWallpaperView,
+  WallpaperError,
+} from './wallpaperStore.js';
 import {
   applyConversationMetaPatches,
   applyTurnPatches,
@@ -112,8 +142,10 @@ import {
   abortConversationStreams,
   abortStream,
   attachStream,
+  broadcastConversationEvent,
   createStream,
   detachStream,
+  emitConversationHarnessEvent,
   finishStream,
   listLiveStreams,
   guardSseResponse,
@@ -160,7 +192,16 @@ import { MODEL_CAPABILITY_FLAGS, PINNABLE_FIELDS, type ProviderModelConfig, type
 import { UpstreamError, type StreamHandler, type StreamParams } from './sse.js';
 import { isLivenessTimeout, isAbortLike, STREAM_IDLE_MS } from './liveness.js';
 import { isSteerable, pushSteer, registerSteerSession, unregisterSteerSession, type SteerEntry, type SteerPart } from './steer.js';
-import { markSessionOpen, markSessionClose } from './agents/sessionRegistry.js';
+import { publishBusEvent } from './addons/bus.js';
+import {
+  isSessionRunning,
+  listWorkspacePeerSessions,
+  markSessionClose,
+  markSessionOpen,
+  normalizeWorkspacePeerKey,
+  toWorkspacePeerDTO,
+  updateSessionActivityFromEvent,
+} from './agents/sessionRegistry.js';
 import { SYSTEM_RULES_PRESETS } from './agents/writingRules.js';
 import { providerStore as store } from './store.js';
 import { resolveCredentials as resolveSharedCredentials } from './credentials.js';
@@ -178,6 +219,51 @@ import {
 } from './paths.js';
 
 migrateLegacyLayout();
+
+const peerBroadcastTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+function emitWorkspacePeerActivityNow(
+  workspaceId: string | undefined,
+  workspacePath: string | undefined,
+): void {
+  const wsKey = normalizeWorkspacePeerKey(workspaceId, workspacePath);
+  if (!wsKey) return;
+  const peers = listWorkspacePeerSessions({ workspaceId, workspacePath });
+  void publishBusEvent(
+    'workspace:peer-activity',
+    {
+      ...(workspaceId ? { workspaceId } : {}),
+      ...(workspacePath ? { workspacePath } : {}),
+      peers,
+    },
+    'session-registry',
+  );
+}
+
+function scheduleWorkspacePeerBroadcast(
+  peer: Pick<WorkspacePeerSessionDTO, 'workspaceId' | 'workspacePath'> | null | undefined,
+  immediate = false,
+): void {
+  if (!peer) return;
+  const wsKey = normalizeWorkspacePeerKey(peer.workspaceId, peer.workspacePath);
+  if (!wsKey) return;
+  if (immediate) {
+    const existing = peerBroadcastTimers.get(wsKey);
+    if (existing) {
+      clearTimeout(existing);
+      peerBroadcastTimers.delete(wsKey);
+    }
+    emitWorkspacePeerActivityNow(peer.workspaceId, peer.workspacePath);
+    return;
+  }
+  if (peerBroadcastTimers.has(wsKey)) return;
+  const timer = setTimeout(() => {
+    peerBroadcastTimers.delete(wsKey);
+    emitWorkspacePeerActivityNow(peer.workspaceId, peer.workspacePath);
+  }, 240);
+  timer.unref?.();
+  peerBroadcastTimers.set(wsKey, timer);
+}
 
 const PORT = resolveApiPort();
 
@@ -781,7 +867,29 @@ app.post(
     );
     resolveWireRefs(body.messages);
     capWireImages(body.messages);
-    const messages = appendDeviceContext(await augmentWithWebContent(body.messages ?? [], fetchEnabled));
+    const augmentedMessages = await augmentWithWebContent(body.messages ?? [], fetchEnabled);
+    let framedMessages = augmentedMessages;
+    if (!isCompactionRequest && framedMessages.length > 0 && (framedMessages[0]?.role !== 'user' || framedMessages[framedMessages.length - 1]?.role !== 'user')) {
+      const activeSessionId = steerSessionId ?? sessionId ?? undefined;
+      const muteNow = isSessionMuteOutput(activeSessionId) || settings.muteOutput === true;
+      const activeWork = collectActiveWorkPanelSnapshot(activeSessionId);
+      const continuationPrompt = inFrozen
+        ? '[Harness] Output freeze is active. Call `agent__harness_choice` immediately.'
+        : activeWork.totalOpenCount > 0
+          ? [
+              muteNow
+                ? '[Harness Continue — MUTE OUTPUT ACTIVE & ACTIVE WORK REMAINING]'
+                : '[Harness Continue — ACTIVE WORK REMAINING]',
+              'Continue executing the active Todos and/or running Goals below immediately via tool calls without repeating completed work:',
+              '',
+              activeWork.panelReport,
+            ].join('\n')
+          : muteNow
+            ? '[Harness Continue — MUTE OUTPUT ACTIVE] Continue executing remaining workspace work via tool calls immediately.'
+            : 'Continue directly from where you left off without repeating completed work.';
+      framedMessages = ensureUserFramedMessages(framedMessages, continuationPrompt);
+    }
+    const messages = appendDeviceContext(framedMessages);
     if (controller.signal.aborted) {
       releaseSlot();
       if (!res.writableEnded) res.end();
@@ -802,15 +910,26 @@ app.post(
     res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders?.();
 
-    const registrySessionId = steerSessionId ?? undefined;
+    const registrySessionId = !isCompactionRequest
+      ? (steerSessionId ?? sessionId ?? undefined)
+      : undefined;
     if (registrySessionId) {
       try {
-        markSessionOpen({
+        const activeWs = getActiveWorkspace(registrySessionId);
+        const opened = markSessionOpen({
           sessionId: registrySessionId,
-          conversationId: sessionId ?? undefined,
-          workspacePath: getActiveWorkspace(registrySessionId)?.path,
+          conversationId: sessionId ?? registrySessionId,
+          title:
+            typeof storedConversation?.title === 'string' && storedConversation.title.trim()
+              ? storedConversation.title.trim()
+              : undefined,
+          workspaceId: activeWs?.id,
+          workspacePath: activeWs?.path,
+          workspaceLabel: activeWs?.label,
+          providerId: body.providerId,
           model: body.model,
         });
+        scheduleWorkspacePeerBroadcast(toWorkspacePeerDTO(opened, true), true);
       } catch {  }
     }
 
@@ -822,7 +941,10 @@ app.post(
       onEnded: () => {
         releaseSlot();
         if (steerSessionId) unregisterSteerSession(steerSessionId);
-        if (registrySessionId) markSessionClose(registrySessionId);
+        if (registrySessionId) {
+          const closedPeer = markSessionClose(registrySessionId);
+          scheduleWorkspacePeerBroadcast(closedPeer, true);
+        }
         unsubscribeTree?.();
       },
     }, { conversationId: sessionId });
@@ -859,6 +981,12 @@ app.post(
       if (event.type === 'done' && event.finishReason) lastFinishReason = event.finishReason;
       publishFrame(streamId, `data: ${JSON.stringify(event)}\n\n`);
       turnMirror?.apply(event);
+      if (registrySessionId) {
+        const activity = updateSessionActivityFromEvent(registrySessionId, event);
+        if (activity.changed && activity.peer) {
+          scheduleWorkspacePeerBroadcast(activity.peer, activity.immediate);
+        }
+      }
     };
 
     const treeWorkspace = getActiveWorkspace(steerSessionId);
@@ -877,13 +1005,16 @@ app.post(
     send({ type: 'meta', model: body.model, providerId: body.providerId });
     // duplicate-reply-per-consumer bug dies with this single field.
     send({ type: 'stream_id', id: streamId, turnId: assistantTurnId });
+    const muteOutputActive =
+      !isCompactionRequest &&
+      (isSessionMuteOutput(steerSessionId ?? sessionId ?? undefined) || settings.muteOutput === true);
     turnMirror = sessionId && !isCompactionRequest
       ? startTurnMirror({
           conversationId: sessionId,
           turnId: assistantTurnId,
           model: body.model,
           providerId: body.providerId,
-          suppressText: inFrozen,
+          suppressText: inFrozen || muteOutputActive,
         })
       : null;
 
@@ -960,6 +1091,21 @@ app.post(
       harnessInjections = fresh;
     } else if (harnessSessionId) {
       if (!isCompactionRequest) {
+        const oldClassifier = harnessInjections.find((entry) => entry.id === 'classifier-authority');
+        if (isClassifierArmed()) {
+          if (!oldClassifier) {
+            const freshClassifier = classifierAuthorityInjection();
+            send({
+              type: 'harness_injection',
+              id: freshClassifier.id,
+              title: freshClassifier.title,
+              content: freshClassifier.content,
+            });
+            harnessInjections = [...harnessInjections, freshClassifier];
+          }
+        } else if (oldClassifier) {
+          harnessInjections = harnessInjections.filter((entry) => entry.id !== 'classifier-authority');
+        }
         const freshModelSpec = modelSpecificationInjection(
           settings,
           typeof body.model === 'string' ? body.model : undefined,
@@ -1041,6 +1187,24 @@ app.post(
         } else {
           harnessInjections = harnessInjections.filter((entry) => entry.id !== 'read-only-mode');
         }
+        if (!isCompactionRequest && (isSessionMuteOutput(harnessSessionId) || settings.muteOutput === true)) {
+          const freshMute = muteOutputInjection();
+          const oldMute = harnessInjections.find((entry) => entry.id === 'mute-output');
+          if (!oldMute || oldMute.content !== freshMute.content) {
+            send({
+              type: 'harness_injection',
+              id: freshMute.id,
+              title: freshMute.title,
+              content: freshMute.content,
+            });
+          }
+          harnessInjections = [
+            ...harnessInjections.filter((entry) => entry.id !== 'mute-output'),
+            freshMute,
+          ];
+        } else {
+          harnessInjections = harnessInjections.filter((entry) => entry.id !== 'mute-output');
+        }
         const freshMd = agentsMdInjection(harnessSessionId);
         const oldMd = harnessInjections.find((entry) => entry.id === 'agents-md');
         if (freshMd && (!oldMd || oldMd.content !== freshMd.content)) {
@@ -1048,6 +1212,24 @@ app.post(
           harnessInjections = oldMd
             ? harnessInjections.map((entry) => (entry.id === 'agents-md' ? freshMd : entry))
             : [...harnessInjections, freshMd];
+        }
+        const freshPeers = workspacePeersInjection(harnessSessionId);
+        const oldPeers = harnessInjections.find((entry) => entry.id === 'workspace-peers');
+        if (freshPeers) {
+          if (!oldPeers || oldPeers.content !== freshPeers.content) {
+            send({
+              type: 'harness_injection',
+              id: freshPeers.id,
+              title: freshPeers.title,
+              content: freshPeers.content,
+            });
+          }
+          harnessInjections = [
+            ...harnessInjections.filter((entry) => entry.id !== 'workspace-peers'),
+            freshPeers,
+          ];
+        } else if (oldPeers) {
+          harnessInjections = harnessInjections.filter((entry) => entry.id !== 'workspace-peers');
         }
       }
       const attachments = settings.agentMode
@@ -1138,13 +1320,23 @@ app.post(
       }
     }
 
-    if (enforcementLevel > 0 || (body.trust && body.trust.level > 1 && settings.probation?.enabled)) {
+    const muteNowForLadder =
+      !isCompactionRequest &&
+      (isSessionMuteOutput(harnessSessionId ?? sessionId ?? undefined) || settings.muteOutput === true);
+    if (
+      enforcementLevel > 0 ||
+      (body.trust && body.trust.level > 1 && settings.probation?.enabled) ||
+      muteNowForLadder
+    ) {
       const reminder = ladderReminderInjection(
         enforcementLevel,
         settings.probation?.enabled && body.trust ? body.trust.level : undefined,
         body.trust?.outputFrozen === true,
+        muteNowForLadder,
       );
-      const alreadyBuilt = harnessInjections.some((entry) => entry.id === reminder.id);
+      const alreadyBuilt = harnessInjections.some(
+        (entry) => entry.id === reminder.id && entry.content === reminder.content,
+      );
       if (!alreadyBuilt) {
         send({ type: 'harness_injection', id: reminder.id, title: reminder.title, content: reminder.content });
       }
@@ -1331,7 +1523,10 @@ app.post(
 app.get(
   '/api/chat/live',
   (_req, res) => {
-    res.json({ streams: listLiveStreams() });
+    res.json({
+      streams: listLiveStreams(),
+      workspaceSessions: listWorkspacePeerSessions(),
+    });
   },
 );
 
@@ -1732,6 +1927,125 @@ const writeUiState = (req: Request, res: Response): void => {
 app.get('/api/ui-state', readUiState);
 app.put('/api/ui-state', writeUiState);
 app.post('/api/ui-state', writeUiState);
+
+app.get('/api/appearance/wallpaper/meta', (_req, res) => {
+  const meta = getWallpaperMeta();
+  res.json({ wallpaper: meta ? toWallpaperView(meta) : null });
+});
+
+const serveWallpaperImage = (req: Request, res: Response): void => {
+  const id = typeof req.params.id === 'string' && req.params.id ? req.params.id : undefined;
+  const asset = readWallpaperAsset(id);
+  if (!asset) {
+    res.status(404).json({ error: 'No stored wallpaper image.' });
+    return;
+  }
+  res.setHeader('Content-Type', asset.meta.mime);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+  res.setHeader(
+    'Cache-Control',
+    id ? 'public, max-age=31536000, immutable' : 'no-cache',
+  );
+  res.send(asset.bytes);
+};
+
+app.get('/api/appearance/wallpaper/image', serveWallpaperImage);
+app.get('/api/appearance/wallpaper/image/:id', serveWallpaperImage);
+
+app.get('/api/appearance/wallpaper/variant/:id/:variant', (req, res) => {
+  const id = typeof req.params.id === 'string' ? req.params.id : '';
+  const variant = typeof req.params.variant === 'string' ? req.params.variant : '';
+  if (!isWallpaperVariantName(variant)) {
+    res.status(400).json({ error: 'Unknown wallpaper variant.' });
+    return;
+  }
+  const asset = readWallpaperVariant(id, variant);
+  if (!asset) {
+    res.status(404).json({ error: 'Stored wallpaper variant not found.' });
+    return;
+  }
+  res.setHeader('Content-Type', asset.meta.mime);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+  res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+  res.send(asset.bytes);
+});
+
+const wallpaperVariantRawBody = express.raw({ type: () => true, limit: '13mb' });
+const uploadWallpaperVariantHandler = asyncRoute(async (req, res) => {
+  const id = typeof req.params.id === 'string' ? req.params.id : '';
+  const variant = typeof req.params.variant === 'string' ? req.params.variant : '';
+  if (!isWallpaperVariantName(variant)) {
+    res.status(400).json({ ok: false, error: 'Unknown wallpaper variant.' });
+    return;
+  }
+  const buffer = Buffer.isBuffer(req.body) ? req.body : null;
+  if (!buffer || buffer.length === 0) {
+    res.status(400).json({ ok: false, error: 'A variant image body is required.' });
+    return;
+  }
+  const width = typeof req.query.w === 'string' ? Number(req.query.w) : undefined;
+  const height = typeof req.query.h === 'string' ? Number(req.query.h) : undefined;
+  const blurRadius = typeof req.query.blur === 'string' ? Number(req.query.blur) : undefined;
+  const pipelineVersion = typeof req.query.pv === 'string' ? Number(req.query.pv) : undefined;
+  try {
+    const meta = saveWallpaperVariant(id, variant, buffer, {
+      width,
+      height,
+      blurRadius,
+      pipelineVersion,
+    });
+    res.json({ ok: true, wallpaper: toWallpaperView(meta) });
+  } catch (error) {
+    if (error instanceof WallpaperError) {
+      res.status(error.status).json({ ok: false, error: error.message });
+      return;
+    }
+    throw error;
+  }
+});
+
+app.put(
+  '/api/appearance/wallpaper/variant/:id/:variant',
+  wallpaperVariantRawBody,
+  uploadWallpaperVariantHandler,
+);
+app.post(
+  '/api/appearance/wallpaper/variant/:id/:variant',
+  wallpaperVariantRawBody,
+  uploadWallpaperVariantHandler,
+);
+
+const uploadWallpaperHandler = asyncRoute(async (req, res) => {
+  const buffer = Buffer.isBuffer(req.body) ? req.body : null;
+  if (!buffer || buffer.length === 0) {
+    res.status(400).json({ ok: false, error: 'An image file body is required.' });
+    return;
+  }
+  const originalName = typeof req.query.name === 'string' ? req.query.name : undefined;
+  const width = typeof req.query.w === 'string' ? Number(req.query.w) : undefined;
+  const height = typeof req.query.h === 'string' ? Number(req.query.h) : undefined;
+  try {
+    const meta = saveWallpaperCopy(buffer, { originalName, width, height });
+    res.json({ ok: true, wallpaper: toWallpaperView(meta) });
+  } catch (error) {
+    if (error instanceof WallpaperError) {
+      res.status(error.status).json({ ok: false, error: error.message });
+      return;
+    }
+    throw error;
+  }
+});
+
+const wallpaperRawBody = express.raw({ type: () => true, limit: '26mb' });
+app.put('/api/appearance/wallpaper', wallpaperRawBody, uploadWallpaperHandler);
+app.post('/api/appearance/wallpaper', wallpaperRawBody, uploadWallpaperHandler);
+
+app.delete('/api/appearance/wallpaper', (_req, res) => {
+  deleteWallpaperCopy();
+  res.json({ ok: true });
+});
 
 app.get('/api/storage/location', (_req, res) => {
   res.json(getStorageLocation());
@@ -2282,6 +2596,11 @@ const handlePatchConversationConfig = asyncRoute(async (req, res) => {
       !Array.isArray(body.initialConversation)
         ? ({ ...(body.initialConversation as Record<string, unknown>), id: conversationId } as StoredConversation)
         : undefined;
+    const prevStored = getStoredConversation(conversationId);
+    const prevSettings =
+      prevStored && typeof prevStored.settings === 'object' && prevStored.settings !== null
+        ? (prevStored.settings as Record<string, unknown>)
+        : {};
     const updated = patchConversationConfig(conversationId, {
       settings:
         body.settings && typeof body.settings === 'object' && !Array.isArray(body.settings)
@@ -2329,7 +2648,162 @@ const handlePatchConversationConfig = asyncRoute(async (req, res) => {
       'muteOutput' in (body.settings as Record<string, unknown>) &&
       typeof mergedSettings.muteOutput === 'boolean'
     ) {
+      const prevMuteOverride = getSessionMuteOutputOverride(conversationId);
+      const prevMuteEffective =
+        prevMuteOverride !== undefined ? prevMuteOverride : prevSettings.muteOutput === true;
       setSessionMuteOutput(conversationId, mergedSettings.muteOutput);
+      if (prevMuteEffective !== mergedSettings.muteOutput) {
+        emitConversationHarnessEvent(conversationId, {
+          id: `hcfg-mute-${Date.now().toString(36)}`,
+          addonId: 'harness-config',
+          level: mergedSettings.muteOutput ? 'warn' : 'info',
+          text: mergedSettings.muteOutput
+            ? 'Mute Output enabled — text output muted, execution focused on tool calls.'
+            : 'Mute Output disabled — text response channel restored.',
+          at: Date.now(),
+          configMeta: {
+            kind: 'mute_output',
+            title: mergedSettings.muteOutput ? 'Mute Output ON' : 'Mute Output OFF',
+            nextValue: mergedSettings.muteOutput,
+          },
+        });
+      }
+    }
+    const incomingSettings =
+      body.settings && typeof body.settings === 'object' && !Array.isArray(body.settings)
+        ? (body.settings as Record<string, unknown>)
+        : null;
+    if (
+      (incomingSettings && 'probation' in incomingSettings) ||
+      'trust' in body
+    ) {
+      const mergedProb =
+        mergedSettings.probation && typeof mergedSettings.probation === 'object'
+          ? (mergedSettings.probation as { enabled?: unknown })
+          : undefined;
+      const mergedTrust =
+        updated.trust && typeof updated.trust === 'object'
+          ? (updated.trust as Record<string, unknown>)
+          : undefined;
+      const probPatch: Record<string, unknown> = {};
+      if (typeof mergedProb?.enabled === 'boolean') probPatch.enabled = mergedProb.enabled;
+      if (mergedTrust) {
+        if (mergedTrust.level !== undefined) probPatch.level = normalizeProbationLevel(mergedTrust.level);
+        if (typeof mergedTrust.outputFrozen === 'boolean') probPatch.outputFrozen = mergedTrust.outputFrozen;
+        if (typeof mergedTrust.evadeAt === 'number') probPatch.evadeAt = mergedTrust.evadeAt;
+        if (typeof mergedTrust.continueCount === 'number') probPatch.continueCount = mergedTrust.continueCount;
+        if (typeof mergedTrust.continueSeized === 'boolean') probPatch.continueSeized = mergedTrust.continueSeized;
+      }
+      const { state: probState, prev: prevProb, changed: probChanged } = setSessionProbation(
+        conversationId,
+        probPatch,
+      );
+      if (probChanged) {
+        broadcastConversationEvent(conversationId, {
+          type: 'probation_state',
+          sessionId: conversationId,
+          probation: probState,
+        });
+        emitConversationHarnessEvent(conversationId, buildProbationConfigEvent(probState, prevProb));
+      }
+    }
+    if (
+      incomingSettings &&
+      ('enforcement' in incomingSettings || 'lockdown' in incomingSettings)
+    ) {
+      const mergedEnf =
+        mergedSettings.enforcement && typeof mergedSettings.enforcement === 'object'
+          ? (mergedSettings.enforcement as { level?: unknown; mode?: unknown; message?: unknown })
+          : undefined;
+      const mergedLock =
+        mergedSettings.lockdown && typeof mergedSettings.lockdown === 'object'
+          ? (mergedSettings.lockdown as { active?: unknown; message?: unknown })
+          : undefined;
+      const level =
+        mergedEnf?.level !== undefined
+          ? normalizeEnforcementLevel(mergedEnf.level)
+          : mergedLock?.active === true
+            ? 4
+            : 0;
+      const mode: 'manual' | 'auto' = mergedEnf?.mode === 'auto' ? 'auto' : 'manual';
+      const message =
+        typeof mergedEnf?.message === 'string'
+          ? mergedEnf.message
+          : typeof mergedLock?.message === 'string'
+            ? mergedLock.message
+            : '';
+      const { state: enfState, prev: prevEnf, changed: enfChanged } = setSessionEnforcement(
+        conversationId,
+        { level, mode, message },
+      );
+      if (enfChanged) {
+        broadcastConversationEvent(conversationId, {
+          type: 'enforcement_state',
+          sessionId: conversationId,
+          enforcement: enfState,
+        });
+        emitConversationHarnessEvent(conversationId, buildEnforcementConfigEvent(enfState, prevEnf));
+      }
+    }
+    if (incomingSettings && 'systemInstruction' in incomingSettings) {
+      const prevPrompt = typeof prevSettings.systemInstruction === 'string' ? prevSettings.systemInstruction.trim() : '';
+      const nextPrompt = typeof mergedSettings.systemInstruction === 'string' ? mergedSettings.systemInstruction.trim() : '';
+      if (prevPrompt !== nextPrompt) {
+        const preview = nextPrompt ? (nextPrompt.length > 220 ? `${nextPrompt.slice(0, 217)}...` : nextPrompt) : '(cleared)';
+        const prevPreview = prevPrompt ? (prevPrompt.length > 220 ? `${prevPrompt.slice(0, 217)}...` : prevPrompt) : '(empty)';
+        const summary = nextPrompt
+          ? `System prompt updated (${nextPrompt.length} characters).`
+          : 'System prompt cleared.';
+        emitConversationHarnessEvent(conversationId, {
+          id: `hcfg-sys-${Date.now().toString(36)}`,
+          addonId: 'harness-config',
+          level: 'info',
+          text: summary,
+          at: Date.now(),
+          configMeta: {
+            kind: 'system_prompt',
+            title: nextPrompt ? 'System Prompt Updated' : 'System Prompt Cleared',
+            summary,
+            promptPreview: preview,
+            prevPromptPreview: prevPreview,
+          },
+        });
+        if (isSessionRunning(conversationId)) {
+          enqueueSessionLiveNotice(conversationId, {
+            id: 'system-prompt-live',
+            title: nextPrompt ? 'System prompt · Updated (LIVE)' : 'System prompt · Cleared (LIVE)',
+            content: nextPrompt
+              ? `[HARNESS LIVE NOTICE — SYSTEM PROMPT UPDATED MID-RUN]\nThe operator updated the session system prompt right now. Follow these updated instructions immediately:\n\n${nextPrompt}`
+              : '[HARNESS LIVE NOTICE — SYSTEM PROMPT CLEARED MID-RUN]\nThe operator cleared the custom system prompt for this session right now.',
+          });
+        }
+      }
+    }
+    if (incomingSettings && 'agentWorkflow' in incomingSettings) {
+      const prevWf = typeof prevSettings.agentWorkflow === 'string' ? prevSettings.agentWorkflow.trim() : '';
+      const nextWf = typeof mergedSettings.agentWorkflow === 'string' ? mergedSettings.agentWorkflow.trim() : '';
+      if (prevWf && nextWf && prevWf !== nextWf) {
+        emitConversationHarnessEvent(conversationId, {
+          id: `hcfg-wf-${Date.now().toString(36)}`,
+          addonId: 'harness-config',
+          level: 'info',
+          text: `Agent workflow changed from "${prevWf}" to "${nextWf}".`,
+          at: Date.now(),
+          configMeta: {
+            kind: 'workflow',
+            title: `Workflow · ${nextWf}`,
+            prevValue: prevWf,
+            nextValue: nextWf,
+          },
+        });
+        if (isSessionRunning(conversationId)) {
+          enqueueSessionLiveNotice(conversationId, {
+            id: 'workflow-live',
+            title: `System prompt · Workflow · ${nextWf} (LIVE)`,
+            content: `[HARNESS LIVE NOTICE — AGENT WORKFLOW CHANGED MID-RUN]\nThe operator switched the active workflow from "${prevWf}" to "${nextWf}".`,
+          });
+        }
+      }
     }
     const isCompactionOnlyToggle =
       (body.hasCompaction === true || 'compaction' in body) &&

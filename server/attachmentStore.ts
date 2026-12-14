@@ -17,7 +17,7 @@ export const MAX_WIRE_IMAGES = 8;
 
 
 export function agedImageNote(turn: number): string {
-  return `[Gambar terdahulu turn ${turn} tersimpan]`;
+  return `[Previous image from turn ${turn} stored]`;
 }
 
 

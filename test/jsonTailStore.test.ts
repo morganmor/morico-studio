@@ -137,8 +137,11 @@ test('turnMirror holds NVMe disk flush while tool_call is in-flight and appends 
 
   // Verify disk file is valid JSON containing all 4 completed tools.
   const manifest = JSON.parse(readFileSync(pathsMod.conversationManifestFile, 'utf8')) as { folders: Record<string, string> };
+  const chatDataPath = path.join(pathsMod.conversationDir, manifest.folders[convId], 'chat-data.json');
+  const preTerminalBytes = readFileSync(chatDataPath);
+  const preTerminalPrefix = preTerminalBytes.subarray(0, afterBatch2.arrayCloseOffset);
   const diskJson = JSON.parse(
-    readFileSync(path.join(pathsMod.conversationDir, manifest.folders[convId], 'chat-data.json'), 'utf8'),
+    preTerminalBytes.toString('utf8'),
   ) as { turns: Array<{ id: string; segments: Array<{ toolCallId: string; summary: string }> }> };
   assert.deepEqual(diskJson.turns[1].segments.map((s) => s.toolCallId), ['c1', 'c2', 'c3', 'c4']);
   assert.equal(diskJson.turns[1].segments[3].summary, 'done 4');
@@ -146,6 +149,76 @@ test('turnMirror holds NVMe disk flush while tool_call is in-flight and appends 
   mirror.apply({ type: 'text', delta: 'All complete.' });
   mirror.apply({ type: 'done', finishReason: 'stop' });
   await storeMod.flushConversationWrites();
+
+  const postTerminalBytes = readFileSync(chatDataPath);
+  assert.equal(
+    Buffer.compare(postTerminalBytes.subarray(0, afterBatch2.arrayCloseOffset), preTerminalPrefix),
+    0,
+    'already-flushed segments and prefix bytes before arrayCloseOffset must remain bit-for-bit untouched when turn finishes',
+  );
+  const afterTerminalStats = storeMod.getTailCursorStats(convId);
+  assert.equal(afterTerminalStats.fullWrites, afterBatch2.fullWrites, 'finishing a turn must never trigger a full rewrite');
+  const postDiskJson = JSON.parse(postTerminalBytes.toString('utf8')) as {
+    turns: Array<{ id: string; finishReason?: string; segments: Array<{ type: string; text?: string }> }>;
+  };
+  assert.equal(postDiskJson.turns[1].finishReason, 'stop');
+  assert.equal(postDiskJson.turns[1].segments.length, 5);
+  assert.equal(postDiskJson.turns[1].segments[4]?.text, 'All complete.');
+
+  // Redundant post-stop client turnPatch (e.g. echoing turn with processingMs) must NOT rewrite chat-data.json.
+  const tailAppendsBeforeEcho = afterTerminalStats.tailAppends;
+  const storedNow = storeMod.getStoredConversation(convId)!;
+  const storedTurn = (storedNow.turns as Array<Record<string, unknown>>)[1]!;
+  storeMod.applyTurnPatches([
+    {
+      conversationId: convId,
+      turnId: 'a1',
+      turn: { ...storedTurn, processingMs: 1234 },
+    },
+  ]);
+  await storeMod.flushConversationWrites();
+  assert.equal(
+    storeMod.getTailCursorStats(convId).tailAppends,
+    tailAppendsBeforeEcho,
+    'redundant post-seal client turnPatch must not rewrite chat-data.json',
+  );
+
+  // Verify per-provider-request (usage event) boundary flushes completed round immediately even with 60s interval.
+  const roundConvId = 'conv-tail-per-round';
+  storeMod.syncStoredConversations(
+    [
+      {
+        id: roundConvId,
+        title: 'Per Provider Request Flush',
+        createdAt: 3000,
+        updatedAt: 3000,
+        rev: 1,
+        providerId: 'openai',
+        model: 'gpt-test',
+        turns: [
+          { id: 'u1', role: 'user', content: 'multi round', createdAt: 3000 },
+          { id: 'a1', role: 'assistant', content: '', reasoning: '', createdAt: 3001, segments: [] },
+        ],
+      },
+    ],
+    [],
+  );
+  await storeMod.flushConversationWrites();
+  const roundMirror = startTurnMirror({
+    conversationId: roundConvId,
+    turnId: 'a1',
+    model: 'gpt-test',
+    providerId: 'openai',
+    flushIntervalMs: 60_000,
+  })!;
+  roundMirror.apply({ type: 'reasoning', delta: 'Round 1 thinking' });
+  roundMirror.apply({ type: 'tool_call', toolCallId: 'r1_c1', serverName: 'Workspace', toolName: 'read_file', args: '{}' });
+  roundMirror.apply({ type: 'usage', promptTokens: 100, completionTokens: 20, totalTokens: 120 });
+  roundMirror.apply({ type: 'tool_result', toolCallId: 'r1_c1', serverName: 'Workspace', toolName: 'read_file', ok: true, summary: 'r1 ok' });
+  await storeMod.flushConversationWrites();
+  const afterRound1 = storeMod.getTailCursorStats(roundConvId);
+  assert.equal(afterRound1.segmentCount, 2, 'provider request boundary (usage + tool_result) must flush round segments immediately without waiting 60s');
+  assert.equal(afterRound1.fullWrites, 1);
 });
 
 test('hydrateTurnTextFromSegments recovers scalar content and reasoning after mid-run crash', async () => {

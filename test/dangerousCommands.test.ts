@@ -5,7 +5,7 @@ import {
   detectDangerousCommand,
   isDangerousShellCommand,
 } from '../server/agents/tools/dangerousCommands.js';
-import { approveCommand } from '../server/agents/tools/terminal.js';
+import { approveCommand } from '../server/agents/tools/shell.js';
 
 const WORKSPACE = path.resolve(process.cwd());
 

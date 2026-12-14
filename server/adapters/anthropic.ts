@@ -19,7 +19,11 @@ import { drainInjections, injectionText } from '../addons/inject.js';
 import { buildSystemSegments } from './openai.js';
 import { gateToolImages, imageCapableFor, separateImageParts, IMAGE_OMITTED_NOTE } from './visionGate.js';
 import { ToolBuildTracker } from './toolCallProgress.js';
-import { createAdapterOutputGate } from './muteOutput.js';
+import { createAdapterOutputGate, createLiveHarnessMonitor } from './muteOutput.js';
+import {
+  buildAnthropicWireMessagesWithClassifier,
+  takeEphemeralClassifierInjection,
+} from '../classifier.js';
 import {
   createLoopGuard,
   createTurnCompletionGate,
@@ -286,7 +290,7 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
   if (prepared.count > 0 && prepared.defs) {
     const defsChars = JSON.stringify(prepared.defs).length;
     onEvent({ type: 'context_tools', chars: defsChars });
-    meter.addToolChars(defsChars);
+    meter.addToolDefsChars(defsChars);
   }
   meter.flush(onEvent);
 
@@ -296,7 +300,9 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
     usageAcc.flush(onEvent, meter);
   };
 
-  const frozen = params.settings.trust?.outputFrozen === true;
+  const liveHarness = createLiveHarnessMonitor(params, () => {
+    activeStreamIdle?.abort();
+  });
   let choiceMade = false;
   
   const freeze = {
@@ -307,8 +313,9 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
   const completionGate = createTurnCompletionGate({
     enabled:
       params.reviewGateEnabled ??
-      Boolean(params.sessionId && settings.agentMode === true && !frozen && (settings.enforcement?.level ?? 0) < 2),
+      Boolean(params.sessionId && settings.agentMode === true && !liveHarness.isFrozen() && liveHarness.enforcementLevel() < 2),
     sessionId: params.sessionId,
+    isMuted: () => outputGate.isMuted() && !liveHarness.isFrozen(),
   });
 
   
@@ -338,16 +345,28 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
     convo.push({ role: 'user', content: notice });
   };
 
+  let thinkingRejectedWithToolChoice = false;
+
   try {
-  for (;;) {
+  for (let iteration = 0; ; iteration += 1) {
     if (signal?.aborted) {
       meter.flush(onEvent);
       flushUsage();
       onEvent({ type: 'done', finishReason: 'aborted' });
       return;
     }
+    if (liveHarness.isTerminated()) {
+      meter.flush(onEvent);
+      flushUsage();
+      onEvent({ type: 'done', finishReason: 'probation_terminated' });
+      return;
+    }
+    if (liveHarness.consumeFreezeChoiceReset()) {
+      choiceMade = false;
+    }
     const liveReadOnly = isSessionReadOnly(params.sessionId);
-    if (liveReadOnly !== lastPreparedReadOnly) {
+    const readOnlyChanged = liveReadOnly !== lastPreparedReadOnly;
+    if (readOnlyChanged || liveHarness.consumeCatalogueRefresh()) {
       prepared = await prepareTools(settings, buildAnthropicTools, {
         sessionId: params.sessionId,
         readOnly: liveReadOnly,
@@ -355,14 +374,16 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
       lastPreparedReadOnly = liveReadOnly;
       const defsChars = prepared.count > 0 && prepared.defs ? JSON.stringify(prepared.defs).length : 0;
       onEvent({ type: 'context_tools', chars: defsChars });
-      const notice = liveReadOnly ? LIVE_READ_ONLY_ACTIVATED_NOTICE : LIVE_READ_ONLY_RELEASED_NOTICE;
-      onEvent({
-        type: 'harness_injection',
-        id: liveReadOnly ? 'read-only-mode-live' : 'read-only-mode-released',
-        title: liveReadOnly ? 'System prompt · READ-ONLY MODE (LIVE)' : 'System prompt · WRITE/EDIT RESTORED',
-        content: notice,
-      });
-      appendAnthropicUserNotice(notice);
+      if (readOnlyChanged) {
+        const notice = liveReadOnly ? LIVE_READ_ONLY_ACTIVATED_NOTICE : LIVE_READ_ONLY_RELEASED_NOTICE;
+        onEvent({
+          type: 'harness_injection',
+          id: liveReadOnly ? 'read-only-mode-live' : 'read-only-mode-released',
+          title: liveReadOnly ? 'System prompt · READ-ONLY MODE (LIVE)' : 'System prompt · WRITE/EDIT RESTORED',
+          content: notice,
+        });
+        appendAnthropicUserNotice(notice);
+      }
     } else {
       prepared = await syncToolsBucketIfChanged(
         prepared,
@@ -372,17 +393,26 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
         (chars) => onEvent({ type: 'context_tools', chars }),
       );
     }
+    const muteNotice = outputGate.pollLiveNotice();
+    if (muteNotice) appendAnthropicUserNotice(muteNotice);
+    const ephemeralClassifier = takeEphemeralClassifierInjection({
+      injection: reasoningBlocks.consumeClassifierInjection(),
+      isCompaction: params.isCompaction === true,
+      onEvent,
+    });
     readOnlyInterrupted = false;
     outputGate.resetRound();
     let text = '';
     const streamIdle = idle(signal, STREAM_IDLE_MS, 'STREAM_IDLE');
     activeStreamIdle = streamIdle;
     try {
-    const useTools = prepared.count > 0 && !forcedStop;
+    const frozenNow = liveHarness.isFrozen();
+    const useTools = prepared.count > 0 && (!forcedStop || outputGate.isMuted() || frozenNow);
 
-    const buildBody = (cache: boolean): Record<string, unknown> => {
+    const buildBody = (cache: boolean, allowThinking = !thinkingRejectedWithToolChoice): Record<string, unknown> => {
       clearMessageCache(convo);
       if (cache) markMessageCache(convo);
+      const wireMessages = buildAnthropicWireMessagesWithClassifier(convo, ephemeralClassifier);
       const system = systemBlocks(params, cache);
       const effectiveMaxTokens =
         settings.maxOutputTokensEnabled !== false &&
@@ -394,18 +424,20 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
         model,
         stream: true,
         max_tokens: effectiveMaxTokens,
-        messages: convo,
+        messages: wireMessages,
         ...(prepared.defs && useTools
           ? {
               tools: prepared.defs,
-              ...(frozen && !choiceMade
+              ...(frozenNow && !choiceMade
                 ? { tool_choice: { type: 'tool', name: 'agent__harness_choice' } }
-                : {}),
+                : outputGate.shouldForceTool()
+                  ? { tool_choice: { type: 'any' } }
+                  : {}),
             }
           : {}),
         ...(system ? { system } : {}),
       };
-      if (thinking) {
+      if (thinking && allowThinking) {
         body.thinking = thinking;
         body.max_tokens = Math.max(
           effectiveMaxTokens,
@@ -421,12 +453,16 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
 
     let cache = cacheControlSupported;
     let response = await post(buildBody(cache), streamIdle.signal);
-    if (!response.ok && cache) {
+    if (!response.ok) {
       const detail = await response.text().catch(() => '');
       let shouldRetry = false;
-      if (/cache_control/i.test(detail)) {
+      if (cache && /cache_control/i.test(detail)) {
         cacheControlSupported = false;
         cache = false;
+        shouldRetry = true;
+      }
+      if (thinking && !thinkingRejectedWithToolChoice && /thinking.*tool_choice|tool_choice.*thinking/i.test(detail)) {
+        thinkingRejectedWithToolChoice = true;
         shouldRetry = true;
       }
       if (shouldRetry) {
@@ -486,6 +522,10 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
               arguments: '',
               opened: true,
             });
+            if (blockName) {
+              meter.addStreamingToolChars(blockName.length);
+              meter.maybeEmit(onEvent);
+            }
             buildTracker.ingest(event.index, blockName, '');
             buildTracker.maybeEmit(onEvent, true);
           }
@@ -506,7 +546,11 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
             const block = toolBlocks.get(event.index);
             if (block) {
               const partial = coerceText(delta.partial_json);
-              if (partial) block.arguments += partial;
+              if (partial) {
+                block.arguments += partial;
+                meter.addStreamingToolChars(partial.length);
+                meter.maybeEmit(onEvent);
+              }
               buildTracker.ingest(event.index, '', partial ?? '');
               buildTracker.maybeEmit(onEvent);
             }
@@ -542,7 +586,7 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
         default:
           break;
       }
-      if (reasoningBlocks.violation || readOnlyInterrupted) break;
+      if (reasoningBlocks.violation || readOnlyInterrupted || liveHarness.isInterrupted()) break;
     }
 
     const nativeTail = flushNativeReasoning(nativeScrub);
@@ -551,6 +595,21 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
       reasoningBlocks.push(nativeTail);
     }
     reasoningBlocks.end();
+    if (liveHarness.isTerminated() && !signal?.aborted) {
+      meter.flush(onEvent);
+      flushUsage();
+      onEvent({ type: 'done', finishReason: 'probation_terminated' });
+      return;
+    }
+    if (liveHarness.consumeInterrupt() && !signal?.aborted) {
+      meter.advanceRound({ keepReasoning: false });
+      convo.push({
+        role: 'assistant',
+        content: [{ type: 'text', text: outputGate.blockedAssistantText(text, '[Interrupted: live harness intervention applied mid-stream]') }],
+      });
+      meter.flush(onEvent);
+      continue;
+    }
     if (readOnlyInterrupted && !signal?.aborted) {
       readOnlyInterrupted = false;
       const nowReadOnly = isSessionReadOnly(params.sessionId);
@@ -617,10 +676,11 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
     const pendingCalls = [...toolBlocks.values()].filter((block) => block.opened && block.name);
     if (stopReason !== 'tool_use' || pendingCalls.length === 0) {
       const gateBlock =
-        pendingCalls.length === 0 && prepared.count > 0 && !forcedStop && !signal?.aborted
+        pendingCalls.length === 0 && prepared.count > 0 && (!forcedStop || outputGate.isMuted()) && !signal?.aborted
           ? completionGate.evaluateStop(stopReason)
           : null;
       if (gateBlock) {
+        outputGate.onGateBlock({ iteration, finishReason: stopReason, discardedText: text, gateBlock });
         if (roundUsage) {
           guard.record([`__turn_gate__:${gateBlock.reason}`], roundUsage, 0);
           meter.recordUsage(roundUsage);
@@ -632,7 +692,7 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
         meter.advanceRound({ keepReasoning: false });
         convo.push({
           role: 'assistant',
-          content: [{ type: 'text', text: text.trim() ? text : '(attempted to stop)' }],
+          content: [{ type: 'text', text: outputGate.blockedAssistantText(text, '(attempted to stop)') }],
         });
         meter.addInputChars(gateBlock.prompt.length);
         convo.push({ role: 'user', content: gateBlock.prompt });
@@ -652,7 +712,7 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
           return;
         }
         if (forcedStop) {
-          convo.push({ role: 'user', content: wrapUpInstruction(forcedStop) });
+          convo.push({ role: 'user', content: wrapUpInstruction(forcedStop, outputGate.isMuted()) });
         }
         meter.flush(onEvent);
         continue;
@@ -675,8 +735,10 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
     }
     meter.advanceRound({ keepReasoning: false });
 
+    outputGate.onToolCallRound();
     const assistantBlocks: AnthropicBlock[] = [];
-    if (text) assistantBlocks.push({ type: 'text', text });
+    const keptText = outputGate.toolRoundAssistantText(text);
+    if (keptText) assistantBlocks.push({ type: 'text', text: keptText });
     convo.push({ role: 'assistant', content: assistantBlocks });
 
     if (signal?.aborted) {
@@ -696,13 +758,11 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
       params.settings.terminalMode ?? 'auto',
       params.settings.confirmDeletes !== false,
       params.model,
-      params.settings.enforcement?.level && params.settings.enforcement.level >= 3
-        ? (params.settings.enforcement.level as 3 | 4 | 5)
-        : undefined,
-      params.settings.enforcement?.message ?? params.settings.lockdown?.message,
-      params.settings.webAccess,
+      liveHarness.enforcementLevel3Plus(),
+      liveHarness.enforcementReason(),
+      liveHarness.webAccess(),
       params.capability,
-      params.settings.trust?.level,
+      liveHarness.probationLevel(),
       freeze,
     );
 
@@ -735,7 +795,7 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
       onEvent(event as Parameters<StreamHandler>[0]);
     }
 
-    if (frozen) {
+    if (liveHarness.isFrozen()) {
       for (const event of executed.events) {
         if (event.type === 'tool_call' && event.toolName === 'harness_choice') {
           try {
@@ -757,6 +817,22 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
           } catch {
           }
         }
+      }
+    }
+
+    if (outputGate.isMuted()) {
+      const reviewAccepted = executed.followUp.some(
+        (output) =>
+          output.wireName === 'agent__review_user' &&
+          output.ok !== false &&
+          typeof output.text === 'string' &&
+          /"status"\s*:\s*"accepted"/.test(output.text),
+      );
+      if (reviewAccepted) {
+        meter.flush(onEvent);
+        flushUsage();
+        onEvent({ type: 'done', finishReason: 'harness_stopped' });
+        return;
       }
     }
 
@@ -800,7 +876,7 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
         errorCode: output.errorCode as string | undefined,
       })),
     );
-    meter.addToolChars(modelToolTexts.reduce((sum, item) => sum + item.length, 0));
+    meter.addToolOutputChars(modelToolTexts.reduce((sum, item) => sum + item.length, 0));
     forcedStop = guard.stopReason();
 
     {
@@ -820,7 +896,7 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
     }
 
     if (forcedStop) {
-      resultBlocks.push({ type: 'text', text: wrapUpInstruction(forcedStop) });
+      resultBlocks.push({ type: 'text', text: wrapUpInstruction(forcedStop, outputGate.isMuted()) });
     }
 
     const steered = drainSteers(params.sessionId);
@@ -856,6 +932,23 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
       return;
     }
     } catch (error) {
+      if (liveHarness.isTerminated() && !signal?.aborted) {
+        reasoningBlocks.end();
+        meter.flush(onEvent);
+        flushUsage();
+        onEvent({ type: 'done', finishReason: 'probation_terminated' });
+        return;
+      }
+      if (liveHarness.consumeInterrupt() && !signal?.aborted) {
+        reasoningBlocks.end();
+        meter.advanceRound({ keepReasoning: false });
+        convo.push({
+          role: 'assistant',
+          content: [{ type: 'text', text: outputGate.blockedAssistantText(text, '[Interrupted: live harness intervention applied mid-stream]') }],
+        });
+        meter.flush(onEvent);
+        continue;
+      }
       if (readOnlyInterrupted && !signal?.aborted) {
         readOnlyInterrupted = false;
         reasoningBlocks.end();
@@ -909,5 +1002,6 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
   }
   } finally {
     unsubscribeReadOnly();
+    liveHarness.dispose();
   }
 }

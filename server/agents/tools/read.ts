@@ -255,6 +255,80 @@ export async function readAllTool(args: Record<string, unknown>, ctx: AgentToolC
   return foldModeResult(content, relative, args.maxDepth);
 }
 
+/**
+ * Read an ENTIRE file in one shot: no line cap, no window, no truncation and no
+ * unchanged-file stub — the whole text lands in the tool result, which is the
+ * model's context. The only refusals are directories and binary payloads.
+ *
+ * The read is recorded as a full-file receipt (lines 1..N), so every edit tool
+ * accepts it for the entire file and expected_read_hash can be taken from the
+ * sha256 in the footer.
+ */
+export async function readFullTool(args: Record<string, unknown>, ctx: AgentToolContext): Promise<HarnessToolResult> {
+  const inputPath = str(args, 'path');
+  if (!inputPath.trim()) {
+    return { ok: false, isError: true, text: 'read_full needs a "path" relative to the workspace root.' };
+  }
+  const { absolute, relative } = await resolveWithPermission('read_full', inputPath, ctx);
+
+  let stats;
+  try {
+    stats = statSync(absolute);
+  } catch {
+    return { ok: false, isError: true, text: `No such file: ${relative}${fuzzyHint(absolute)}` };
+  }
+  if (stats.isDirectory()) {
+    return { ok: false, isError: true, text: `"${relative}" is a directory — use list on it instead.` };
+  }
+
+  let content: string;
+  try {
+    content = readFileSync(absolute, 'utf8');
+  } catch (error) {
+    return {
+      ok: false,
+      isError: true,
+      text: `Could not read ${relative}: ${error instanceof Error ? error.message : 'read failed'}`,
+    };
+  }
+  if (content.includes('\0')) {
+    const ext = path.extname(absolute).toLowerCase();
+    if (IMAGE_EXTENSIONS.has(ext)) {
+      return {
+        ok: false,
+        isError: true,
+        text:
+          `"${relative}" is an image (binary) — read_full returns text only and loaded nothing. ` +
+          'Call read_file { path: "' + relative + '" } to view it inline (native image input), ' +
+          'or agent__vision { path: "' + relative + '" } for a secondhand description (attribute it).',
+      };
+    }
+    return { ok: false, isError: true, text: `"${relative}" looks binary — read_full returns text only and loaded nothing.` };
+  }
+
+  const lineCount =
+    content.length === 0 ? 1 : content.split('\n').length - (content.endsWith('\n') ? 1 : 0);
+  const contentHash = sha256(content);
+  recordRead(ctx.sessionId, absolute, content, stats.mtimeMs, 1, lineCount);
+
+  const rawLines = content.split('\n');
+  if (rawLines.length > 0 && rawLines[rawLines.length - 1] === '') rawLines.pop();
+  const gutter = String(rawLines.length).length;
+  const numbered = rawLines
+    .map((line, index) => `${String(index + 1).padStart(gutter)}| ${line}`)
+    .join('\n');
+
+  const header =
+    `# read_full ${relative} — ENTIRE FILE, nothing elided (${lineCount} line(s), ` +
+    `${content.length.toLocaleString('en-US')} char(s), ${(stats.size / 1024).toFixed(1)} KB) · line-numbered\n`;
+  const footer =
+    `\n\n[read_full · complete read receipt for lines 1–${lineCount} of this file — edit tools accept it anywhere in the file]\n` +
+    `[sha256:${contentHash} — pass it as expected_read_hash when editing this file]\n` +
+    `[End of file: the content above is complete. Do not re-read it in windows.]`;
+
+  return { ok: true, isError: false, text: header + numbered + footer };
+}
+
 export async function readFileTool(args: Record<string, unknown>, ctx: AgentToolContext): Promise<HarnessToolResult> {
   const inputPath = str(args, 'path');
   if (!inputPath.trim()) {
@@ -615,7 +689,7 @@ export async function readFileTool(args: Record<string, unknown>, ctx: AgentTool
 
   const plannedEnd = Math.min(startLine - 1 + windowMax, view.length);
 
-  // BUG (baris hilang saat budgetStopped): header/footer/token `next` dulu
+  // Reserve header/footer/continuation budget upfront so lines are not dropped when budgetStopped.
   const headerEstimate = `# ${relative} — lines ${startLine}–${plannedEnd} of ${view.length}${editedTag}`;
 
   const rendered: string[] = [];

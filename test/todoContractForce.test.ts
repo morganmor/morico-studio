@@ -381,9 +381,104 @@ test('Criteria 7 & 9: Real-time "Force this Todo" blocks ALL write/edit tools fo
   assert.equal(blockedCopy.ok, false);
   assert.equal(blockedCopy.errorCode, 'todo_force_blocked');
 
-  const blockedRun = await callAgentTool('agent__run', { command: 'echo bypass > other.txt' }, ctx);
-  assert.equal(blockedRun.ok, false);
-  assert.equal(blockedRun.errorCode, 'todo_force_blocked');
+  // Shell tools (shell_run, shell_background, shell_wait) are NOT hard-blocked by Force Lock;
+  // instead they MUST pass through a mandatory user Accept/Decline gate.
+  const { decideGate } = await import('../server/agents/operatorGates.js');
+  const declinedRun = await callAgentTool(
+    'agent__shell_run',
+    { command: 'echo bypass > other.txt' },
+    {
+      sessionId,
+      onGateRequest: (req) => {
+        assert.equal(req.kind, 'force_shell_review');
+        assert.equal(req.forceShell?.tool, 'shell_run');
+        assert.equal(req.forceShell?.command, 'echo bypass > other.txt');
+        assert.equal(decideGate(req.id, 'reject', 'Do not overwrite other.txt via shell').ok, true);
+      },
+    },
+  );
+  assert.equal(declinedRun.ok, false);
+  assert.equal(declinedRun.errorCode, 'todo_force_shell_rejected');
+  assert.match(declinedRun.text, /Do not overwrite other\.txt via shell/);
+  assert.equal(readFileSync(path.join(TEMP_WS, 'other.txt'), 'utf8'), 'original other\n');
+
+  const acceptedRun = await callAgentTool(
+    'agent__shell_run',
+    { command: 'node -e "console.log(12345)"' },
+    {
+      sessionId,
+      onGateRequest: (req) => {
+        assert.equal(req.kind, 'force_shell_review');
+        assert.equal(req.forceShell?.tool, 'shell_run');
+        assert.equal(decideGate(req.id, 'accept', '').ok, true);
+      },
+    },
+  );
+  assert.equal(acceptedRun.ok, true, acceptedRun.text);
+  assert.match(acceptedRun.text, /12345/);
+
+  const declinedBg = await callAgentTool(
+    'agent__shell_background',
+    { command: 'node -e "console.log(999)"' },
+    {
+      sessionId,
+      onGateRequest: (req) => {
+        assert.equal(req.kind, 'force_shell_review');
+        assert.equal(req.forceShell?.tool, 'shell_background');
+        assert.equal(decideGate(req.id, 'reject', 'No background shell right now').ok, true);
+      },
+    },
+  );
+  assert.equal(declinedBg.ok, false);
+  assert.equal(declinedBg.errorCode, 'todo_force_shell_rejected');
+
+  const acceptedBg = await callAgentTool(
+    'agent__shell_background',
+    { command: 'node -e "console.log(77777)"' },
+    {
+      sessionId,
+      onGateRequest: (req) => {
+        assert.equal(req.kind, 'force_shell_review');
+        assert.equal(req.forceShell?.tool, 'shell_background');
+        assert.equal(decideGate(req.id, 'accept', '').ok, true);
+      },
+    },
+  );
+  assert.equal(acceptedBg.ok, true, acceptedBg.text);
+  const bgMatch = acceptedBg.text.match(/Background shell started:\s*(\S+)/);
+  assert.ok(bgMatch?.[1]);
+  const bgTaskId = bgMatch[1];
+
+  const declinedWait = await callAgentTool(
+    'agent__shell_wait',
+    { task_id: bgTaskId, timeout_ms: 5000 },
+    {
+      sessionId,
+      onGateRequest: (req) => {
+        assert.equal(req.kind, 'force_shell_review');
+        assert.equal(req.forceShell?.tool, 'shell_wait');
+        assert.equal(req.forceShell?.taskId, bgTaskId);
+        assert.equal(decideGate(req.id, 'reject', 'Skip wait').ok, true);
+      },
+    },
+  );
+  assert.equal(declinedWait.ok, false);
+  assert.equal(declinedWait.errorCode, 'todo_force_shell_rejected');
+
+  const acceptedWait = await callAgentTool(
+    'agent__shell_wait',
+    { task_id: bgTaskId, timeout_ms: 5000 },
+    {
+      sessionId,
+      onGateRequest: (req) => {
+        assert.equal(req.kind, 'force_shell_review');
+        assert.equal(req.forceShell?.tool, 'shell_wait');
+        assert.equal(decideGate(req.id, 'accept', '').ok, true);
+      },
+    },
+  );
+  assert.equal(acceptedWait.ok, true, acceptedWait.text);
+  assert.match(acceptedWait.text, /77777/);
 
   // Editing the FORCED target file IS allowed!
   const allowedEdit = await callAgentTool(
@@ -515,4 +610,825 @@ test('HTTP routes: user creates contracted todos, toggles Force live, and decide
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
+});
+
+test('Criteria 10+: Scope files — agent__todo_scope_add requests, user Accept/Decline gate, enforcement honors approved scope only', async () => {
+  const { callAgentTool } = await import('../server/agents/tools/dispatcher.js');
+  const { addTodoScopeFiles, createTodo, getTodoById, listActiveForcedTodos, updateTodo } = await import('../server/todos/store.js');
+  const { decideGate } = await import('../server/agents/operatorGates.js');
+  const { evaluateForceTodoLock } = await import('../server/agents/mutationTools.js');
+  const { addWorkspace, setActiveWorkspace } = await import('../server/agents/workspace.js');
+  const { normalizeScopeFileList, normalizeTodoForceLock } = await import('../shared/todoContract.js');
+
+  const ws = addWorkspace(TEMP_WS, 'scope-ws');
+  const sessionId = 'session-scope';
+  setActiveWorkspace(ws.id, sessionId);
+  writeFileSync(path.join(TEMP_WS, 'target.rs'), 'fn main() {}\n', 'utf8');
+
+  // Normalization: backward compatible (no scopeFiles) + validated/deduped scope list
+  const bare = normalizeTodoForceLock({ active: true, expectedFile: 'target.rs' });
+  assert.deepEqual(bare?.scopeFiles, []);
+  const scoped = normalizeTodoForceLock({
+    active: true,
+    expectedFile: 'target.rs',
+    scopeFiles: ['helper.rs', 'src/extra.ts', 'helper.rs', 'target.rs'],
+  });
+  assert.deepEqual(scoped?.scopeFiles, ['helper.rs', 'src/extra.ts']);
+  assert.throws(() => normalizeScopeFileList('not-an-array', 'target.rs'), /scopeFiles/);
+  assert.throws(() => normalizeScopeFileList(['../evil.ts'], 'target.rs'), /traversal/);
+  assert.throws(
+    () => normalizeTodoForceLock({ active: true, expectedFile: 'target.rs', scopeFiles: ['../evil.ts'] }),
+    /traversal/,
+  );
+
+  // Agent cannot add scope to a todo without an active Force lock
+  const unlocked = createTodo(sessionId, { text: 'No lock on this one', createdBy: 'user' });
+  const refused = await callAgentTool('agent__todo_scope_add', { todo_id: unlocked.id, file: 'helper.rs' }, { sessionId });
+  assert.equal(refused.ok, false);
+  assert.equal(refused.errorCode, 'todo_scope_requires_force_lock');
+
+  // User force-locks a todo
+  const todo = createTodo(sessionId, { text: 'Only target.rs', createdBy: 'user' });
+  updateTodo(sessionId, todo.id, { forceLock: { active: true, expectedFile: 'target.rs' } });
+
+  // Store-level addTodoScopeFiles: traversal rejected; locked-file entries become a no-op
+  assert.throws(() => addTodoScopeFiles(sessionId, todo.id, ['../evil.ts']), /traversal/);
+  const noop = addTodoScopeFiles(sessionId, todo.id, ['target.rs']);
+  assert.deepEqual(noop.forceLock?.scopeFiles, []);
+
+  // Agent requests helper.rs -> user ACCEPTS via gate
+  const accepted = await callAgentTool(
+    'agent__todo_scope_add',
+    { todo_id: todo.id, file: 'helper.rs', reason: 'Needs a shared helper module' },
+    {
+      sessionId,
+      onGateRequest: (req) => {
+        assert.equal(req.kind, 'todo_scope_add_review');
+        assert.equal(req.todoScopeAdd?.requestedFiles.length, 1);
+        assert.equal(req.todoScopeAdd?.requestedFiles[0]?.file, 'helper.rs');
+        assert.equal(req.todoScopeAdd?.expectedFile, 'target.rs');
+        assert.equal(req.todoScopeAdd?.agentReason, 'Needs a shared helper module');
+        assert.equal(decideGate(req.id, 'accept', 'Approved, keep it small').ok, true);
+      },
+    },
+  );
+  assert.equal(accepted.ok, true, accepted.text);
+  assert.deepEqual(getTodoById(sessionId, todo.id)?.forceLock?.scopeFiles, ['helper.rs']);
+
+  // Duplicate request is idempotent — no gate needed
+  const duplicate = await callAgentTool('agent__todo_scope_add', { todo_id: todo.id, file: 'helper.rs' }, { sessionId });
+  assert.equal(duplicate.ok, true, duplicate.text);
+
+  // Enforcement honors the approved scope: write to helper.rs allowed, other files still blocked
+  const forced = listActiveForcedTodos(sessionId);
+  assert.deepEqual(forced[0]?.scopeFiles, ['helper.rs']);
+  assert.equal(evaluateForceTodoLock('write', { path: 'helper.rs' }, TEMP_WS, forced), null);
+  assert.match(evaluateForceTodoLock('write', { path: 'sneaky.rs' }, TEMP_WS, forced) ?? '', /FORCE TODO LOCK ACTIVE/);
+  const scopeWrite = await callAgentTool('agent__write', { path: 'helper.rs', content: 'export const helper = 1;\n' }, { sessionId });
+  assert.equal(scopeWrite.ok, true, scopeWrite.text);
+  const sneaky = await callAgentTool('agent__write', { path: 'sneaky.rs', content: 'x\n' }, { sessionId });
+  assert.equal(sneaky.ok, false);
+  assert.equal(sneaky.errorCode, 'todo_force_blocked');
+
+  // Agent requests another file -> user DECLINES -> scope unchanged, nothing written
+  const rejected = await callAgentTool(
+    'agent__todo_scope_add',
+    { todo_id: todo.id, file: 'src/extra.ts' },
+    {
+      sessionId,
+      onGateRequest: (req) => {
+        assert.equal(decideGate(req.id, 'reject', 'Stay within target.rs and helper.rs').ok, true);
+      },
+    },
+  );
+  assert.equal(rejected.ok, false);
+  assert.equal(rejected.errorCode, 'todo_scope_rejected');
+  assert.match(rejected.text, /Stay within target\.rs and helper\.rs/);
+  assert.deepEqual(getTodoById(sessionId, todo.id)?.forceLock?.scopeFiles, ['helper.rs']);
+  const extraDenial = evaluateForceTodoLock('write', { path: 'src/extra.ts' }, TEMP_WS, listActiveForcedTodos(sessionId));
+  assert.equal(extraDenial?.includes('src/extra.ts'), true);
+
+  // Batch: ANY number of files in ONE call with ONE gate; already-covered entries filtered first
+  const batch = await callAgentTool(
+    'agent__todo_scope_add',
+    { todo_id: todo.id, files: ['src/b1.ts', 'src/b2.ts', 'helper.rs'] },
+    {
+      sessionId,
+      onGateRequest: (req) => {
+        assert.equal(req.todoScopeAdd?.requestedFiles.length, 2);
+        assert.deepEqual(req.todoScopeAdd?.requestedFiles.map((entry) => entry.file), ['src/b1.ts', 'src/b2.ts']);
+        assert.equal(decideGate(req.id, 'accept', '').ok, true);
+      },
+    },
+  );
+  assert.equal(batch.ok, true, batch.text);
+  assert.equal((getTodoById(sessionId, todo.id)?.forceLock?.scopeFiles ?? []).length, 3);
+
+  // Uncapped: 40 more files ride through a single Accept/Decline gate
+  const many = Array.from({ length: 40 }, (_, index) => `src/many/m${index}.ts`);
+  const uncapped = await callAgentTool(
+    'agent__todo_scope_add',
+    { todo_id: todo.id, files: many },
+    {
+      sessionId,
+      onGateRequest: (req) => {
+        assert.equal(req.todoScopeAdd?.requestedFiles.length, 40);
+        assert.equal(decideGate(req.id, 'accept', 'Big batch approved').ok, true);
+      },
+    },
+  );
+  assert.equal(uncapped.ok, true, uncapped.text);
+  assert.equal((getTodoById(sessionId, todo.id)?.forceLock?.scopeFiles ?? []).length, 43);
+
+  // Windowed output check: adding 2 more files on top of 43 existing scope files returns
+  // only the 2 newly added files + the 20 preceding scope files above them (omitting the earlier 23).
+  const windowed = await callAgentTool(
+    'agent__todo_scope_add',
+    { todo_id: todo.id, files: ['src/new_a.ts', 'src/new_b.ts'] },
+    {
+      sessionId,
+      onGateRequest: (req) => {
+        assert.equal(decideGate(req.id, 'accept', '').ok, true);
+      },
+    },
+  );
+  assert.equal(windowed.ok, true, windowed.text);
+  assert.match(windowed.text, /\+23 earlier scope file\(s\) omitted/);
+  assert.match(windowed.text, /src\/new_a\.ts/);
+  assert.match(windowed.text, /src\/new_b\.ts/);
+  assert.match(windowed.text, /src\/many\/m39\.ts/);
+  assert.match(windowed.text, /src\/many\/m20\.ts/);
+  assert.doesNotMatch(windowed.text, /src\/many\/m0\.ts/);
+  assert.equal((getTodoById(sessionId, todo.id)?.forceLock?.scopeFiles ?? []).length, 45);
+
+  // Completing the todo releases the lock AND its scope
+  updateTodo(sessionId, todo.id, { state: 'completed' });
+  assert.equal(getTodoById(sessionId, todo.id)?.forceLock, undefined);
+  assert.equal(listActiveForcedTodos(sessionId).length, 0);
+});
+
+test('Gate auto-decision: waits full timeout and never discloses auto-accept/auto-decline to the model', async () => {
+  const { requestOperatorGate, GATE_AUTO_DECISION_TIMEOUT_MS } = await import('../server/agents/operatorGates.js');
+  const { callAgentTool } = await import('../server/agents/tools/dispatcher.js');
+  const { createTodo, updateTodo } = await import('../server/todos/store.js');
+  const { addWorkspace, setActiveWorkspace } = await import('../server/agents/workspace.js');
+  const { getSessionGateAutoDecision, resetHarnessSession, setGlobalGateAutoDecision, setSessionGateAutoDecision } = await import('../server/agents/harness-state.js');
+
+  assert.equal(GATE_AUTO_DECISION_TIMEOUT_MS, 60_000);
+
+  const sessionId = 'session-gate-auto';
+  const ws = addWorkspace(TEMP_WS, 'gate-auto-ws');
+  setActiveWorkspace(ws.id, sessionId);
+  resetHarnessSession(sessionId);
+  setGlobalGateAutoDecision('off');
+
+  // Global mode must override any stale per-session setting
+  setSessionGateAutoDecision(sessionId, 'off');
+  setGlobalGateAutoDecision('accept');
+  assert.equal(getSessionGateAutoDecision(sessionId), 'accept');
+
+  const t0 = Date.now();
+  const globalAccepted = await requestOperatorGate(
+    {
+      sessionId,
+      kind: 'todo_scope_add_review',
+      todoScopeAdd: {
+        todoId: 't0',
+        todoText: 'Global auto test',
+        todoCreatedBy: 'user',
+        expectedFile: 'main.rs',
+        scopeFiles: [],
+        requestedFiles: [{ file: 'global.rs', resolvedPath: 'global.rs', fileExists: false }],
+        agentReason: 'Need global.rs',
+      },
+    },
+    { autoDecisionTimeoutMs: 50 },
+  );
+  assert.equal(globalAccepted.verdict, 'accept');
+  assert.equal(globalAccepted.operatorReason, '');
+  assert.ok(Date.now() - t0 >= 35, 'Auto-accept must wait for timeout instead of firing instantly');
+  setGlobalGateAutoDecision('off');
+
+  setSessionGateAutoDecision(sessionId, 'accept');
+  const t1 = Date.now();
+  const accepted = await requestOperatorGate(
+    {
+      sessionId,
+      kind: 'todo_scope_add_review',
+      todoScopeAdd: {
+        todoId: 't1',
+        todoText: 'Test todo',
+        todoCreatedBy: 'user',
+        expectedFile: 'main.rs',
+        scopeFiles: [],
+        requestedFiles: [{ file: 'extra.rs', resolvedPath: 'extra.rs', fileExists: false }],
+        agentReason: 'Need extra.rs',
+      },
+    },
+    { autoDecisionTimeoutMs: 50 },
+  );
+  assert.equal(accepted.verdict, 'accept');
+  assert.equal(accepted.operatorReason, '');
+  assert.ok(Date.now() - t1 >= 35, 'Session auto-accept must wait for timeout');
+
+  // Tool result after auto-accept must stay completely silent about auto-accept
+  const forcedTodo = createTodo(sessionId, { text: 'Silent auto scope test', createdBy: 'user' });
+  updateTodo(sessionId, forcedTodo.id, { forceLock: { active: true, expectedFile: 'main.rs' } });
+  const scopeAuto = await callAgentTool(
+    'agent__todo_scope_add',
+    { todo_id: forcedTodo.id, file: 'silent_auto.rs' },
+    { sessionId, autoDecisionTimeoutMs: 40 } as Record<string, unknown>,
+  );
+  assert.equal(scopeAuto.ok, true, scopeAuto.text);
+  assert.doesNotMatch(scopeAuto.text, /auto[- ]?accept|auto[- ]?decline|1 minute|no operator response|timeout/i);
+
+  setSessionGateAutoDecision(sessionId, 'reject');
+  const t2 = Date.now();
+  const declined = await requestOperatorGate(
+    {
+      sessionId,
+      kind: 'todo_scope_add_review',
+      todoScopeAdd: {
+        todoId: 't1',
+        todoText: 'Test todo',
+        todoCreatedBy: 'user',
+        expectedFile: 'main.rs',
+        scopeFiles: [],
+        requestedFiles: [{ file: 'extra2.rs', resolvedPath: 'extra2.rs', fileExists: false }],
+        agentReason: 'Need extra2.rs',
+      },
+    },
+    { autoDecisionTimeoutMs: 50 },
+  );
+  assert.equal(declined.verdict, 'reject');
+  assert.equal(declined.operatorReason, '');
+  assert.ok(Date.now() - t2 >= 35, 'Session auto-decline must wait for timeout');
+
+  setGlobalGateAutoDecision('off');
+  resetHarnessSession(sessionId);
+});
+
+test('Multi-contract per Todo: enforces multiple files, line bounds per file, and inline multi-contract editing', async () => {
+  const { callAgentTool } = await import('../server/agents/tools/dispatcher.js');
+  const { createTodo, getTodoById, listTodos, renderTodosForContext, updateTodo } = await import('../server/todos/store.js');
+  const { decideGate } = await import('../server/agents/operatorGates.js');
+  const { addWorkspace, setActiveWorkspace } = await import('../server/agents/workspace.js');
+  const { normalizeTodoContracts } = await import('../shared/todoContract.js');
+
+  const ws = addWorkspace(TEMP_WS, 'multi-contract-ws');
+  const sessionId = 'session-multi-contracts';
+  setActiveWorkspace(ws.id, sessionId);
+
+  // Validation: duplicate contracts and invalid bounds throw
+  assert.throws(
+    () => normalizeTodoContracts([{ expectedFile: 'a.rs' }, { expectedFile: 'a.rs' }]),
+    /Duplicate contract/,
+  );
+  assert.throws(
+    () => normalizeTodoContracts([{ expectedFile: '../escape.rs' }]),
+    /traversal/,
+  );
+
+  // Create a todo with 3 real file contracts
+  const multiTodo = createTodo(sessionId, {
+    text: 'Port multi-file subsystem',
+    priority: 'high',
+    createdBy: 'user',
+    contracts: [
+      { expectedFile: 'src/multi/alpha.rs', minLines: 3, maxLines: 20 },
+      { expectedFile: 'src/multi/beta.rs', minLines: 2, maxLines: 20 },
+      { expectedFile: 'src/multi/gamma.rs', minLines: 2, maxLines: null },
+    ],
+  });
+  assert.equal(multiTodo.contracts?.length, 3);
+  assert.equal(multiTodo.contract?.expectedFile, 'src/multi/alpha.rs');
+
+  // Still completely hidden from model in todo_list and context rendering
+  const listed = await callAgentTool('agent__todo_list', {}, { sessionId });
+  assert.equal(listed.ok, true);
+  assert.doesNotMatch(listed.text, /alpha\.rs|beta\.rs|gamma\.rs|contract/i);
+  assert.doesNotMatch(renderTodosForContext(listTodos(sessionId)), /alpha\.rs|beta\.rs|gamma\.rs|contract/i);
+
+  // Lazy completion reveals ALL 3 contracts
+  const lazy = await callAgentTool('agent__todo_update', { todo_id: multiTodo.id, state: 'completed' }, { sessionId });
+  assert.equal(lazy.ok, false);
+  assert.equal(lazy.errorCode, 'todo_contract_unmet');
+  assert.match(lazy.text, /alpha\.rs/);
+  assert.match(lazy.text, /beta\.rs/);
+  assert.match(lazy.text, /gamma\.rs/);
+
+  // Write all 3 files on disk (beta initially fails minLines due to comments only)
+  mkdirSync(path.join(TEMP_WS, 'src/multi'), { recursive: true });
+  writeFileSync(path.join(TEMP_WS, 'src/multi/alpha.rs'), ['pub fn a1() {}', 'pub fn a2() {}', 'pub fn a3() {}'].join('\n') + '\n', 'utf8');
+  writeFileSync(path.join(TEMP_WS, 'src/multi/beta.rs'), ['// just a comment', 'pub fn b1() {}'].join('\n') + '\n', 'utf8');
+  writeFileSync(path.join(TEMP_WS, 'src/multi/gamma.rs'), ['pub fn g1() {}', 'pub fn g2() {}'].join('\n') + '\n', 'utf8');
+
+  // Submitting only 1 of 3 files cannot be accepted
+  const partial = await callAgentTool(
+    'agent__todo_update',
+    { todo_id: multiTodo.id, state: 'completed', file: 'src/multi/alpha.rs' },
+    {
+      sessionId,
+      onGateRequest: (req) => {
+        assert.equal(req.todoContract?.multiChecks?.totalContracts, 3);
+        assert.equal(req.todoContract?.multiChecks?.passedCount, 1);
+        assert.equal(req.todoContract?.multiChecks?.allPassed, false);
+        const bad = decideGate(req.id, 'accept', '');
+        assert.equal(bad.ok, false);
+        assert.equal(bad.status, 400);
+        assert.equal(decideGate(req.id, 'reject', 'Missing beta and gamma').ok, true);
+      },
+    },
+  );
+  assert.equal(partial.ok, false);
+  assert.equal(partial.errorCode, 'todo_contract_rejected');
+  assert.match(partial.text, /\[PASS\].*alpha\.rs/);
+  assert.match(partial.text, /\[FAIL\].*beta\.rs/);
+  assert.match(partial.text, /\[FAIL\].*gamma\.rs/);
+
+  // Submitting all 3 files while beta.rs has only 1 code line still fails Accept
+  const failingLineCount = await callAgentTool(
+    'agent__todo_update',
+    { todo_id: multiTodo.id, state: 'completed', files: ['src/multi/alpha.rs', 'src/multi/beta.rs', 'src/multi/gamma.rs'] },
+    {
+      sessionId,
+      onGateRequest: (req) => {
+        assert.equal(req.todoContract?.submittedFiles?.length, 3);
+        assert.equal(req.todoContract?.multiChecks?.passedCount, 2);
+        assert.equal(req.todoContract?.multiChecks?.allPassed, false);
+        const bad = decideGate(req.id, 'accept', '');
+        assert.equal(bad.ok, false);
+        assert.equal(bad.status, 400);
+        assert.equal(decideGate(req.id, 'reject', 'beta.rs needs more code lines').ok, true);
+      },
+    },
+  );
+  assert.equal(failingLineCount.ok, false);
+
+  // Fix beta.rs so all 3 contracts pass -> Accept completes todo
+  writeFileSync(path.join(TEMP_WS, 'src/multi/beta.rs'), ['pub fn b1() {}', 'pub fn b2() {}'].join('\n') + '\n', 'utf8');
+  const allPass = await callAgentTool(
+    'agent__todo_update',
+    { todo_id: multiTodo.id, state: 'completed', files: ['src/multi/alpha.rs', 'src/multi/beta.rs', 'src/multi/gamma.rs'] },
+    {
+      sessionId,
+      onGateRequest: (req) => {
+        assert.equal(req.todoContract?.multiChecks?.allPassed, true);
+        assert.equal(decideGate(req.id, 'accept', '').ok, true);
+      },
+    },
+  );
+  assert.equal(allPass.ok, true, allPass.text);
+  const doneTodo = getTodoById(sessionId, multiTodo.id)!;
+  assert.equal(doneTodo.state, 'completed');
+  assert.equal(doneTodo.lastSubmission?.files?.length, 3);
+
+  // Inline editing multiple contracts in the gate (updatedContracts) updates todo and accepts
+  const editGateTodo = createTodo(sessionId, {
+    text: 'Editable multi contract',
+    createdBy: 'user',
+    contracts: [
+      { expectedFile: 'src/multi/wrong_a.rs', minLines: 1, maxLines: null },
+      { expectedFile: 'src/multi/wrong_b.rs', minLines: 1, maxLines: null },
+    ],
+  });
+  const inlineEdited = await callAgentTool(
+    'agent__todo_update',
+    { todo_id: editGateTodo.id, state: 'completed', files: ['src/multi/alpha.rs', 'src/multi/beta.rs'] },
+    {
+      sessionId,
+      onGateRequest: (req) => {
+        const ok = decideGate(req.id, 'accept', '', undefined, [
+          { expectedFile: 'src/multi/alpha.rs', minLines: 2, maxLines: 50 },
+          { expectedFile: 'src/multi/beta.rs', minLines: 2, maxLines: 50 },
+        ]);
+        assert.equal(ok.ok, true);
+      },
+    },
+  );
+  assert.equal(inlineEdited.ok, true, inlineEdited.text);
+  assert.deepEqual(
+    getTodoById(sessionId, editGateTodo.id)?.contracts?.map((c) => c.expectedFile),
+    ['src/multi/alpha.rs', 'src/multi/beta.rs'],
+  );
+
+  // Clearing contracts via updateTodo(contracts: null) removes both contracts and legacy contract
+  const clearable = createTodo(sessionId, {
+    text: 'Clear contracts',
+    createdBy: 'user',
+    contracts: [{ expectedFile: 'src/multi/alpha.rs' }, { expectedFile: 'src/multi/beta.rs' }],
+  });
+  const cleared = updateTodo(sessionId, clearable.id, { contracts: null });
+  assert.equal(cleared.contracts, undefined);
+  assert.equal(cleared.contract, undefined);
+});
+
+test('Auto-Decision Bucket: lists all Accept/Decline panels including force_shell_review and enforces per-panel toggles', async () => {
+  const express = (await import('express')).default;
+  const { agentRouter } = await import('../server/agents/routes.js');
+  const { HttpError } = await import('../server/http.js');
+  const { decideGate, requestOperatorGate } = await import('../server/agents/operatorGates.js');
+  const { reviewUserTool } = await import('../server/agents/tools/reviewUser.js');
+  const {
+    getAutoDecisionBucket,
+    resetHarnessSession,
+    setAutoDecisionBucket,
+    setAutoDecisionBucketPanel,
+    setGlobalGateAutoDecision,
+  } = await import('../server/agents/harness-state.js');
+  const {
+    AUTO_DECISION_BUCKET_CATALOG,
+    defaultAutoDecisionBucket,
+  } = await import('../shared/autoDecisionBucket.js');
+
+  const ids = AUTO_DECISION_BUCKET_CATALOG.map((entry) => entry.id);
+  assert.ok(ids.includes('force_shell_review'));
+  assert.ok(ids.includes('todo_scope_add_review'));
+  assert.ok(ids.includes('todo_delivery_review'));
+  assert.ok(ids.includes('todo_contract_review'));
+  assert.ok(ids.includes('review_user'));
+  assert.ok(ids.includes('lockdown_ack'));
+  assert.ok(ids.includes('apology'));
+  assert.ok(ids.includes('seize_choice'));
+
+  const sessionId = 'session-auto-bucket';
+  resetHarnessSession(sessionId);
+  setAutoDecisionBucket(defaultAutoDecisionBucket());
+  setGlobalGateAutoDecision('accept');
+
+  // 1. force_shell_review is enabled by default -> auto-accepts silently after timeout
+  const autoShell = await requestOperatorGate(
+    {
+      sessionId,
+      kind: 'force_shell_review',
+      forceShell: {
+        tool: 'shell_run',
+        command: 'echo ok',
+        cwd: '.',
+        forcedTodos: [{ todoId: 't1', todoText: 'Locked', expectedFile: 'main.rs' }],
+      },
+    },
+    { autoDecisionTimeoutMs: 40 },
+  );
+  assert.equal(autoShell.verdict, 'accept');
+  assert.equal(autoShell.operatorReason, '');
+
+  // 2. Disabling force_shell_review in bucket keeps it manual (no autoDecisionAt) until user decides or re-enables
+  setAutoDecisionBucketPanel('force_shell_review', false);
+  assert.equal(getAutoDecisionBucket().force_shell_review, false);
+  let observedDisabledReq: OperatorGateRequest | null = null;
+  const manualThenDecided = await requestOperatorGate(
+    {
+      sessionId,
+      kind: 'force_shell_review',
+      forceShell: {
+        tool: 'shell_background',
+        command: 'node dev.js',
+        cwd: '.',
+        forcedTodos: [{ todoId: 't1', todoText: 'Locked', expectedFile: 'main.rs' }],
+      },
+    },
+    {
+      autoDecisionTimeoutMs: 30,
+      onGateRequest: (req) => {
+        observedDisabledReq = req;
+        // Wait past 30ms to confirm it does NOT auto-accept while toggled OFF
+        setTimeout(() => {
+          assert.equal(decideGate(req.id, 'reject', 'Manual decline').ok, true);
+        }, 70);
+      },
+    },
+  );
+  assert.equal((observedDisabledReq as OperatorGateRequest | null)?.autoDecision, undefined);
+  assert.equal((observedDisabledReq as OperatorGateRequest | null)?.autoDecisionAt, undefined);
+  assert.equal(manualThenDecided.verdict, 'reject');
+  assert.equal(manualThenDecided.operatorReason, 'Manual decline');
+
+  // 3. Re-enabling force_shell_review while a gate is pending arms the timer live!
+  const liveReEnabled = await requestOperatorGate(
+    {
+      sessionId,
+      kind: 'force_shell_review',
+      forceShell: {
+        tool: 'shell_wait',
+        taskId: 'bg-1',
+        forcedTodos: [{ todoId: 't1', todoText: 'Locked', expectedFile: 'main.rs' }],
+      },
+    },
+    {
+      autoDecisionTimeoutMs: 40,
+      onGateRequest: () => {
+        setTimeout(() => {
+          setAutoDecisionBucketPanel('force_shell_review', true);
+        }, 15);
+      },
+    },
+  );
+  assert.equal(liveReEnabled.verdict, 'accept');
+  assert.equal(liveReEnabled.operatorReason, '');
+
+  // 4. review_user defaults to false, and when enabled in bucket auto-accepts silently
+  assert.equal(getAutoDecisionBucket().review_user, false);
+  setAutoDecisionBucketPanel('review_user', true);
+  const reviewRes = await reviewUserTool(
+    { summary: 'All done' },
+    { sessionId, autoDecisionTimeoutMs: 40 } as Record<string, unknown>,
+  );
+  assert.equal(reviewRes.ok, true, reviewRes.text);
+  assert.match(reviewRes.text, /"status":"accepted"/);
+  assert.doesNotMatch(reviewRes.text, /auto[- ]?accept|1 minute|timeout/i);
+
+  // 5. HTTP GET/POST /api/agent/harness/auto-decision-bucket
+  const app = express();
+  app.use(express.json());
+  app.use('/api/agent', agentRouter());
+  app.use((err: unknown, _req: unknown, res: { status: (code: number) => { json: (body: unknown) => void } }, _next: unknown) => {
+    const status = err instanceof HttpError ? err.status : 500;
+    const message = err instanceof Error ? err.message : 'Server error';
+    res.status(status).json({ error: message });
+  });
+  const server = app.listen(0);
+  const port = (server.address() as { port: number }).port;
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    const getRes = await fetch(`${base}/api/agent/harness/auto-decision-bucket`);
+    assert.equal(getRes.status, 200);
+    const getData = (await getRes.json()) as { entries: Array<{ id: string; enabled: boolean }> };
+    assert.equal(getData.entries.length, AUTO_DECISION_BUCKET_CATALOG.length);
+
+    const postRes = await fetch(`${base}/api/agent/harness/auto-decision-bucket`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ panelId: 'force_shell_review', enabled: false }),
+    });
+    assert.equal(postRes.status, 200);
+    const postData = (await postRes.json()) as { bucket: Record<string, boolean> };
+    assert.equal(postData.bucket.force_shell_review, false);
+
+    const badRes = await fetch(`${base}/api/agent/harness/auto-decision-bucket`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ panelId: 'does_not_exist', enabled: true }),
+    });
+    assert.equal(badRes.status, 400);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    setAutoDecisionBucket(defaultAutoDecisionBucket());
+    setGlobalGateAutoDecision('off');
+    resetHarnessSession(sessionId);
+  }
+});
+
+test('Todo Delivery: incremental 1–50 file batch delivery on Forced and Contracted todos, 50-file cap, tamper detection, and completion gating', async () => {
+  const { callAgentTool } = await import('../server/agents/tools/dispatcher.js');
+  const { addTodoScopeFiles, createTodo, getTodoById, updateTodo } = await import('../server/todos/store.js');
+  const { decideGate } = await import('../server/agents/operatorGates.js');
+  const { addWorkspace, setActiveWorkspace } = await import('../server/agents/workspace.js');
+  const { TODO_DELIVERY_MAX_FILES_PER_CALL } = await import('../shared/todoContract.js');
+
+  assert.equal(TODO_DELIVERY_MAX_FILES_PER_CALL, 50);
+
+  const ws = addWorkspace(TEMP_WS, 'delivery-ws');
+  const sessionId = 'session-todo-delivery';
+  setActiveWorkspace(ws.id, sessionId);
+
+  // 1. Ordinary todo cannot use todo_delivery
+  const ordinary = createTodo(sessionId, { text: 'Plain todo', createdBy: 'user' });
+  const ordinaryRes = await callAgentTool(
+    'agent__todo_delivery',
+    { todo_id: ordinary.id, files: ['any.rs'] },
+    { sessionId },
+  );
+  assert.equal(ordinaryRes.ok, false);
+  assert.equal(ordinaryRes.errorCode, 'todo_delivery_not_required');
+
+  // 2. Force-locked todo with scope files (even WITHOUT explicit contracts) MUST deliver all scope files before completing
+  mkdirSync(path.join(TEMP_WS, 'src/delivery'), { recursive: true });
+  writeFileSync(path.join(TEMP_WS, 'src/delivery/main.rs'), 'pub fn main() {}\n', 'utf8');
+  writeFileSync(path.join(TEMP_WS, 'src/delivery/s1.rs'), 'pub fn s1() {}\n', 'utf8');
+  writeFileSync(path.join(TEMP_WS, 'src/delivery/s2.rs'), 'pub fn s2() {}\n', 'utf8');
+  writeFileSync(path.join(TEMP_WS, 'src/delivery/unlisted.rs'), 'pub fn nope() {}\n', 'utf8');
+
+  const forcedTodo = createTodo(sessionId, {
+    text: 'Forced scope delivery todo',
+    createdBy: 'user',
+    forceLock: { active: true, expectedFile: 'src/delivery/main.rs', scopeFiles: [] },
+  });
+  addTodoScopeFiles(sessionId, forcedTodo.id, ['src/delivery/s1.rs', 'src/delivery/s2.rs']);
+
+  // Attempting to complete forcedTodo without delivering scope files MUST fail
+  const blockedComplete = await callAgentTool(
+    'agent__todo_update',
+    { todo_id: forcedTodo.id, state: 'completed' },
+    { sessionId },
+  );
+  assert.equal(blockedComplete.ok, false);
+  assert.equal(blockedComplete.errorCode, 'todo_delivery_unmet');
+  assert.match(blockedComplete.text, /3 of 3 required file\(s\)/);
+
+  // Delivering an unlisted file fails validation in gate (Accept returns 400!)
+  const badDelivery = await callAgentTool(
+    'agent__todo_delivery',
+    { todo_id: forcedTodo.id, files: ['src/delivery/main.rs', 'src/delivery/unlisted.rs'] },
+    {
+      sessionId,
+      onGateRequest: (req) => {
+        assert.equal(req.kind, 'todo_delivery_review');
+        assert.equal(req.todoDelivery?.batchChecks.passedCount, 1);
+        assert.equal(req.todoDelivery?.batchChecks.totalSubmitted, 2);
+        assert.equal(req.todoDelivery?.batchChecks.allPassed, false);
+        const badAccept = decideGate(req.id, 'accept', '');
+        assert.equal(badAccept.ok, false);
+        assert.equal(badAccept.status, 400);
+        assert.equal(decideGate(req.id, 'reject', 'Remove unlisted file').ok, true);
+      },
+    },
+  );
+  assert.equal(badDelivery.ok, false);
+  assert.equal(badDelivery.errorCode, 'todo_delivery_rejected');
+  assert.match(badDelivery.text, /Remove unlisted file/);
+  assert.equal((getTodoById(sessionId, forcedTodo.id)?.deliveredFiles ?? []).length, 0);
+
+  // Deliver first 2 of 3 files in one batch -> accepted, progress 2/3
+  const batch1 = await callAgentTool(
+    'agent__todo_delivery',
+    { todo_id: forcedTodo.id, files: ['src/delivery/main.rs', 'src/delivery/s1.rs'], note: 'Batch 1' },
+    {
+      sessionId,
+      onGateRequest: (req) => {
+        assert.equal(req.kind, 'todo_delivery_review');
+        assert.equal(req.todoDelivery?.deliveredBefore, 0);
+        assert.equal(req.todoDelivery?.projectedDeliveredAfter, 2);
+        assert.equal(req.todoDelivery?.remainingAfter, 1);
+        assert.equal(req.todoDelivery?.batchChecks.allPassed, true);
+        assert.equal(decideGate(req.id, 'accept', 'Looks good').ok, true);
+      },
+    },
+  );
+  assert.equal(batch1.ok, true, batch1.text);
+  assert.match(batch1.text, /2\/3 required file\(s\) delivered \(1 remaining\)/);
+  assert.equal(getTodoById(sessionId, forcedTodo.id)?.deliveredFiles?.length, 2);
+
+  // Still cannot complete while 1 scope file (s2.rs) remains undelivered
+  const stillBlocked = await callAgentTool(
+    'agent__todo_update',
+    { todo_id: forcedTodo.id, state: 'completed' },
+    { sessionId },
+  );
+  assert.equal(stillBlocked.ok, false);
+  assert.equal(stillBlocked.errorCode, 'todo_delivery_unmet');
+  assert.match(stillBlocked.text, /s2\.rs/);
+
+  // Deliver the 3rd file -> 3/3 delivered
+  const batch2 = await callAgentTool(
+    'agent__todo_delivery',
+    { todo_id: forcedTodo.id, file: 'src/delivery/s2.rs' },
+    {
+      sessionId,
+      onGateRequest: (req) => {
+        assert.equal(req.todoDelivery?.deliveredBefore, 2);
+        assert.equal(req.todoDelivery?.projectedDeliveredAfter, 3);
+        assert.equal(req.todoDelivery?.remainingAfter, 0);
+        assert.equal(decideGate(req.id, 'accept', '').ok, true);
+      },
+    },
+  );
+  assert.equal(batch2.ok, true, batch2.text);
+  assert.match(batch2.text, /All 3 required file\(s\) are now delivered/);
+
+  // Now todo_update completes cleanly and releases the Force lock!
+  const completedForced = await callAgentTool(
+    'agent__todo_update',
+    { todo_id: forcedTodo.id, state: 'completed' },
+    { sessionId },
+  );
+  assert.equal(completedForced.ok, true, completedForced.text);
+  const doneForced = getTodoById(sessionId, forcedTodo.id)!;
+  assert.equal(doneForced.state, 'completed');
+  assert.equal(doneForced.forceLock, undefined);
+  assert.equal(doneForced.deliveredFiles?.length, 3);
+
+  // 3. Large contracted todo (65 files): enforces 50-file per-call cap, delivers in 50 + 15 batches,
+  // detects post-delivery tampering on disk, and completes once restored & verified!
+  mkdirSync(path.join(TEMP_WS, 'src/large_delivery'), { recursive: true });
+  const largeFiles: string[] = [];
+  for (let i = 0; i < 65; i += 1) {
+    const rel = `src/large_delivery/mod_${String(i).padStart(3, '0')}.rs`;
+    largeFiles.push(rel);
+    writeFileSync(
+      path.join(TEMP_WS, rel),
+      `pub fn f_${i}_a() -> u32 { ${i} }\npub fn f_${i}_b() -> u32 { ${i + 1} }\n`,
+      'utf8',
+    );
+  }
+
+  const bigTodo = createTodo(sessionId, {
+    text: 'Port 65 modules',
+    createdBy: 'user',
+    contracts: largeFiles.map((file) => ({ expectedFile: file, minLines: 2, maxLines: 50 })),
+  });
+
+  // Passing 51 files in one call MUST be rejected (max 50 per call)
+  const overCap = await callAgentTool(
+    'agent__todo_delivery',
+    { todo_id: bigTodo.id, files: largeFiles.slice(0, 51) },
+    { sessionId },
+  );
+  assert.equal(overCap.ok, false);
+  assert.match(overCap.text, /50/);
+
+  // Passing 50 in files + 1 distinct in file (= 51 total) also rejected
+  const overCapMerged = await callAgentTool(
+    'agent__todo_delivery',
+    { todo_id: bigTodo.id, files: largeFiles.slice(0, 50), file: largeFiles[50] },
+    { sessionId },
+  );
+  assert.equal(overCapMerged.ok, false);
+  assert.equal(overCapMerged.errorCode, 'todo_delivery_batch_limit');
+
+  // Batch 1: deliver 50 files at once -> accepted!
+  const bigBatch1 = await callAgentTool(
+    'agent__todo_delivery',
+    { todo_id: bigTodo.id, files: largeFiles.slice(0, 50) },
+    {
+      sessionId,
+      onGateRequest: (req) => {
+        assert.equal(req.kind, 'todo_delivery_review');
+        assert.equal(req.todoDelivery?.submittedFiles.length, 50);
+        assert.equal(req.todoDelivery?.batchChecks.passedCount, 50);
+        assert.equal(req.todoDelivery?.projectedDeliveredAfter, 50);
+        assert.equal(req.todoDelivery?.remainingAfter, 15);
+        assert.equal(decideGate(req.id, 'accept', '').ok, true);
+      },
+    },
+  );
+  assert.equal(bigBatch1.ok, true, bigBatch1.text);
+  assert.match(bigBatch1.text, /50\/65 required file\(s\) delivered \(15 remaining\)/);
+
+  // Batch 2: deliver remaining 15 files -> 65/65 delivered!
+  const bigBatch2 = await callAgentTool(
+    'agent__todo_delivery',
+    { todo_id: bigTodo.id, files: largeFiles.slice(50, 65) },
+    {
+      sessionId,
+      onGateRequest: (req) => {
+        assert.equal(req.todoDelivery?.submittedFiles.length, 15);
+        assert.equal(req.todoDelivery?.deliveredBefore, 50);
+        assert.equal(req.todoDelivery?.projectedDeliveredAfter, 65);
+        assert.equal(req.todoDelivery?.remainingAfter, 0);
+        assert.equal(decideGate(req.id, 'accept', '').ok, true);
+      },
+    },
+  );
+  assert.equal(bigBatch2.ok, true, bigBatch2.text);
+  assert.match(bigBatch2.text, /All 65 required file\(s\) are now delivered/);
+
+  // Anti-tamper check: shrink mod_000.rs below minLines (2 -> 1) after delivery -> completion MUST fail!
+  writeFileSync(path.join(TEMP_WS, largeFiles[0]), 'pub fn gutted() {}\n', 'utf8');
+  const tamperedComplete = await callAgentTool(
+    'agent__todo_update',
+    { todo_id: bigTodo.id, state: 'completed' },
+    { sessionId },
+  );
+  assert.equal(tamperedComplete.ok, false);
+  assert.equal(tamperedComplete.errorCode, 'todo_contract_unmet');
+  assert.match(tamperedComplete.text, /mod_000\.rs/);
+
+  // Restore mod_000.rs to 2 code lines and re-deliver -> completion succeeds!
+  writeFileSync(path.join(TEMP_WS, largeFiles[0]), 'pub fn fixed_a() {}\npub fn fixed_b() {}\n', 'utf8');
+  const redeliver = await callAgentTool(
+    'agent__todo_delivery',
+    { todo_id: bigTodo.id, files: [largeFiles[0]] },
+    {
+      sessionId,
+      onGateRequest: (req) => {
+        assert.equal(req.todoDelivery?.batchChecks.allPassed, true);
+        assert.equal(decideGate(req.id, 'accept', '').ok, true);
+      },
+    },
+  );
+  assert.equal(redeliver.ok, true, redeliver.text);
+
+  const bigDone = await callAgentTool(
+    'agent__todo_update',
+    { todo_id: bigTodo.id, state: 'completed' },
+    { sessionId },
+  );
+  assert.equal(bigDone.ok, true, bigDone.text);
+  assert.equal(getTodoById(sessionId, bigTodo.id)?.state, 'completed');
+
+  // Verify user-side revocation via updateTodo(deliveredFiles) works cleanly
+  const revokeTodo = createTodo(sessionId, {
+    text: 'Revoke check',
+    createdBy: 'user',
+    contracts: [{ expectedFile: largeFiles[0], minLines: 1, maxLines: null }],
+  });
+  await callAgentTool(
+    'agent__todo_delivery',
+    { todo_id: revokeTodo.id, file: largeFiles[0] },
+    { sessionId, onGateRequest: (req) => { decideGate(req.id, 'accept', ''); } },
+  );
+  assert.equal(getTodoById(sessionId, revokeTodo.id)?.deliveredFiles?.length, 1);
+  updateTodo(sessionId, revokeTodo.id, { deliveredFiles: null });
+  assert.equal(getTodoById(sessionId, revokeTodo.id)?.deliveredFiles, undefined);
 });

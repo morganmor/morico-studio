@@ -1,0 +1,783 @@
+/* ---------------------------------------------------------------------------
+ * WORKSPACE WALLPAPER — full-bleed harness-stored background with:
+ * 1. Aspect-ratio-safe auto-fit (object-fit: cover, zero stretching)
+ * 2. Invisible conversation hitbox (zero box/border/blur on .thread / .hero-card)
+ * 3. Pre-baked 2-layer GPU opacity crossfade (zero real-time CSS filter: blur)
+ * 4. Minimal VRAM footprint (no will-change: filter/transform on sharp layer)
+ * 5. Fixed, non-editable feathered TopBar mist (mask-image gradient, zero hard line)
+ * ------------------------------------------------------------------------ */
+
+:root,
+.scope-light {
+  --wp-scrim-rgb: 248 248 252;
+}
+
+.dark,
+.scope-dark {
+  --wp-scrim-rgb: 8 8 11;
+}
+
+.mocha,
+.scope-mocha {
+  --wp-scrim-rgb: 18 14 12;
+}
+
+.work-stage-body {
+  position: relative;
+  z-index: 2;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+/* Full-bleed wallpaper canvas spanning the entire workspace (including behind TopBar).
+   Always preserves exact image aspect ratio with uniform cover fit. */
+.ws-wp-bg {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  overflow: hidden;
+  pointer-events: none;
+  background: rgb(var(--c-card));
+}
+
+.ws-wp-img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  min-width: 100%;
+  min-height: 100%;
+  max-width: none;
+  max-height: none;
+  object-fit: cover;
+  object-position: var(--wp-pos-x, 50%) var(--wp-pos-y, 50%);
+  image-orientation: from-image;
+  border-radius: 0;
+  display: block;
+  user-select: none;
+  -webkit-user-drag: none;
+  pointer-events: none;
+}
+
+/* Bottom sharp layer (`display-sharp`): static, zero filter, zero will-change FBO allocation. */
+.ws-wp-img-sharp {
+  z-index: 0;
+}
+
+/* Top pre-baked blur layer (`display-blur`, ~512px): pure GPU opacity crossfade only. */
+.ws-wp-img-blur {
+  z-index: 1;
+  opacity: 0;
+  transition: opacity 540ms cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: opacity;
+}
+
+/* Full-canvas seamless contrast veil animated via pure GPU compositor opacity. */
+.ws-wp-scrim {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  pointer-events: none;
+  background-color: rgb(var(--wp-scrim-rgb));
+  opacity: var(--wp-idle-dim, 0.06);
+  transition: opacity 540ms cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: opacity;
+}
+
+/* Fixed, non-editable feathered light blur mist behind TopBar.
+   No border-bottom, no rectangular cutoff — dissolves organically downward via mask-image. */
+.work.has-wallpaper > .topbar,
+.work.has-wallpaper.scrolled > .topbar {
+  position: relative;
+  z-index: 10;
+  background: transparent;
+  border-bottom-color: transparent;
+  box-shadow: none;
+}
+
+.work.has-wallpaper > .topbar::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 82px;
+  z-index: -1;
+  pointer-events: none;
+  backdrop-filter: blur(10px) saturate(1.12);
+  -webkit-backdrop-filter: blur(10px) saturate(1.12);
+  background: linear-gradient(
+    to bottom,
+    rgb(var(--c-card) / 0.68) 0%,
+    rgb(var(--c-card) / 0.36) 52%,
+    rgb(var(--c-card) / 0) 100%
+  );
+  mask-image: linear-gradient(to bottom, black 25%, transparent 100%);
+  -webkit-mask-image: linear-gradient(to bottom, black 25%, transparent 100%);
+}
+
+.dark .work.has-wallpaper > .topbar::before {
+  background: linear-gradient(
+    to bottom,
+    rgb(var(--c-card) / 0.62) 0%,
+    rgb(var(--c-card) / 0.32) 52%,
+    rgb(var(--c-card) / 0) 100%
+  );
+}
+
+.mocha .work.has-wallpaper > .topbar::before {
+  background: linear-gradient(
+    to bottom,
+    rgb(var(--c-card) / 0.66) 0%,
+    rgb(var(--c-card) / 0.34) 52%,
+    rgb(var(--c-card) / 0) 100%
+  );
+}
+
+.work.has-wallpaper > .topbar .title,
+.work.has-wallpaper > .topbar h1 {
+  text-shadow: 0 1px 8px rgb(var(--wp-scrim-rgb) / 0.55);
+}
+
+.work.has-wallpaper > .topbar .council-switch {
+  color: var(--muted);
+  text-shadow: 0 1px 6px rgb(var(--wp-scrim-rgb) / 0.5);
+}
+
+.work.has-wallpaper > .topbar .crumb {
+  background: rgb(var(--c-field) / 0.78);
+  border-color: rgb(var(--c-ink) / 0.14);
+}
+
+.work.has-wallpaper > .topbar .ib:hover {
+  background: rgb(var(--c-ink) / 0.11);
+}
+
+/* Conversation UI card contrast tokens (used ONLY on individual floating cards,
+   NEVER on the transparent .thread / .hero-card hitbox wrappers). */
+.work.has-wallpaper {
+  --wp-card-alpha: var(--wp-ui-focus-alpha, 0.92);
+  --wp-card-border-alpha: 0.12;
+}
+
+.work.has-wallpaper.wp-dynamic:not(.wp-view-steady) {
+  --wp-card-alpha: calc(var(--wp-ui-focus-alpha, 0.92) * 0.84);
+  --wp-card-border-alpha: 0.09;
+}
+
+/* Click-to-focus conversation hitbox (.thread, .composer-zone, .hero-card):
+   1. Clicking inside the conversation area turns on .wp-focus-active and keeps full-canvas blur
+      even after the cursor moves outside.
+   2. Clicking directly on the open wallpaper outside the conversation clears .wp-focus-active
+      so the full wallpaper displays sharply. */
+.work.has-wallpaper.wp-dynamic:not(.wp-view-steady).wp-focus-active,
+.work.has-wallpaper.wp-dynamic:not(.wp-view-steady):has(.composer.dragging) {
+  --wp-card-alpha: var(--wp-ui-focus-alpha, 0.92);
+  --wp-card-border-alpha: 0.14;
+}
+
+.work.has-wallpaper.wp-dynamic:not(.wp-view-steady).wp-focus-active > .ws-wp-bg > .ws-wp-img-blur,
+.work.has-wallpaper.wp-dynamic:not(.wp-view-steady):has(.composer.dragging) > .ws-wp-bg > .ws-wp-img-blur {
+  opacity: 1;
+}
+
+.work.has-wallpaper.wp-dynamic:not(.wp-view-steady).wp-focus-active > .ws-wp-bg > .ws-wp-scrim,
+.work.has-wallpaper.wp-dynamic:not(.wp-view-steady):has(.composer.dragging) > .ws-wp-bg > .ws-wp-scrim {
+  opacity: var(--wp-focus-dim, 0.44);
+}
+
+/* Non-playground views (History, Dashboard, Gallery, Image Studio, Addons):
+   keep the pre-baked blur layer steadily visible with calm dim for readability. */
+.work.has-wallpaper.wp-view-steady > .ws-wp-bg > .ws-wp-img-blur {
+  opacity: 1;
+}
+
+.work.has-wallpaper.wp-view-steady > .ws-wp-bg > .ws-wp-scrim {
+  opacity: max(var(--wp-focus-dim, 0.44), 0.44);
+}
+
+/* Center conversation column & hero wrapper are strictly INVISIBLE HITBOXES:
+   zero background, zero border, zero shadow, zero backdrop-filter. */
+.chat-scroll > .thread.wp-focus-zone {
+  min-height: 100%;
+}
+
+.work.has-wallpaper .thread,
+.work.has-wallpaper .hero-card {
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+.hero-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: fit-content;
+  max-width: min(560px, 100%);
+  margin: 0 auto;
+}
+
+/* Bare text floating directly over the wallpaper keeps subtle legibility shadow
+   without creating any box container around it. */
+.work.has-wallpaper .thread .md,
+.work.has-wallpaper .thread .msg.u > :first-child,
+.work.has-wallpaper .thread .steer-msg-head,
+.work.has-wallpaper .thread .msg.u > .meta,
+.work.has-wallpaper .hero-card .greet,
+.work.has-wallpaper .hero-card .greet-sub,
+.work.has-wallpaper .cp-marker,
+.work.has-wallpaper .page-head h2,
+.work.has-wallpaper .page-head p,
+.work.has-wallpaper .page > header h2,
+.work.has-wallpaper .page > header p,
+.work.has-wallpaper .page section > h3,
+.work.has-wallpaper .addon-hub-title,
+.work.has-wallpaper .addon-hub-sub,
+.work.has-wallpaper .hg-h,
+.work.has-wallpaper .sess-h > b {
+  text-shadow: 0 1px 10px rgb(var(--wp-scrim-rgb) / 0.65);
+}
+
+/* Individual foreground UI cards float freely over the open wallpaper. */
+.work.has-wallpaper .ub {
+  background: rgb(var(--c-bubble) / var(--wp-card-alpha));
+  border-color: rgb(var(--c-ink) / var(--wp-card-border-alpha));
+  box-shadow: 0 6px 20px -10px rgb(var(--c-shadow) / 0.48);
+  transition:
+    background-color 480ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 480ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.work.has-wallpaper .composer {
+  background: rgb(var(--c-field));
+  box-shadow: 0 10px 30px -12px rgb(var(--c-shadow) / 0.55);
+  transition:
+    background-color 250ms ease,
+    border-color 250ms ease,
+    box-shadow 250ms ease;
+}
+
+.work.has-wallpaper .live-telemetry-bar {
+  background: rgb(var(--c-field));
+  border-color: rgb(var(--c-line));
+}
+
+.work.has-wallpaper .cp-card {
+  background: linear-gradient(
+    180deg,
+    rgb(var(--c-panel) / var(--wp-card-alpha)),
+    rgb(var(--c-field) / var(--wp-card-alpha))
+  );
+  transition:
+    background-color 480ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 0.2s;
+}
+
+.work.has-wallpaper .pill2,
+.work.has-wallpaper .cb {
+  background: rgb(var(--c-field) / var(--wp-card-alpha));
+  transition: background-color 480ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Message action & metrics pill (.m-acts / .m-acts.bar-row) — matches RunPill & telemetry bar */
+.work.has-wallpaper .msg .m-acts {
+  width: fit-content;
+  max-width: 100%;
+  padding: 2px 4px;
+  border-radius: 999px;
+  border: 1px solid rgb(var(--c-line));
+  background: rgb(var(--c-field));
+}
+
+.work.has-wallpaper .msg .m-acts:has(> [data-tip-anchor]) {
+  padding-right: 10px;
+}
+
+.work.has-wallpaper .msg .m-acts .ml-auto {
+  margin-left: 6px;
+}
+
+/* Standalone assistant prose, reasoning, tool & compaction blocks inside .thread */
+.work.has-wallpaper .msg:not(.u) > .ab > .md-body,
+.work.has-wallpaper .msg:not(.u) > .ab > .md-live,
+.work.has-wallpaper .msg:not(.u) > .ab > .w-full > .md-body,
+.work.has-wallpaper .msg:not(.u) > .ab > .w-full > .md-live {
+  width: 100%;
+  padding: 12px 16px;
+  border-radius: 12px;
+  border: 1px solid rgb(var(--c-line));
+  background: rgb(var(--c-field));
+}
+
+.work.has-wallpaper .msg:not(.u) > .ab > .rs-row {
+  padding: 8px 12px;
+  border-radius: 12px;
+  border: 1px solid rgb(var(--c-line));
+  background: rgb(var(--c-field));
+}
+
+.work.has-wallpaper .msg:not(.u) > .ab > .w-full > .w-full:has(> .tc-row) {
+  padding: 4px 12px;
+  border-radius: 12px;
+  border: 1px solid rgb(var(--c-line));
+  background: rgb(var(--c-field));
+}
+
+.work.has-wallpaper .msg:not(.u) > .ab > .w-full > .tc-pill.compact,
+.work.has-wallpaper .msg:not(.u) > .ab > .w-full > .tc-body {
+  width: 100%;
+  padding: 6px 12px;
+  border-radius: 10px;
+  border: 1px solid rgb(var(--c-line));
+  background: rgb(var(--c-field));
+}
+
+.work.has-wallpaper .ufile {
+  background: rgb(var(--c-field));
+  border-color: rgb(var(--c-line));
+}
+
+.work.has-wallpaper .md-body .cb {
+  background: rgb(var(--c-canvas));
+}
+
+.work.has-wallpaper .md-body blockquote,
+.work.has-wallpaper .md blockquote {
+  background: color-mix(in srgb, rgb(var(--c-accent)) 10%, rgb(var(--c-field)));
+}
+
+.work.has-wallpaper .md-body table,
+.work.has-wallpaper .md table {
+  background: rgb(var(--c-field));
+}
+
+/* Composer floating status, mode & keyboard-hint strips directly over wallpaper */
+.work.has-wallpaper .composer-zone > p[role='status'] {
+  width: fit-content;
+  max-width: 100%;
+  padding: 6px 12px;
+  border-radius: 10px;
+  border: 1px solid rgb(var(--c-warn) / 0.42);
+  background: color-mix(in srgb, rgb(var(--c-warn)) 12%, rgb(var(--c-field)));
+}
+
+.work.has-wallpaper .mode-banner {
+  width: fit-content;
+  max-width: 100%;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid rgb(var(--c-line));
+  background: rgb(var(--c-field));
+}
+
+.work.has-wallpaper .composer-hint {
+  width: fit-content;
+  max-width: 100%;
+  margin: 6px auto 0;
+  padding: 4px 12px !important;
+  border-radius: 999px;
+  border: 1px solid rgb(var(--c-line));
+  background: rgb(var(--c-field));
+}
+
+/* Non-playground views (History, Dashboard, Gallery, Image Studio, Addon Hub) */
+.work.has-wallpaper .page > .empty:not(.view),
+.work.has-wallpaper .icard.ghost,
+.work.has-wallpaper .addon-hub-empty {
+  background: rgb(var(--c-field));
+  border-color: rgb(var(--c-line));
+}
+
+.work.has-wallpaper .addon-hub-empty {
+  border-radius: var(--r-lg);
+  border-style: dashed;
+  border-width: 1px;
+}
+
+.work.has-wallpaper .addon-tabs {
+  width: fit-content;
+  max-width: 100%;
+  padding: 3px;
+  border-radius: 999px;
+  border: 1px solid rgb(var(--c-line));
+  background: rgb(var(--c-field));
+}
+
+.work.has-wallpaper .page-head .btn.ghost,
+.work.has-wallpaper .page > header .btn.ghost,
+.work.has-wallpaper .sess-h .btn.ghost,
+.work.has-wallpaper .addon-hub-top .btn.ghost,
+.work.has-wallpaper .msg:not(.u) > .ab > div > div > .btn.ghost,
+.work.has-wallpaper .page > section > .chipset .sc,
+.work.has-wallpaper .page > section > .chipset .pill {
+  background: rgb(var(--c-field));
+  border-color: rgb(var(--c-line));
+}
+
+.work.has-wallpaper .page > section > .chipset .sc[aria-pressed='true'],
+.work.has-wallpaper .page > section > .chipset .pill.on {
+  background: color-mix(in srgb, rgb(var(--c-accent)) 16%, rgb(var(--c-field)));
+  border-color: rgb(var(--c-accent) / 0.55);
+}
+
+/* ---------------------------------------------------------------------------
+ * SETTINGS PANEL — Wallpaper dropzone, live miniature preview, focal grid
+ * ------------------------------------------------------------------------ */
+
+.wp-drop {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 144px;
+  padding: 20px 18px;
+  border-radius: var(--r-lg);
+  border: 1.5px dashed var(--line);
+  background: rgb(var(--c-elev) / 0.35);
+  text-align: center;
+  transition: border-color 0.2s, background-color 0.2s;
+}
+
+.wp-drop:hover,
+.wp-drop.drag {
+  border-color: rgb(var(--c-accent) / 0.7);
+  background: rgb(var(--c-accent) / 0.08);
+}
+
+.wp-drop-ico {
+  width: 38px;
+  height: 38px;
+  border-radius: 12px;
+  display: grid;
+  place-items: center;
+  background: rgb(var(--c-accent) / 0.14);
+  color: rgb(var(--c-accent));
+}
+
+.wp-drop-title {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: rgb(var(--c-ink));
+}
+
+.wp-drop-sub {
+  margin: 0;
+  max-width: 420px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--faint);
+}
+
+.wp-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  border-radius: var(--r-lg);
+  border: 1px solid var(--line);
+  background: rgb(var(--c-elev) / 0.3);
+  padding: 12px;
+}
+
+.wp-card.drag {
+  border-color: rgb(var(--c-accent) / 0.8);
+  background: rgb(var(--c-accent) / 0.08);
+}
+
+/* Live miniature workspace preview inside Settings -> Appearance */
+.wp-preview {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 7.5;
+  border-radius: var(--r-md);
+  overflow: hidden;
+  border: 1px solid var(--line);
+  background: rgb(var(--c-card));
+}
+
+.wp-preview-img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: var(--wp-pos-x, 50%) var(--wp-pos-y, 50%);
+  image-orientation: from-image;
+  display: block;
+  user-select: none;
+  -webkit-user-drag: none;
+  pointer-events: none;
+}
+
+.wp-preview-img-sharp {
+  z-index: 0;
+}
+
+.wp-preview-img-blur {
+  z-index: 1;
+  opacity: 0;
+  transition: opacity 420ms cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: opacity;
+}
+
+.wp-preview.is-off .wp-preview-img-sharp {
+  opacity: 0.25;
+}
+
+.wp-preview.is-off .wp-preview-img-blur {
+  opacity: 0;
+}
+
+.wp-preview-loading {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--faint);
+  background: rgb(var(--c-field));
+}
+
+.wp-preview-scrim {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  pointer-events: none;
+  background-color: rgb(var(--wp-scrim-rgb));
+  opacity: var(--wp-idle-dim, 0.06);
+  transition: opacity 420ms cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: opacity;
+}
+
+/* Clicking the invisible center chat zone crossfades the micro pre-baked blur layer;
+   clicking outside on the wallpaper restores the sharp layer. */
+.wp-preview.wp-dynamic:not(.is-off) {
+  cursor: pointer;
+}
+
+.wp-preview.wp-dynamic:not(.is-off).wp-focus-active .wp-preview-img-blur {
+  opacity: 1;
+}
+
+.wp-preview.wp-dynamic:not(.is-off).wp-focus-active .wp-preview-scrim {
+  opacity: var(--wp-focus-dim, 0.44);
+}
+
+/* Miniature feathered TopBar mist — no hard bottom edge */
+.wp-preview-topbar {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 22px;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 8px;
+  background: transparent;
+}
+
+.wp-preview-topbar::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 36px;
+  z-index: -1;
+  pointer-events: none;
+  backdrop-filter: blur(6px) saturate(1.12);
+  -webkit-backdrop-filter: blur(6px) saturate(1.12);
+  background: linear-gradient(
+    to bottom,
+    rgb(var(--c-card) / 0.65) 0%,
+    rgb(var(--c-card) / 0.3) 55%,
+    rgb(var(--c-card) / 0) 100%
+  );
+  mask-image: linear-gradient(to bottom, black 25%, transparent 100%);
+  -webkit-mask-image: linear-gradient(to bottom, black 25%, transparent 100%);
+}
+
+.wp-preview-bar-pill {
+  display: inline-block;
+  height: 6px;
+  border-radius: 999px;
+  background: rgb(var(--c-ink) / 0.45);
+}
+
+.wp-preview-stage {
+  position: absolute;
+  top: 22px;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 12px 8px;
+}
+
+/* Invisible center hitbox in preview — no dark panel wrapper */
+.wp-preview-chat {
+  width: 56%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 6px;
+  cursor: default;
+  background: transparent;
+}
+
+.wp-preview-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  background: transparent;
+}
+
+.wp-preview-pill {
+  height: 12px;
+  border-radius: 5px;
+  background: rgb(var(--c-panel) / var(--wp-ui-focus-alpha, 0.92));
+  border: 1px solid rgb(var(--c-ink) / 0.12);
+  transition: background-color 420ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.wp-preview-pill.user {
+  align-self: flex-end;
+  width: 34%;
+  border-radius: 6px 6px 2px 6px;
+  background: rgb(var(--c-bubble) / var(--wp-ui-focus-alpha, 0.92));
+}
+
+.wp-preview-composer {
+  height: 20px;
+  border-radius: 8px;
+  padding: 0 7px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  background: rgb(var(--c-panel) / var(--wp-ui-focus-alpha, 0.92));
+  border: 1px solid rgb(var(--c-ink) / 0.14);
+  transition: background-color 420ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.wp-preview-send {
+  width: 14px;
+  height: 10px;
+  border-radius: 4px;
+  background: rgb(var(--c-accent));
+}
+
+.wp-preview-hint {
+  position: absolute;
+  right: 8px;
+  bottom: 7px;
+  z-index: 4;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 500;
+  color: rgb(var(--c-ink));
+  background: rgb(var(--c-pop) / 0.78);
+  border: 1px solid rgb(var(--c-ink) / 0.12);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  pointer-events: none;
+}
+
+.wp-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.wp-meta-info {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.wp-meta-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: rgb(var(--c-ink));
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wp-meta-sub {
+  font-size: 11px;
+  color: var(--faint);
+  font-family: var(--f-mono);
+}
+
+.wp-meta-acts {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.wp-anchor-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 20px);
+  grid-template-rows: repeat(3, 20px);
+  gap: 3px;
+  padding: 4px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: rgb(var(--c-field));
+  flex-shrink: 0;
+}
+
+.wp-anchor-dot {
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+  display: grid;
+  place-items: center;
+  transition: background-color 0.15s;
+}
+
+.wp-anchor-dot::after {
+  content: '';
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background: rgb(var(--c-ink) / 0.3);
+  transition: transform 0.15s, background-color 0.15s;
+}
+
+.wp-anchor-dot:hover {
+  background: rgb(var(--c-ink) / 0.08);
+}
+
+.wp-anchor-dot[aria-checked='true'] {
+  background: rgb(var(--c-accent) / 0.18);
+}
+
+.wp-anchor-dot[aria-checked='true']::after {
+  background: rgb(var(--c-accent));
+  transform: scale(1.35);
+}

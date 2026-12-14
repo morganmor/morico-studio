@@ -33,7 +33,20 @@ class WidgetErrorBoundary extends Component<{ addonId: string; children: React.R
   componentDidCatch(error: Error) { console.error(`[addon:${this.props.addonId}] widget error:`, error); }
   render() {
     if (this.state.error) {
-      return <div style={{ padding: 8, fontSize: 12, color: 'rgb(var(--c-danger))' }}>Widget error: {this.state.error.message}</div>;
+      return (
+        <div
+          className="card"
+          style={{
+            padding: '8px 12px',
+            fontSize: 12,
+            color: 'rgb(var(--c-danger))',
+            borderColor: 'rgb(var(--c-danger) / 0.42)',
+            background: 'color-mix(in srgb, rgb(var(--c-danger)) 10%, rgb(var(--c-field)))',
+          }}
+        >
+          Widget error: {this.state.error.message}
+        </div>
+      );
     }
     return this.props.children;
   }

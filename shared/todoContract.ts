@@ -9,6 +9,12 @@ export interface TodoContract {
 export interface TodoForceLock {
   active: boolean;
   expectedFile: string;
+  /**
+   * Extra workspace files the agent may write/edit while this force lock is active.
+   * Entries can only be added through the user-approved scope gate (agent__todo_scope_add)
+   * and disappear together with the lock itself.
+   */
+  scopeFiles: string[];
 }
 
 export interface TodoContractChecks {
@@ -18,9 +24,76 @@ export interface TodoContractChecks {
   allPassed: boolean;
 }
 
+export interface TodoContractItemEvaluation {
+  contractIndex: number;
+  contract: TodoContract;
+  matchedFile: string | null;
+  actualLines: number | null;
+  missingFile: boolean;
+  checks: TodoContractChecks;
+}
+
+export interface TodoMultiContractChecks {
+  items: TodoContractItemEvaluation[];
+  matchedCount: number;
+  passedCount: number;
+  totalContracts: number;
+  extraSubmittedFiles: string[];
+  allPassed: boolean;
+}
+
+export const TODO_DELIVERY_MAX_FILES_PER_CALL = 50;
+
+export type TodoDeliveryRequirementSource = 'contract' | 'force_lock' | 'force_scope';
+
+export interface TodoDeliveryRequirement extends TodoContract {
+  source: TodoDeliveryRequirementSource;
+  contractIndex?: number;
+}
+
+export interface TodoDeliveredFile {
+  file: string;
+  lineCount: number;
+  lineStats?: CodeLineStats;
+  fileSize?: number;
+  fileMtimeMs?: number;
+  deliveredAt: number;
+  note?: string;
+}
+
+export interface TodoDeliveryBatchItemEvaluation {
+  file: string;
+  actualLines: number;
+  matchedRequirement: TodoDeliveryRequirement | null;
+  alreadyDelivered: boolean;
+  checks: TodoContractChecks;
+}
+
+export interface TodoDeliveryBatchChecks {
+  items: TodoDeliveryBatchItemEvaluation[];
+  matchedCount: number;
+  passedCount: number;
+  totalSubmitted: number;
+  allPassed: boolean;
+}
+
+export interface TodoDeliveryProgress {
+  totalRequired: number;
+  deliveredCount: number;
+  remainingCount: number;
+  allDelivered: boolean;
+  deliveredRequirements: Array<{
+    requirement: TodoDeliveryRequirement;
+    delivered: TodoDeliveredFile;
+  }>;
+  undeliveredRequirements: TodoDeliveryRequirement[];
+  deliveredExpectedFiles: string[];
+}
+
 export interface TodoContractSubmission {
   file: string;
   lineCount: number;
+  files?: Array<{ file: string; lineCount: number }>;
   verdict: 'pending' | 'accepted' | 'rejected';
   reason?: string;
   at: number;
@@ -89,6 +162,237 @@ export function normalizeTodoContract(raw: unknown): TodoContract | null {
   return { expectedFile, minLines, maxLines };
 }
 
+export function normalizeTodoContracts(raw: unknown): TodoContract[] {
+  if (raw === null || raw === undefined) return [];
+  if (!Array.isArray(raw)) {
+    throw new Error('Todo contracts must be an array of contract specifications.');
+  }
+  const out: TodoContract[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i < raw.length; i += 1) {
+    const item = raw[i];
+    let normalized: TodoContract | null;
+    try {
+      normalized = normalizeTodoContract(item);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : 'Invalid contract specification.';
+      throw new Error(`Contract #${i + 1}: ${detail}`);
+    }
+    if (!normalized) {
+      throw new Error(`Contract #${i + 1}: expectedFile must be a non-empty file name or relative path.`);
+    }
+    const key = normalized.expectedFile;
+    if (seen.has(key)) {
+      throw new Error(`Duplicate contract for "${key}".`);
+    }
+    seen.add(key);
+    out.push(normalized);
+  }
+  return out;
+}
+
+export function getTodoContracts(
+  source?: { contract?: TodoContract | null; contracts?: TodoContract[] | null } | null,
+): TodoContract[] {
+  if (Array.isArray(source?.contracts) && source.contracts.length > 0) {
+    return source.contracts;
+  }
+  if (source?.contract) {
+    return [source.contract];
+  }
+  return [];
+}
+
+function collectPathSuffixes(normalizedPath: string): string[] {
+  const suffixes = [normalizedPath];
+  let slash = normalizedPath.indexOf('/');
+  while (slash >= 0) {
+    const tail = normalizedPath.slice(slash + 1);
+    if (tail) suffixes.push(tail);
+    slash = normalizedPath.indexOf('/', slash + 1);
+  }
+  return suffixes;
+}
+
+/**
+ * Returns every required file delivery for a todo, combining explicit contracts
+ * (which carry optional min/max code line bounds) with any active Force Lock
+ * target file and approved scope files. Deduplicates in O(N + M) so todos with
+ * thousands of contracts and scope files evaluate instantaneously.
+ */
+export function getTodoDeliveryRequirements(
+  source?: {
+    contract?: TodoContract | null;
+    contracts?: TodoContract[] | null;
+    forceLock?: TodoForceLock | null;
+  } | null,
+): TodoDeliveryRequirement[] {
+  const requirements: TodoDeliveryRequirement[] = [];
+  const exactPaths = new Set<string>();
+  const pathSuffixes = new Set<string>();
+  const bareBasenames = new Set<string>();
+  const allBasenames = new Set<string>();
+
+  const registerSpec = (spec: string): void => {
+    const norm = normalizeFilePathForMatch(spec);
+    if (!norm) return;
+    const base = extractFileBasename(norm);
+    if (base) allBasenames.add(base);
+    if (norm.includes('/')) {
+      exactPaths.add(norm);
+      for (const suffix of collectPathSuffixes(norm)) {
+        if (suffix.includes('/')) pathSuffixes.add(suffix);
+      }
+    } else {
+      bareBasenames.add(norm);
+    }
+  };
+
+  const isCovered = (spec: string): boolean => {
+    const norm = normalizeFilePathForMatch(spec);
+    if (!norm) return true;
+    const base = extractFileBasename(norm);
+    if (bareBasenames.has(base)) return true;
+    if (!norm.includes('/')) {
+      return allBasenames.has(norm);
+    }
+    if (exactPaths.has(norm) || pathSuffixes.has(norm)) return true;
+    for (const suffix of collectPathSuffixes(norm)) {
+      if (suffix.includes('/') && exactPaths.has(suffix)) return true;
+    }
+    return false;
+  };
+
+  const contracts = getTodoContracts(source);
+  for (let i = 0; i < contracts.length; i += 1) {
+    const contract = contracts[i];
+    requirements.push({
+      expectedFile: contract.expectedFile,
+      minLines: contract.minLines,
+      maxLines: contract.maxLines,
+      source: 'contract',
+      contractIndex: i,
+    });
+    registerSpec(contract.expectedFile);
+  }
+
+  const lock = source?.forceLock;
+  if (lock?.active && lock.expectedFile) {
+    const lockedExpected = normalizeFilePathForMatch(lock.expectedFile);
+    if (lockedExpected && !isCovered(lockedExpected)) {
+      requirements.push({
+        expectedFile: lockedExpected,
+        minLines: null,
+        maxLines: null,
+        source: 'force_lock',
+      });
+      registerSpec(lockedExpected);
+    }
+    for (const rawScope of lock.scopeFiles ?? []) {
+      const normalizedScope = normalizeFilePathForMatch(rawScope);
+      if (!normalizedScope || isCovered(normalizedScope)) continue;
+      requirements.push({
+        expectedFile: normalizedScope,
+        minLines: null,
+        maxLines: null,
+        source: 'force_scope',
+      });
+      registerSpec(normalizedScope);
+    }
+  }
+
+  return requirements;
+}
+
+export function normalizeTodoDeliveredFiles(raw: unknown): TodoDeliveredFile[] {
+  if (raw === null || raw === undefined) return [];
+  if (!Array.isArray(raw)) {
+    throw new Error('Todo deliveredFiles must be an array.');
+  }
+  const byFile = new Map<string, TodoDeliveredFile>();
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      throw new Error('Each delivered file entry must be an object.');
+    }
+    const record = item as Record<string, unknown>;
+    const rawFile = typeof record.file === 'string' ? record.file : '';
+    const file = normalizeFilePathForMatch(rawFile).slice(0, MAX_FILE_SPEC_LEN);
+    if (!file) {
+      throw new Error('Delivered file "file" must be a non-empty path.');
+    }
+    if (file === '.' || file === '..' || file.split('/').includes('..')) {
+      throw new Error('Delivered file "file" cannot contain parent traversal segments ("..").');
+    }
+    const lineCount =
+      typeof record.lineCount === 'number' && Number.isFinite(record.lineCount) && record.lineCount >= 0
+        ? Math.trunc(record.lineCount)
+        : 0;
+    const deliveredAt =
+      typeof record.deliveredAt === 'number' && Number.isFinite(record.deliveredAt)
+        ? record.deliveredAt
+        : Date.now();
+    const entry: TodoDeliveredFile = { file, lineCount, deliveredAt };
+    if (record.lineStats && typeof record.lineStats === 'object' && !Array.isArray(record.lineStats)) {
+      const ls = record.lineStats as Record<string, unknown>;
+      if (
+        typeof ls.codeLines === 'number' &&
+        typeof ls.commentLines === 'number' &&
+        typeof ls.blankLines === 'number' &&
+        typeof ls.totalLines === 'number' &&
+        typeof ls.language === 'string'
+      ) {
+        entry.lineStats = {
+          codeLines: Math.max(0, Math.trunc(ls.codeLines)),
+          commentLines: Math.max(0, Math.trunc(ls.commentLines)),
+          blankLines: Math.max(0, Math.trunc(ls.blankLines)),
+          totalLines: Math.max(0, Math.trunc(ls.totalLines)),
+          language: ls.language.slice(0, 40),
+        };
+      }
+    }
+    if (typeof record.fileSize === 'number' && Number.isFinite(record.fileSize) && record.fileSize >= 0) {
+      entry.fileSize = Math.trunc(record.fileSize);
+    }
+    if (typeof record.fileMtimeMs === 'number' && Number.isFinite(record.fileMtimeMs) && record.fileMtimeMs >= 0) {
+      entry.fileMtimeMs = record.fileMtimeMs;
+    }
+    if (typeof record.note === 'string' && record.note.trim()) {
+      entry.note = record.note.trim().slice(0, 500);
+    }
+    byFile.set(file, entry);
+  }
+  return [...byFile.values()];
+}
+
+/**
+ * Validate + normalize a force-lock scope-file list. Order is preserved, duplicates
+ * removed, entries already covered by the locked file itself are dropped. There is NO
+ * cap on how many scope files a lock may carry — the user decides via the gate.
+ * Throws on invalid input so callers (routes / tools) can surface a precise 400.
+ */
+export function normalizeScopeFileList(raw: unknown, expectedFile: string): string[] {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) {
+    throw new Error('Force lock "scopeFiles" must be an array of file names or relative paths.');
+  }
+  const out: string[] = [];
+  for (const entry of raw) {
+    if (typeof entry !== 'string') {
+      throw new Error('Force lock "scopeFiles" entries must be strings.');
+    }
+    const normalized = normalizeFilePathForMatch(entry).slice(0, MAX_FILE_SPEC_LEN);
+    if (!normalized) {
+      throw new Error('Force lock "scopeFiles" entries cannot be empty.');
+    }
+    if (normalized === '.' || normalized === '..' || normalized.split('/').includes('..')) {
+      throw new Error('Force lock "scopeFiles" entries cannot contain parent traversal segments ("..").');
+    }
+    if (expectedFile && matchesExpectedFile(normalized, expectedFile)) continue;
+    if (!out.includes(normalized)) out.push(normalized);
+  }
+  return out;
+}
+
 export function normalizeTodoForceLock(raw: unknown): TodoForceLock | null {
   if (raw === null || raw === undefined) return null;
   if (typeof raw !== 'object' || Array.isArray(raw)) {
@@ -107,7 +411,8 @@ export function normalizeTodoForceLock(raw: unknown): TodoForceLock | null {
   if (expectedFile === '.' || expectedFile === '..' || expectedFile.split('/').includes('..')) {
     throw new Error('Force lock "expectedFile" cannot contain parent traversal segments ("..").');
   }
-  return { active: true, expectedFile };
+  const scopeFiles = normalizeScopeFileList(input.scopeFiles, expectedFile);
+  return { active: true, expectedFile, scopeFiles };
 }
 
 /**
@@ -398,6 +703,311 @@ export function evaluateTodoContract(
   };
 }
 
+export function evaluateTodoContracts(
+  contracts: TodoContract[],
+  submittedFiles: Array<{ file: string; actualLines: number }>,
+): TodoMultiContractChecks {
+  const used = new Set<number>();
+  const matchedIndices: Array<number | undefined> = new Array(contracts.length).fill(undefined);
+
+  // Build O(M) lookup buckets so matching 1,000+ contracts against 1,000+ files stays sub-millisecond
+  // while preserving exact first-unused matching semantics.
+  const bySuffix = new Map<string, number[]>();
+  const byBasename = new Map<string, number[]>();
+  for (let j = 0; j < submittedFiles.length; j += 1) {
+    const norm = normalizeFilePathForMatch(submittedFiles[j].file);
+    if (!norm) continue;
+    const base = extractFileBasename(norm);
+    if (base) {
+      let list = byBasename.get(base);
+      if (!list) {
+        list = [];
+        byBasename.set(base, list);
+      }
+      list.push(j);
+    }
+    if (norm.includes('/')) {
+      const seenForFile = new Set<string>();
+      for (const suffix of collectPathSuffixes(norm)) {
+        if (!suffix.includes('/') || seenForFile.has(suffix)) continue;
+        seenForFile.add(suffix);
+        let list = bySuffix.get(suffix);
+        if (!list) {
+          list = [];
+          bySuffix.set(suffix, list);
+        }
+        list.push(j);
+      }
+    }
+  }
+
+  for (let i = 0; i < contracts.length; i += 1) {
+    const expected = normalizeFilePathForMatch(contracts[i].expectedFile);
+    if (!expected) continue;
+    const bucket = expected.includes('/') ? bySuffix.get(expected) : byBasename.get(expected);
+    if (!bucket) continue;
+    for (let k = 0; k < bucket.length; k += 1) {
+      const j = bucket[k];
+      if (used.has(j)) continue;
+      used.add(j);
+      matchedIndices[i] = j;
+      break;
+    }
+  }
+
+  let nextFallbackSub = 0;
+  for (let i = 0; i < contracts.length; i += 1) {
+    if (matchedIndices[i] !== undefined) continue;
+    while (nextFallbackSub < submittedFiles.length && used.has(nextFallbackSub)) {
+      nextFallbackSub += 1;
+    }
+    if (nextFallbackSub >= submittedFiles.length) break;
+    used.add(nextFallbackSub);
+    matchedIndices[i] = nextFallbackSub;
+    nextFallbackSub += 1;
+  }
+
+  const items: TodoContractItemEvaluation[] = contracts.map((contract, contractIndex) => {
+    const subIdx = matchedIndices[contractIndex];
+    if (subIdx === undefined) {
+      return {
+        contractIndex,
+        contract,
+        matchedFile: null,
+        actualLines: null,
+        missingFile: true,
+        checks: {
+          fileNameMatches: false,
+          minLinesOk: false,
+          maxLinesOk: false,
+          allPassed: false,
+        },
+      };
+    }
+    const sub = submittedFiles[subIdx];
+    const checks = evaluateTodoContract(contract, sub.file, sub.actualLines);
+    return {
+      contractIndex,
+      contract,
+      matchedFile: sub.file,
+      actualLines: sub.actualLines,
+      missingFile: false,
+      checks,
+    };
+  });
+
+  const extraSubmittedFiles: string[] = [];
+  for (let j = 0; j < submittedFiles.length; j += 1) {
+    if (!used.has(j)) extraSubmittedFiles.push(submittedFiles[j].file);
+  }
+
+  const matchedCount = items.filter((item) => !item.missingFile && item.checks.fileNameMatches).length;
+  const passedCount = items.filter((item) => item.checks.allPassed).length;
+
+  return {
+    items,
+    matchedCount,
+    passedCount,
+    totalContracts: contracts.length,
+    extraSubmittedFiles,
+    allPassed: contracts.length > 0 && passedCount === contracts.length,
+  };
+}
+
+/**
+ * Evaluates cumulative delivery progress of a todo against all its requirements
+ * (explicit contracts + active Force Lock target & approved scope files).
+ * A delivered file only satisfies a requirement when both filename and any line bounds pass.
+ */
+export function evaluateTodoDeliveryProgress(
+  requirements: readonly TodoDeliveryRequirement[],
+  deliveredFiles: readonly TodoDeliveredFile[],
+): TodoDeliveryProgress {
+  if (requirements.length === 0) {
+    return {
+      totalRequired: 0,
+      deliveredCount: 0,
+      remainingCount: 0,
+      allDelivered: true,
+      deliveredRequirements: [],
+      undeliveredRequirements: [],
+      deliveredExpectedFiles: [],
+    };
+  }
+
+  const bySuffix = new Map<string, number[]>();
+  const byBasename = new Map<string, number[]>();
+  for (let j = 0; j < deliveredFiles.length; j += 1) {
+    const norm = normalizeFilePathForMatch(deliveredFiles[j].file);
+    if (!norm) continue;
+    const base = extractFileBasename(norm);
+    if (base) {
+      let list = byBasename.get(base);
+      if (!list) {
+        list = [];
+        byBasename.set(base, list);
+      }
+      list.push(j);
+    }
+    if (norm.includes('/')) {
+      const seenForFile = new Set<string>();
+      for (const suffix of collectPathSuffixes(norm)) {
+        if (!suffix.includes('/') || seenForFile.has(suffix)) continue;
+        seenForFile.add(suffix);
+        let list = bySuffix.get(suffix);
+        if (!list) {
+          list = [];
+          bySuffix.set(suffix, list);
+        }
+        list.push(j);
+      }
+    }
+  }
+
+  const used = new Set<number>();
+  const deliveredRequirements: Array<{ requirement: TodoDeliveryRequirement; delivered: TodoDeliveredFile }> = [];
+  const undeliveredRequirements: TodoDeliveryRequirement[] = [];
+  const deliveredExpectedFiles: string[] = [];
+
+  for (const requirement of requirements) {
+    const expected = normalizeFilePathForMatch(requirement.expectedFile);
+    const bucket = expected
+      ? expected.includes('/')
+        ? bySuffix.get(expected)
+        : byBasename.get(expected)
+      : undefined;
+    let matchedIdx = -1;
+    if (bucket) {
+      for (let k = 0; k < bucket.length; k += 1) {
+        const j = bucket[k];
+        if (used.has(j)) continue;
+        const candidate = deliveredFiles[j];
+        if (evaluateTodoContract(requirement, candidate.file, candidate.lineCount).allPassed) {
+          matchedIdx = j;
+          break;
+        }
+      }
+    }
+    if (matchedIdx >= 0) {
+      used.add(matchedIdx);
+      deliveredRequirements.push({ requirement, delivered: deliveredFiles[matchedIdx] });
+      deliveredExpectedFiles.push(requirement.expectedFile);
+    } else {
+      undeliveredRequirements.push(requirement);
+    }
+  }
+
+  return {
+    totalRequired: requirements.length,
+    deliveredCount: deliveredRequirements.length,
+    remainingCount: undeliveredRequirements.length,
+    allDelivered: undeliveredRequirements.length === 0,
+    deliveredRequirements,
+    undeliveredRequirements,
+    deliveredExpectedFiles,
+  };
+}
+
+/**
+ * Evaluates a batch of 1..50 delivered files submitted via `agent__todo_delivery`.
+ * Every submitted file must match a requirement of the todo (contract or force scope)
+ * and satisfy its pure code line bounds.
+ */
+export function evaluateTodoDeliveryBatch(
+  requirements: readonly TodoDeliveryRequirement[],
+  alreadyDelivered: readonly TodoDeliveredFile[],
+  batchFiles: ReadonlyArray<{ file: string; actualLines: number }>,
+): TodoDeliveryBatchChecks {
+  const priorProgress = evaluateTodoDeliveryProgress(requirements, alreadyDelivered);
+  const priorDeliveredSet = new Set(priorProgress.deliveredExpectedFiles);
+
+  // Index requirements by exact/suffix path (with '/') and by bare basename (without '/').
+  const reqByPath = new Map<string, number[]>();
+  const reqByBasename = new Map<string, number[]>();
+  for (let i = 0; i < requirements.length; i += 1) {
+    const norm = normalizeFilePathForMatch(requirements[i].expectedFile);
+    if (!norm) continue;
+    const map = norm.includes('/') ? reqByPath : reqByBasename;
+    let list = map.get(norm);
+    if (!list) {
+      list = [];
+      map.set(norm, list);
+    }
+    list.push(i);
+  }
+
+  const claimedInBatch = new Set<number>();
+
+  const pickRequirement = (candidatePath: string): TodoDeliveryRequirement | null => {
+    const norm = normalizeFilePathForMatch(candidatePath);
+    if (!norm) return null;
+    const candidateIndices: number[] = [];
+    if (norm.includes('/')) {
+      for (const suffix of collectPathSuffixes(norm)) {
+        if (!suffix.includes('/')) continue;
+        const hits = reqByPath.get(suffix);
+        if (hits) candidateIndices.push(...hits);
+      }
+    }
+    const base = extractFileBasename(norm);
+    const baseHits = base ? reqByBasename.get(base) : undefined;
+    if (baseHits) candidateIndices.push(...baseHits);
+    if (candidateIndices.length === 0) return null;
+
+    // Prefer an unclaimed & undelivered requirement first, then unclaimed already-delivered, then any match.
+    const preferUndelivered = candidateIndices.find(
+      (idx) => !claimedInBatch.has(idx) && !priorDeliveredSet.has(requirements[idx].expectedFile),
+    );
+    if (preferUndelivered !== undefined) {
+      claimedInBatch.add(preferUndelivered);
+      return requirements[preferUndelivered];
+    }
+    const preferUnclaimed = candidateIndices.find((idx) => !claimedInBatch.has(idx));
+    if (preferUnclaimed !== undefined) {
+      claimedInBatch.add(preferUnclaimed);
+      return requirements[preferUnclaimed];
+    }
+    return requirements[candidateIndices[0]];
+  };
+
+  const items: TodoDeliveryBatchItemEvaluation[] = batchFiles.map((sub) => {
+    const matched = pickRequirement(sub.file);
+    if (!matched) {
+      return {
+        file: sub.file,
+        actualLines: sub.actualLines,
+        matchedRequirement: null,
+        alreadyDelivered: false,
+        checks: {
+          fileNameMatches: false,
+          minLinesOk: false,
+          maxLinesOk: false,
+          allPassed: false,
+        },
+      };
+    }
+    const checks = evaluateTodoContract(matched, sub.file, sub.actualLines);
+    return {
+      file: sub.file,
+      actualLines: sub.actualLines,
+      matchedRequirement: matched,
+      alreadyDelivered: priorDeliveredSet.has(matched.expectedFile),
+      checks,
+    };
+  });
+
+  const matchedCount = items.filter((item) => item.matchedRequirement !== null).length;
+  const passedCount = items.filter((item) => item.checks.allPassed).length;
+
+  return {
+    items,
+    matchedCount,
+    passedCount,
+    totalSubmitted: batchFiles.length,
+    allPassed: batchFiles.length > 0 && passedCount === batchFiles.length,
+  };
+}
+
 export function formatContractSpecSummary(contract: TodoContract): string {
   const bounds: string[] = [];
   if (contract.minLines !== null) bounds.push(`min ${contract.minLines} code lines`);
@@ -405,4 +1015,10 @@ export function formatContractSpecSummary(contract: TodoContract): string {
   return bounds.length > 0
     ? `${contract.expectedFile} (${bounds.join(', ')})`
     : contract.expectedFile;
+}
+
+export function formatContractsSpecSummary(contracts: TodoContract[]): string {
+  if (contracts.length === 0) return '';
+  if (contracts.length === 1) return formatContractSpecSummary(contracts[0]);
+  return `${contracts.length} files (${contracts.map(formatContractSpecSummary).join('; ')})`;
 }

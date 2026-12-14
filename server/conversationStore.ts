@@ -17,8 +17,10 @@ import {
   hydrateTurnTextFromSegments,
   probeJsonTailCursorFromDisk,
   replaceLastTurnAtJsonTail,
+  sealTurnAtJsonTail,
   writeCanonicalConversationFile,
   type JsonTailCursor,
+  type TurnTerminalTailMeta,
 } from './jsonTailStore.js';
 import { appDataDir, conversationDir, conversationIndexFile, conversationManifestFile } from './paths.js';
 import {
@@ -1602,6 +1604,9 @@ export function syncStoredConversations(
     tailCursors.delete(id);
     pendingTailAppends.delete(id);
     pendingTailTurnOps.delete(id);
+    for (const key of [...sealedTailTurns]) {
+      if (key.startsWith(`${id}:`)) sealedTailTurns.delete(key);
+    }
     pendingHeaderFlushes.delete(id);
     pendingCompactionFlushes.delete(id);
   }
@@ -1745,6 +1750,24 @@ export function applyTurnPatches(patches: unknown[]): void {
     }
 
     if (index === -1) {
+      // Never append a standalone `kind: 'harness-event'` turn after a live unsealed
+      // assistant tail turn — doing so shifts the disk tail away from the active turn
+      // and breaks O(1) tail-seek segment appends.
+      if (cleanTurn.kind === 'harness-event' && turns.length > 0) {
+        const lastTurn = turns[turns.length - 1] as Record<string, unknown> | undefined;
+        const lastId = typeof lastTurn?.id === 'string' ? lastTurn.id : '';
+        const isLiveAssistantTail =
+          lastTurn &&
+          lastTurn.role === 'assistant' &&
+          lastTurn.kind === undefined &&
+          !lastTurn.finishReason &&
+          !lastTurn.error &&
+          (pendingTailAppends.has(patch.conversationId) ||
+            (lastId !== '' && tailCursors.get(patch.conversationId)?.turnId === lastId));
+        if (isLiveAssistantTail) {
+          continue;
+        }
+      }
       const insertAt = turnInsertIndex(turns, cleanTurn as { createdAt?: unknown; role?: unknown });
       const isAppendingAtTail = insertAt === turns.length;
       turns.splice(insertAt, 0, cleanTurn);
@@ -1757,6 +1780,23 @@ export function applyTurnPatches(patches: unknown[]): void {
         fullFlushIds.add(patch.conversationId);
       }
     } else if (index === turns.length - 1) {
+      const existingTurn = turns[index] as Record<string, unknown> | undefined;
+      const sealKey = `${patch.conversationId}:${patch.turnId}`;
+      if (existingTurn && sealedTailTurns.has(sealKey) && isRedundantPostSealPatch(existingTurn, cleanTurn)) {
+        const mergedTurn: Record<string, unknown> = {
+          ...existingTurn,
+          ...cleanTurn,
+          ...(existingTurn.finishReason && !cleanTurn.finishReason ? { finishReason: existingTurn.finishReason } : {}),
+          ...(existingTurn.error && !cleanTurn.error ? { error: existingTurn.error } : {}),
+          ...(existingTurn.usage && !cleanTurn.usage ? { usage: existingTurn.usage } : {}),
+        };
+        turns[index] = mergedTurn;
+        record.turns = turns;
+        summaryCache.set(patch.conversationId, summarizeConversation(record));
+        scheduleHeaderFlush(patch.conversationId);
+        continue;
+      }
+      sealedTailTurns.delete(sealKey);
       turns[index] = cleanTurn;
       record.turns = turns;
       summaryCache.set(patch.conversationId, summarizeConversation(record));
@@ -1848,6 +1888,62 @@ export function appendStoredTurnSegments(
   scheduleTailAppendFlush();
 }
 
+function isRedundantPostSealPatch(
+  existingTurn: Record<string, unknown>,
+  incomingTurn: Record<string, unknown>,
+): boolean {
+  const exSegs = Array.isArray(existingTurn.segments) ? existingTurn.segments : [];
+  const inSegs = Array.isArray(incomingTurn.segments) ? incomingTurn.segments : [];
+  if (inSegs.length !== exSegs.length) return false;
+  const exContent = typeof existingTurn.content === 'string' ? existingTurn.content : '';
+  const inContent = typeof incomingTurn.content === 'string' ? incomingTurn.content : '';
+  const exReasoning = typeof existingTurn.reasoning === 'string' ? existingTurn.reasoning : '';
+  const inReasoning = typeof incomingTurn.reasoning === 'string' ? incomingTurn.reasoning : '';
+  if (inContent.length > exContent.length || inReasoning.length > exReasoning.length) return false;
+  if (inContent !== exContent && inContent.length + inReasoning.length !== exContent.length + exReasoning.length) {
+    return false;
+  }
+  if (incomingTurn.error && incomingTurn.error !== existingTurn.error) return false;
+  if (incomingTurn.finishReason && incomingTurn.finishReason !== existingTurn.finishReason) return false;
+  return true;
+}
+
+export function sealStoredTurnTail(
+  conversationId: string,
+  turnId: string,
+  remainingSegments: Array<Record<string, unknown>>,
+  terminalMeta: TurnTerminalTailMeta,
+  turnSnapshot: Record<string, unknown>,
+): void {
+  if (!conversationId || !turnId) return;
+  const record = getOrLoadConversation(conversationId);
+  if (!record) return;
+
+  const cleanTurn = { ...turnSnapshot };
+  stripTurnPayloads(cleanTurn);
+  updateTurnInMemory(conversationId, turnId, cleanTurn);
+
+  const cleanedRemaining = remainingSegments.map((seg) => ({ ...seg }));
+  stripTurnPayloads({ segments: cleanedRemaining });
+
+  const queuedSegs = pendingTailAppends.get(conversationId);
+  let mergedRemaining = cleanedRemaining;
+  if (queuedSegs && queuedSegs.turnId === turnId) {
+    mergedRemaining = [...queuedSegs.segments, ...cleanedRemaining];
+    pendingTailAppends.delete(conversationId);
+  }
+
+  const diskTurnFallback: Record<string, unknown> = { ...cleanTurn };
+  if (Array.isArray(diskTurnFallback.segments) && diskTurnFallback.segments.length > 0) {
+    delete diskTurnFallback.content;
+    delete diskTurnFallback.reasoning;
+  }
+
+  sealedTailTurns.add(`${conversationId}:${turnId}`);
+  scheduleTailTurnSeal(conversationId, turnId, mergedRemaining, terminalMeta, diskTurnFallback);
+  scheduleHeaderFlush(conversationId);
+}
+
 export function getTailCursorStats(conversationId: string): {
   hasCursor: boolean;
   arrayCloseOffset: number;
@@ -1908,6 +2004,13 @@ type TailTurnOp =
   | { op: 'append'; turnId: string; turn: Record<string, unknown> }
   | { op: 'replace-tail'; turnId: string; turn: Record<string, unknown> }
   | {
+      op: 'seal-tail';
+      turnId: string;
+      remainingSegments: Array<Record<string, unknown>>;
+      terminalMeta: TurnTerminalTailMeta;
+      fullTurnFallback: Record<string, unknown>;
+    }
+  | {
       op: 'replace-second-last';
       turnId: string;
       turn: Record<string, unknown>;
@@ -1929,6 +2032,7 @@ const pendingTailAppends = new Map<
   { turnId: string; segments: Array<Record<string, unknown>>; snapshot?: Record<string, unknown> }
 >();
 const pendingTailTurnOps = new Map<string, TailTurnOp[]>();
+const sealedTailTurns = new Set<string>();
 const tailStats = new Map<string, { tailAppends: number; fullWrites: number }>();
 let manifestDirty = false;
 let flushScheduled = false;
@@ -2079,6 +2183,35 @@ function scheduleTailTurnReplace(conversationId: string, turnId: string, turn: R
   scheduleTailAppendFlush();
 }
 
+function scheduleTailTurnSeal(
+  conversationId: string,
+  turnId: string,
+  remainingSegments: Array<Record<string, unknown>>,
+  terminalMeta: TurnTerminalTailMeta,
+  fullTurnFallback: Record<string, unknown>,
+): void {
+  if (!turnId) return;
+  const list = pendingTailTurnOps.get(conversationId) ?? [];
+  const last = list[list.length - 1];
+  if (last && last.op === 'seal-tail' && last.turnId === turnId) {
+    last.remainingSegments.push(...remainingSegments);
+    last.terminalMeta = terminalMeta;
+    last.fullTurnFallback = fullTurnFallback;
+  } else if (last && (last.op === 'append' || last.op === 'replace-tail') && last.turnId === turnId) {
+    last.turn = fullTurnFallback;
+  } else {
+    list.push({
+      op: 'seal-tail',
+      turnId,
+      remainingSegments,
+      terminalMeta,
+      fullTurnFallback,
+    });
+  }
+  pendingTailTurnOps.set(conversationId, list);
+  scheduleTailAppendFlush();
+}
+
 function scheduleTailSecondLastReplace(
   conversationId: string,
   turnId: string,
@@ -2179,7 +2312,7 @@ function scheduleTailAppendFlush(): void {
         const pendingOpsForConv = turnOpsEntries.find(([cid]) => cid === id)?.[1];
         if (
           pendingOpsForConv?.some(
-            (op) => (op.op === 'append' || op.op === 'replace-tail') && op.turnId === batch.turnId,
+            (op) => (op.op === 'append' || op.op === 'replace-tail' || op.op === 'seal-tail') && op.turnId === batch.turnId,
           )
         ) {
           continue;
@@ -2237,7 +2370,11 @@ function scheduleTailAppendFlush(): void {
           } else {
             const seedTurn: Record<string, unknown> = batch.snapshot
               ? { ...batch.snapshot, segments: batch.segments }
-              : { id: batch.turnId, role: 'assistant', content: '', createdAt: Date.now(), segments: batch.segments };
+              : { id: batch.turnId, role: 'assistant', createdAt: Date.now(), segments: batch.segments };
+            if (Array.isArray(seedTurn.segments) && seedTurn.segments.length > 0) {
+              delete seedTurn.content;
+              delete seedTurn.reasoning;
+            }
             stripTurnPayloads(seedTurn);
             const suffix = findUnflushedSuffixAfterDiskTail(
               record,
@@ -2246,6 +2383,38 @@ function scheduleTailAppendFlush(): void {
               seedTurn,
             );
             if (!suffix || suffix.length === 0) {
+              // Self-heal if a trailing `kind: 'harness-event'` turn was previously written
+              // after this live assistant turn on disk: replace from the previous turn's offset
+              // so the active assistant turn returns to the tail without a full-file rewrite.
+              if (
+                probe.turn &&
+                probe.turn.kind === 'harness-event' &&
+                probe.previousTurnId === batch.turnId &&
+                probe.previousTurnStartOffset >= 10
+              ) {
+                const turnsArr = Array.isArray(record.turns)
+                  ? (record.turns as Array<Record<string, unknown>>)
+                  : [];
+                const cleanedTurns = turnsArr.filter(
+                  (t) => !(t && t.kind === 'harness-event' && t.id === probe.turnId),
+                );
+                record.turns = cleanedTurns;
+                const healTurn: Record<string, unknown> = batch.snapshot
+                  ? { ...batch.snapshot }
+                  : { ...seedTurn };
+                stripTurnPayloads(healTurn);
+                const repRes = await replaceLastTurnAtJsonTail(
+                  filePath,
+                  id,
+                  probe.previousTurnStartOffset,
+                  healTurn,
+                );
+                if (repRes.ok) {
+                  setCursorAfterTurnWrite(id, filePath, batch.turnId, repRes.cursor, repRes.lastTurnStartOffset);
+                  bumpTailStat(id, 'tailAppends');
+                  continue;
+                }
+              }
               reportPersistenceError(
                 'segment-tail-order',
                 id,
@@ -2419,6 +2588,120 @@ function scheduleTailAppendFlush(): void {
           }
 
           const existingCursor = tailCursors.get(id);
+
+          if (item.op === 'seal-tail') {
+            if (
+              existingCursor &&
+              existingCursor.turnId === item.turnId &&
+              existingCursor.arrayCloseOffset >= 0
+            ) {
+              const res = await sealTurnAtJsonTail(
+                existingCursor,
+                item.remainingSegments,
+                item.terminalMeta,
+              );
+              if (res.ok) {
+                tailCursors.set(id, res.cursor);
+                cacheBytes.set(id, estimateFileBytes(folder));
+                bumpTailStat(id, 'tailAppends');
+                continue;
+              }
+            }
+
+            const probe = await probeJsonTailCursorFromDisk(filePath, id);
+            if (!probe.ok) {
+              reportPersistenceError('seal-tail-probe', id, new Error(probe.reason));
+              continue;
+            }
+
+            if (probe.turnId === item.turnId) {
+              if (probe.cursor && probe.cursor.arrayCloseOffset >= 0) {
+                const res = await sealTurnAtJsonTail(
+                  probe.cursor,
+                  item.remainingSegments,
+                  item.terminalMeta,
+                );
+                if (res.ok) {
+                  tailCursors.set(id, res.cursor);
+                  cacheBytes.set(id, estimateFileBytes(folder));
+                  bumpTailStat(id, 'tailAppends');
+                  continue;
+                }
+              }
+              if (probe.lastTurnStartOffset >= 10) {
+                const targetOffset =
+                  probe.previousTurnId === item.turnId && probe.previousTurnStartOffset >= 10
+                    ? probe.previousTurnStartOffset
+                    : probe.lastTurnStartOffset;
+                const res = await replaceLastTurnAtJsonTail(filePath, id, targetOffset, item.fullTurnFallback);
+                if (!res.ok) {
+                  reportPersistenceError('seal-tail-replace-fallback', id, new Error(res.reason));
+                  continue;
+                }
+                setCursorAfterTurnWrite(id, filePath, item.turnId, res.cursor, res.lastTurnStartOffset);
+                cacheBytes.set(id, estimateFileBytes(folder));
+                bumpTailStat(id, 'tailAppends');
+                continue;
+              }
+            }
+
+            if (probe.previousTurnId === item.turnId && probe.previousTurnStartOffset >= 10 && probe.turn) {
+              const res = await replaceLastTurnAtJsonTail(
+                filePath,
+                id,
+                probe.previousTurnStartOffset,
+                item.fullTurnFallback,
+                [probe.turn],
+              );
+              if (!res.ok) {
+                reportPersistenceError('seal-tail-with-successor', id, new Error(res.reason));
+                continue;
+              }
+              setCursorAfterTurnWrite(
+                id,
+                filePath,
+                String(probe.turnId),
+                res.cursor,
+                res.lastTurnStartOffset,
+              );
+              cacheBytes.set(id, estimateFileBytes(folder));
+              bumpTailStat(id, 'tailAppends');
+              continue;
+            }
+
+            const suffix = findUnflushedSuffixAfterDiskTail(
+              record,
+              probe.emptyTurns ? null : probe.turnId,
+              item.turnId,
+              item.fullTurnFallback,
+            );
+            if (suffix && suffix.length > 0) {
+              for (const stepTurn of suffix) {
+                const appendRes = await appendTurnToJsonTail(filePath, id, stepTurn);
+                if (!appendRes.ok) {
+                  reportPersistenceError('seal-tail-initial-append', id, new Error(appendRes.reason));
+                  break;
+                }
+                setCursorAfterTurnWrite(
+                  id,
+                  filePath,
+                  String(stepTurn.id),
+                  appendRes.cursor,
+                  appendRes.lastTurnStartOffset,
+                );
+                cacheBytes.set(id, estimateFileBytes(folder));
+                bumpTailStat(id, 'tailAppends');
+              }
+              continue;
+            }
+
+            reportPersistenceError(
+              'seal-tail-order-mismatch',
+              id,
+              new Error(`Cannot tail-seal turn "${item.turnId}" when disk tail is "${probe.turnId}".`),
+            );
+            continue;
+          }
 
           if (item.op === 'append') {
             // Guard against duplicate append when cursor or disk ALREADY has `item.turnId` at the tail.
@@ -2607,6 +2890,9 @@ function scheduleFlush(changed: Set<string>, removedFolders: string[]): void {
     tailCursors.delete(id);
     pendingTailAppends.delete(id);
     pendingTailTurnOps.delete(id);
+    for (const key of [...sealedTailTurns]) {
+      if (key.startsWith(`${id}:`)) sealedTailTurns.delete(key);
+    }
     ensureFolderForId(id);
   }
   for (const folder of removedFolders) {

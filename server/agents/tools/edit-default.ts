@@ -112,7 +112,7 @@ export async function editDefaultTool(args: Record<string, unknown>, ctx: AgentT
     }
   }
 
-  // BUG (lineHint ditolak lebih awal diperbaiki): disambiguasi target DIJALANKAN
+  // Target disambiguation runs before line-hint validation.
   let targetLinesToVerify: number[] = [];
   let selectedOccurrenceLine: number | null = null;
 

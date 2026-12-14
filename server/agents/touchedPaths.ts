@@ -50,6 +50,7 @@ export function touchedPaths(tool: string, args: Record<string, unknown>): Touch
     case 'overwrite':
     case 'read_file':
     case 'delete':
+    case 'read_full':
     case 'read_all':
     case 'list':
     case 'read_symbol':

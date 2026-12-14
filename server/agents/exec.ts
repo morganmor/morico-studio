@@ -159,7 +159,7 @@ export function runShellCommand(
       stderr: `Blocked: ${blocked}`,
       timedOut: false,
       durationMs: 0,
-      output: `[BLOCKED — self-destruction guard]\n${blocked}\n\nThe harness server itself is a Node process. This command would kill it.\nTo stop a specific background task, use agent__task_stop with its task ID instead.`,
+      output: `[BLOCKED — self-destruction guard]\n${blocked}\n\nThe harness server itself is a Node process. This command would kill it.\nTo stop a background shell, ask the user — the Processes panel is the kill switch.`,
     });
   }
   const { sandbox } = options;

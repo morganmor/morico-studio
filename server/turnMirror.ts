@@ -2,8 +2,8 @@
 import type { StreamEvent } from './contracts.js';
 import {
   appendStoredTurnSegments,
-  applyTurnPatches,
   getStoredConversation,
+  sealStoredTurnTail,
   setStoredLiveContext,
   updateTurnInMemory,
 } from './conversationStore.js';
@@ -80,6 +80,7 @@ export type MirrorSegment =
       summary?: string;
       ok?: boolean;
       diff?: string;
+      diffstat?: { added: number; removed: number };
       toolImages?: Array<{ mime: string; dataUrl?: string; dataRef?: { hash: string; mime: string; byteSize: number } }>;
       
       visual?: {
@@ -92,7 +93,16 @@ export type MirrorSegment =
         variants?: Array<{ id: string; html?: string; htmlRef?: { hash: string; byteSize: number }; title: string; height: number }>;
       };
     }
-  | { type: 'steer'; id: string; text: string };
+  | { type: 'steer'; id: string; text: string }
+  | {
+      type: 'harness_event';
+      id: string;
+      addonId: string;
+      level: 'info' | 'warn' | 'block';
+      text: string;
+      at: number;
+      configMeta?: import('./contracts.js').HarnessConfigEventMetaDTO;
+    };
 
 export function createMirrorTurn(options: {
   id: string;
@@ -168,6 +178,7 @@ export function applyMirrorEvent(
         segment.summary = typeof event.summary === 'string' ? event.summary : '';
         segment.ok = event.ok !== false;
         if (event.diff) segment.diff = event.diff;
+        if (event.diffstat) segment.diffstat = event.diffstat;
         if (event.images) segment.toolImages = event.images;
         if (event.visual) segment.visual = event.visual;
         break;
@@ -178,6 +189,19 @@ export function applyMirrorEvent(
       if (event.text) {
         state.steers.push({ id: event.id ?? `steer_${state.steers.length}`, text: event.text });
         state.segments.push({ type: 'steer', id: event.id ?? `steer_${state.steers.length}`, text: event.text });
+      }
+      break;
+    case 'harness_event':
+      if (event.id && !state.segments.some((seg) => seg.type === 'harness_event' && seg.id === event.id)) {
+        state.segments.push({
+          type: 'harness_event',
+          id: event.id,
+          addonId: event.addonId ?? 'addon',
+          level: (event.level ?? 'info') as 'info' | 'warn' | 'block',
+          text: event.text ?? '',
+          at: event.at ?? Date.now(),
+          ...(event.configMeta ? { configMeta: event.configMeta } : {}),
+        });
       }
       break;
     case 'harness_injection':
@@ -285,12 +309,11 @@ function storeTurnIsTerminal(conversationId: string, turnId: string): boolean {
   const record = getStoredConversation(conversationId);
   const turns = Array.isArray(record?.turns) ? record!.turns : [];
   const turn = turns.find(
-    (entry): entry is { id: string; usage?: unknown; finishReason?: unknown; error?: unknown } =>
+    (entry): entry is { id: string; finishReason?: unknown; error?: unknown } =>
       typeof entry === 'object' && entry !== null && (entry as { id?: unknown }).id === turnId,
   );
   if (!turn) return false;
   return (
-    turn.usage !== undefined && turn.usage !== null ||
     turn.finishReason !== undefined ||
     (typeof turn.error === 'string' && turn.error.length > 0)
   );
@@ -370,6 +393,9 @@ export function startTurnMirror(options: {
       ...serializeMirrorTurn(state),
       segments: state.segments.slice(0, end).map((seg) => ({ ...seg })),
     };
+    delete sealedSnapshot.content;
+    delete sealedSnapshot.reasoning;
+    delete sealedSnapshot.steers;
     appendStoredTurnSegments(options.conversationId, options.turnId, batch, sealedSnapshot);
     flushedSegmentCount = end;
     diskBatchDue = false;
@@ -383,16 +409,18 @@ export function startTurnMirror(options: {
     if (storeTurnIsTerminal(options.conversationId, options.turnId)) return;
     const remaining = state.segments.slice(flushedSegmentCount).map((seg) => ({ ...seg }));
     const finalTurn = serializeMirrorTurn(state);
-    if (remaining.length > 0 && flushedSegmentCount > 0) {
-      appendStoredTurnSegments(options.conversationId, options.turnId, remaining, finalTurn);
-    }
-    applyTurnPatches([
+    sealStoredTurnTail(
+      options.conversationId,
+      options.turnId,
+      remaining,
       {
-        conversationId: options.conversationId,
-        turnId: options.turnId,
-        turn: finalTurn,
+        ...(state.steers.length > 0 ? { steers: state.steers.map((steer) => ({ ...steer })) } : {}),
+        ...(state.usage ? { usage: state.usage } : {}),
+        ...(state.error ? { error: state.error } : {}),
+        ...(state.finishReason ? { finishReason: state.finishReason } : {}),
       },
-    ]);
+      finalTurn,
+    );
     flushedSegmentCount = state.segments.length;
     diskBatchDue = false;
     lastDiskFlushAt = Date.now();
@@ -431,13 +459,18 @@ export function startTurnMirror(options: {
         event.type === 'tool_result' ||
         event.type === 'steer' ||
         event.type === 'harness_injection' ||
+        event.type === 'usage' ||
         now - lastMemorySyncAt >= MEMORY_MIRROR_MS
       ) {
         syncMemory();
       }
 
       const pendingCompleted = sealedPrefixEnd() - flushedSegmentCount;
-      if (now - lastDiskFlushAt >= interval || pendingCompleted >= DISK_BATCH_SEGMENT_THRESHOLD) {
+      if (
+        event.type === 'usage' ||
+        now - lastDiskFlushAt >= interval ||
+        pendingCompleted >= DISK_BATCH_SEGMENT_THRESHOLD
+      ) {
         diskBatchDue = true;
       }
       if (diskBatchDue && inFlightToolKeys.size === 0) {

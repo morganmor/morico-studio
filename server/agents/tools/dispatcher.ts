@@ -3,14 +3,17 @@ import type { HarnessToolResult, AgentToolContext } from './shared.js';
 import { runPipeline, type PipelineCall } from '../pipeline.js';
 import { getAddonToolHandler } from '../../addons/registry.js';
 import {
+  checkLiveEnforcementToolAccess,
+  enforcementBlockedMessage,
   isSessionReadOnly,
+  isToolBlockedByLiveProbation,
   isToolDisabledForSession,
   toolDisabledBlockedMessage,
 } from '../harness-state.js';
 
 import { listTool } from './list.js';
 import { grepTool } from './grep.js';
-import { readAllTool, readFileTool } from './read.js';
+import { readAllTool, readFileTool, readFullTool } from './read.js';
 import { editDefaultTool } from './edit-default.js';
 import { multiEditTool } from './multi-edit.js';
 import { editLinesTool } from './edit-lines.js';
@@ -20,11 +23,11 @@ import { writeTool } from './write.js';
 import { overwriteTool } from './overwrite.js';
 import { renameTool, moveTool, copyTool, deleteTool } from './transfer.js';
 import { goalCreateTool, goalUpdateTool, goalListTool } from './goals.js';
-import { todoCreateTool, todoUpdateTool, todoListTool, todoDeleteTool } from './todos.js';
+import { todoCreateTool, todoUpdateTool, todoListTool, todoDeleteTool, todoScopeAddTool, todoDeliveryTool } from './todos.js';
 import { enterPlanModeTool, exitPlanModeTool, planStatusTool } from './plan.js';
 import { fetchTool, downloadTool } from './net.js';
 import { vaultListTool, vaultRestoreTool, vaultDiffTool } from './vault.js';
-import { runTool, gitTool } from './terminal.js';
+import { shellRunTool, shellBackgroundTool, shellWaitTool } from './shell.js';
 import { askUserTool } from './ask.js';
 import { reviewUserTool } from './reviewUser.js';
 import { addonManageTool } from './addonManage.js';
@@ -35,10 +38,7 @@ import { batchReadTool } from './batch-read.js';
 import { checkpointTool, undoTool, checkpointListTool } from './checkpoint.js';
 import { applyPatchTool } from './patch.js';
 import { globTool } from './glob.js';
-import { typecheckTool } from './typecheck.js';
-import { testRunTool } from './test-run.js';
 import { spatialTool } from './spatial.js';
-import { taskStartTool, taskOutputTool, taskStopTool } from './bg-task.js';
 import { treeOutlineTool, treeRefreshTool } from './tree.js';
 import { renderVisualTool } from './visual.js';
 import { browserOpenTool, browserReadTool, browserScreenshotTool, browserWaitTool, browserEvalTool, browserUrlTool, browserClickTool, browserTypeTool, browserCursorMoveTool, browserScrollTool, browserHandoverTool, browserReleaseTool, browserTabsTool, browserSwitchTabTool, browserCloseTabTool, browserClearDataTool, browserDragTool, browserMouseDownTool, browserMouseUpTool, browserHoverTool, browserPressTool, browserBackTool, browserForwardTool, browserReloadTool, browserInspectTool, browserSemanticTool, browserFormTool, browserReadArticleTool, browserWatchTool, browserWatchResultTool, browserMetadataTool, browserSavePageTool, browserSaveImagesTool, browserUploadTool, browserDownloadTool, browserTableTool, browserPdfTool, browserCrawlTool, browserBlockRequestsTool, browserUnblockRequestsTool, browserAuditLogTool, browserRequestApprovalTool, browserPlanTool, browserDebugTool, browserInstallScriptTool, browserListScriptsTool, browserRemoveScriptTool, browserBaselineTool, browserVisualDiffTool, browserMergeTabsTool, browserFanOutTool, browserMarkTool, browserMarksTool, browserRecordTool, browserReplayTool, browserTouchTapTool, browserDialogTool, browserAnnotationsTool } from './browser.js';
@@ -63,6 +63,7 @@ export async function callAgentTool(
   if (
     isSessionReadOnly(ctx.sessionId) &&
     name !== 'read_file' &&
+    name !== 'read_full' &&
     name !== 'harness_choice' &&
     name !== 'harness_lockdown'
   ) {
@@ -72,7 +73,7 @@ export async function callAgentTool(
       errorCode: 'read_only_mode',
       text:
         `READ-ONLY MODE ACTIVE — ${wireName} was immediately blocked by live user control. ` +
-        'All tools except agent__read_file have been revoked on the server. Nothing was written, edited, deleted, or executed.',
+        'Only agent__read_file and agent__read_full remain available; every other tool is revoked on the server. Nothing was written, edited, deleted, or executed.',
     };
   }
   if (isToolDisabledForSession(ctx.sessionId, wireName)) {
@@ -81,6 +82,32 @@ export async function callAgentTool(
       isError: true,
       errorCode: 'tool_disabled',
       text: toolDisabledBlockedMessage(wireName),
+    };
+  }
+  if (isToolBlockedByLiveProbation(ctx.sessionId, wireName)) {
+    return {
+      ok: false,
+      isError: true,
+      errorCode: 'probation_blocked',
+      text: 'You are prohibited and blocked by user',
+    };
+  }
+  const liveEnforcementAccess = checkLiveEnforcementToolAccess(
+    ctx.sessionId,
+    wireName,
+    ctx.enforcementLevel,
+    ctx.enforcementReason,
+  );
+  if (liveEnforcementAccess.blocked && liveEnforcementAccess.level >= 2) {
+    return {
+      ok: false,
+      isError: true,
+      errorCode: 'enforcement_blocked',
+      text: enforcementBlockedMessage(
+        wireName,
+        liveEnforcementAccess.level as 2 | 3 | 4 | 5,
+        liveEnforcementAccess.reason,
+      ),
     };
   }
   if (ctx.webAccess === false && isWebTool(wireName)) {
@@ -123,6 +150,8 @@ export async function callAgentTool(
         return await listTool(callArgs, callCtx);
       case 'grep':
         return await grepTool(callArgs, callCtx);
+      case 'read_full':
+        return await readFullTool(callArgs, callCtx);
       case 'read_all':
         return await readAllTool(callArgs, callCtx);
       case 'read_file':
@@ -159,6 +188,10 @@ export async function callAgentTool(
         return await todoCreateTool(callArgs, callCtx);
       case 'todo_update':
         return await todoUpdateTool(callArgs, callCtx);
+      case 'todo_scope_add':
+        return await todoScopeAddTool(callArgs, callCtx);
+      case 'todo_delivery':
+        return await todoDeliveryTool(callArgs, callCtx);
       case 'todo_list':
         return await todoListTool(callArgs, callCtx);
       case 'todo_delete':
@@ -179,10 +212,12 @@ export async function callAgentTool(
         return await vaultDiffTool(callArgs, callCtx);
       case 'vault_restore':
         return await vaultRestoreTool(callArgs, callCtx);
-      case 'run':
-        return await runTool(callArgs, callCtx);
-      case 'git':
-        return await gitTool(callArgs, callCtx);
+      case 'shell_run':
+        return await shellRunTool(callArgs, callCtx);
+      case 'shell_background':
+        return await shellBackgroundTool(callArgs, callCtx);
+      case 'shell_wait':
+        return await shellWaitTool(callArgs, callCtx);
       case 'vision':
         return await visionTool(callArgs, callCtx);
       case 'vision_status':
@@ -205,18 +240,8 @@ export async function callAgentTool(
         return await applyPatchTool(callArgs, callCtx);
       case 'glob':
         return await globTool(callArgs, callCtx);
-      case 'typecheck':
-        return await typecheckTool(callArgs, callCtx);
-      case 'test_run':
-        return await testRunTool(callArgs, callCtx);
       case 'spatial':
         return await spatialTool(callArgs, callCtx);
-      case 'task_start':
-        return await taskStartTool(callArgs, callCtx);
-      case 'task_output':
-        return await taskOutputTool(callArgs, callCtx);
-      case 'task_stop':
-        return await taskStopTool(callArgs, callCtx);
       case 'tree_outline':
         return treeOutlineTool(callArgs, callCtx);
       case 'tree_refresh':
@@ -381,16 +406,15 @@ export async function callAgentTool(
           ok: false,
           isError: true,
           text:
-            `Unknown agent tool "${call.wireName}". Available: agent__list, agent__grep, agent__read_file, agent__read_all, agent__edit_file, agent__write, agent__multi_edit, agent__edit_lines, agent__edit_between, agent__insert_at_line, ` +
+            `Unknown agent tool "${call.wireName}". Available: agent__list, agent__grep, agent__read_file, agent__read_full, agent__read_all, agent__edit_file, agent__write, agent__multi_edit, agent__edit_lines, agent__edit_between, agent__insert_at_line, ` +
             'agent__rename, agent__move, agent__copy, agent__delete, agent__goal_create, agent__goal_update, agent__goal_list, ' +
-            'agent__todo_create, agent__todo_update, agent__todo_list, agent__todo_delete, ' +
+            'agent__todo_create, agent__todo_update, agent__todo_scope_add, agent__todo_delivery, agent__todo_list, agent__todo_delete, ' +
             'agent__enter_plan_mode, agent__exit_plan_mode, agent__plan_status, ' +
-            'agent__fetch, agent__download, agent__vault_list, agent__vault_restore, agent__run, agent__git, ' +
+            'agent__fetch, agent__download, agent__vault_list, agent__vault_restore, agent__shell_run, agent__shell_background, agent__shell_wait, ' +
             'agent__vision, agent__vision_status, ' +
             'agent__search, agent__batch_read, agent__checkpoint, agent__undo, ' +
             'agent__checkpoint_list, agent__apply_patch, agent__glob, ' +
-            'agent__typecheck, agent__test_run, agent__spatial, agent__task_start, agent__task_output, agent__task_stop, ' +
-            'agent__ask_user, agent__review_user, agent__tree_outline, agent__tree_refresh, agent__render_visual, agent__exec, ' +
+            'agent__spatial, agent__ask_user, agent__review_user, agent__tree_outline, agent__tree_refresh, agent__render_visual, agent__exec, ' +
             'agent__browser_open, agent__browser_read, agent__browser_screenshot, agent__browser_snapshot, agent__screenshot, agent__browser_wait, agent__browser_eval, agent__browser_url, ' +
             'agent__browser_click, agent__browser_type, agent__browser_cursor_move, agent__browser_scroll, ' +
             'agent__browser_handover, agent__browser_release, agent__browser_tabs, agent__browser_switch_tab, agent__browser_close_tab, agent__browser_clear_data, '

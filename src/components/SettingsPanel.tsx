@@ -69,7 +69,11 @@ import {
   pixelsValid,
 } from '../lib/imageOutput';
 import { storage, uid } from '../lib/storage';
-import { applyConversationEnforcement, applyConversationProbation } from '../hooks/useChatController';
+import {
+  applyConversationEnforcement,
+  applyConversationProbation,
+  toggleConversationProbation,
+} from '../hooks/useChatController';
 import { DEFAULT_SETTINGS, useEffectiveSettings, useStore } from '../store/useStore';
 import type { ChatSettings, ImageSizeMode, SavedPrompt, ThinkingLevel, TrustTier } from '../types';
 import { EffortSlider } from './EffortSlider';
@@ -1142,7 +1146,7 @@ function ModelPicker({
                       cursor: 'pointer',
                     }}
                   >
-                    <span style={{ flex: 1, minWidth: 0, fontFamily: 'var(--f-mono)', fontSize: 13, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', color: active ? 'rgb(var(--c-accent))' : 'rgb(var(--c-ink))' }} title={row.modelId}>
+                    <span style={{ flex: 1, minWidth: 0, fontSize: 13, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', color: active ? 'rgb(var(--c-accent))' : 'rgb(var(--c-ink))' }} title={row.modelId}>
                       {pre ? <span style={{ color: 'var(--faint)' }}>{pre}</span> : null}
                       {name}
                     </span>
@@ -1385,7 +1389,13 @@ function ProbationSection({
         </button>
         <Toggle
           checked={enabled}
-          onChange={(value) => updateSettings({ probation: { enabled: value } })}
+          onChange={(value) => {
+            if (conversationId) {
+              toggleConversationProbation(conversationId, value);
+            } else {
+              updateSettings({ probation: { enabled: value } });
+            }
+          }}
           label="Probation"
           hideLabel
         />
@@ -1479,12 +1489,15 @@ function MuteOutputSection({
   const handleToggle = (next: boolean): void => {
     if (busy) return;
     const targetId = conversationId;
-    updateSettings({ muteOutput: next });
-    if (!targetId) return;
+    if (!targetId) {
+      updateSettings({ muteOutput: next });
+      return;
+    }
+    useStore.getState().updateSettings({ muteOutput: next }, targetId, { skipServerConfigSync: true });
     setBusy(true);
     void setHarnessMuteOutputApi(targetId, next)
       .catch((error: unknown) => {
-        useStore.getState().updateSettings({ muteOutput: !next }, targetId);
+        useStore.getState().updateSettings({ muteOutput: !next }, targetId, { skipServerConfigSync: true });
         showNotice('settings.muteOutputFailed', undefined, {
           detail: error instanceof Error ? error.message : String(error),
         });
@@ -2086,7 +2099,7 @@ function ContextSection({
           value={settings.maxContextTokens}
           placeholder={
             capability?.context
-              ? `${capability.context.toLocaleString('id-ID')} — ${CONTEXT_SOURCE_COPY[capability.sources.context]}`
+              ? `${capability.context.toLocaleString()} — ${CONTEXT_SOURCE_COPY[capability.sources.context]}`
               : 'model default'
           }
           onCommit={(next) => updateSettings({ maxContextTokens: next })}

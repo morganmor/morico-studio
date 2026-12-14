@@ -7,7 +7,7 @@ import { runShellCommand } from '../exec.js';
 import { functionMetrics } from '../ts-ast.js';
 import { defineTool } from './registry.js';
 import { touchedFiles } from '../diagnostics-ledger.js';
-import { approveCommand } from './terminal.js';
+import { approveCommand } from './shell.js';
 
 interface Issue {
   category: string;

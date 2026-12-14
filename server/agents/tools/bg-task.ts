@@ -1,19 +1,19 @@
 
 import type { ChildProcess } from 'node:child_process';
-import { statSync } from 'node:fs';
-import type { HarnessToolResult, AgentToolContext } from './shared.js';
-import { str, num, truncateOutput, resolveWithPermission } from './shared.js';
+import type { AgentToolContext } from './shared.js';
 import { runShellCommand, spawnBackgroundShell, type RunOutcome } from '../exec.js';
 import type { SandboxOptions } from '../sandbox.js';
 import { killProcessTree } from '../processTree.js';
 import { auditToolCall } from '../audit.js';
 import { beginTerminalTreeFreeze, endTerminalTreeFreeze } from '../treeIndex.js';
-import { isSneakyWebCommand, sneakyWebRefusal, commandTouchesWebScripts, approveCommand } from './terminal.js';
 
 /**
- * `background` = a long-lived `task_start` shell; `run` = the foreground `run`
- * tool. Both live in the same registry so the PROCESSES panel and the server
- * shutdown hook can see (and kill) everything this process spawned.
+ * Shared process registry. `background` = a `shell_background` shell;
+ * `run` = the blocking `shell_run` tool. Both live here so the PROCESSES
+ * panel and the server shutdown hook can see (and kill) everything this
+ * process spawned. There are NO agent-side task_* tools anymore — starting
+ * happens only through shell_run / shell_background, stopping is user-only
+ * (Processes panel) plus the shutdown sweep.
  */
 export type TrackedProcessKind = 'run' | 'background';
 
@@ -37,7 +37,6 @@ interface BgTask {
 }
 
 const tasks = new Map<string, BgTask>();
-const MAX_TASKS = 10;
 const MAX_TASK_OUTPUT = 48_000;
 
 const EXITED_TTL_MS = 30 * 60 * 1000;
@@ -109,6 +108,7 @@ export function startTrackedTask(options: {
   sessionId: string;
   signal?: AbortSignal;
 }): TrackedTaskStart {
+  pruneExited();
   const taskId = `task-${++taskCounter}`;
   const child = spawnBackgroundShell(options.command, { cwd: options.cwd });
 
@@ -160,9 +160,10 @@ interface RunTracker {
 }
 
 /**
- * Register one `run` tool invocation in the same registry as background tasks,
- * so it shows up in the PROCESSES panel (and in the shutdown sweep) while it
- * is alive, and disappears from the running list as soon as it exits.
+ * Register one blocking `shell_run` invocation in the same registry as
+ * background shells, so it shows up in the PROCESSES panel (and in the
+ * shutdown sweep) while it is alive, and disappears from the running list
+ * as soon as it exits.
  */
 function trackRunProcess(options: {
   command: string;
@@ -210,8 +211,8 @@ function trackRunProcess(options: {
 }
 
 /**
- * Foreground `run` execution with registry tracking. `runTool` and the tests
- * both go through here, so what the panel sees is what actually runs.
+ * Blocking `shell_run` execution with registry tracking. The shell tool and
+ * the tests both go through here, so what the panel sees is what actually runs.
  */
 export async function runTrackedCommand(
   commandLine: string,
@@ -244,10 +245,56 @@ export async function runTrackedCommand(
   }
 }
 
+/** Read-only view handed to `shell_wait` — observe without the ability to kill. */
+export interface TrackedTaskView {
+  id: string;
+  exited: boolean;
+  exitCode: number | null;
+  endedBy?: string;
+  startedAt: number;
+  pid: number | null;
+  owns(sessionId: string | undefined): boolean;
+  tailOutput(): string;
+}
+
+export function getTrackedTask(taskId: string): TrackedTaskView | null {
+  const task = tasks.get(taskId);
+  if (!task) return null;
+  return {
+    id: task.id,
+    exited: task.exited,
+    exitCode: task.exitCode,
+    ...(task.endedBy ? { endedBy: task.endedBy } : {}),
+    startedAt: task.startedAt,
+    pid: task.child.pid ?? null,
+    owns: (sessionId) => ownsTask(task, sessionId),
+    tailOutput: () => task.output,
+  };
+}
+
+export function countRunningTrackedTasks(): number {
+  return [...tasks.values()].filter((task) => !task.exited).length;
+}
+
+export function runningTrackedTaskIds(): string {
+  return runningIds();
+}
+
+export function latestOwnRunningTaskId(sessionId: string | undefined): string | null {
+  pruneExited();
+  let best: BgTask | null = null;
+  for (const task of tasks.values()) {
+    if (task.exited) continue;
+    if (!ownsTask(task, sessionId)) continue;
+    if (!best || task.startedAt > best.startedAt) best = task;
+  }
+  return best?.id ?? null;
+}
+
 /**
- * Kill every tracked process tree (both `run` and `background`) and wait for
- * it to be gone. Called from the server's SIGINT/SIGTERM handler so a restart
- * never leaves a node/vite process holding port 8787.
+ * Kill every tracked process tree (both blocking shells and background
+ * shells) and wait for it to be gone. Called from the server's SIGINT/SIGTERM
+ * handler so a restart never leaves a node/vite process holding port 8787.
  */
 export async function stopAllTrackedProcesses(reason = 'stopped with the server shutdown'): Promise<number> {
   const active = [...tasks.values()].filter((task) => !task.exited);
@@ -267,137 +314,6 @@ export function killTrackedProcessesSync(): void {
       // already gone
     }
   }
-}
-
-export async function taskStartTool(args: Record<string, unknown>, ctx: AgentToolContext): Promise<HarnessToolResult> {
-  const mode = ctx.terminalMode ?? 'auto';
-  if (mode === 'off') {
-    return {
-      ok: false,
-      isError: true,
-      text:
-        'Terminal execution is turned OFF in the harness settings. Ask the user to enable it ' +
-        '(Tools → Terminal: Ask or Auto) if starting background tasks is needed.',
-    };
-  }
-
-  const rawCommand = str(args, 'command').trim();
-  if (!rawCommand) return { ok: false, isError: true, text: 'task_start needs a "command" line.' };
-
-  if (ctx.webAccess === false && isSneakyWebCommand(rawCommand)) {
-    return { ok: false, isError: true, errorCode: 'web_access_off', text: sneakyWebRefusal(rawCommand) };
-  }
-
-  pruneExited();
-  const runningCount = [...tasks.values()].filter((task) => !task.exited).length;
-  if (runningCount >= MAX_TASKS) {
-    return { ok: false, isError: true, text: `Task limit reached (${MAX_TASKS} running). Stop an existing task first with agent__task_stop.` };
-  }
-
-  const cwdRaw = str(args, 'cwd').trim() || '.';
-  const resolved = await resolveWithPermission('task_start', cwdRaw, ctx);
-  if (!statSync(resolved.absolute).isDirectory()) {
-    return { ok: false, isError: true, text: `cwd "${resolved.relative}" is not a directory.` };
-  }
-
-  if (ctx.webAccess === false && (await commandTouchesWebScripts(rawCommand, resolved.absolute))) {
-    return { ok: false, isError: true, errorCode: 'web_access_off', text: sneakyWebRefusal(rawCommand) };
-  }
-
-  const approved = await approveCommand('task_start', rawCommand, resolved.absolute, false, ctx);
-  if (!approved) {
-    return {
-      ok: false,
-      isError: true,
-      errorCode: 'approval_denied',
-      text: `The user did not approve starting background task "${rawCommand}".`,
-    };
-  }
-
-  const { taskId, pid } = startTrackedTask({
-    command: rawCommand,
-    cwd: resolved.absolute,
-    cwdLabel: resolved.relative,
-    sessionId: ctx.sessionId ?? 'default',
-  });
-
-  auditToolCall({
-    session: ctx.sessionId ?? 'default',
-    tool: 'task_start',
-    ok: true,
-    durationMs: 0,
-    args: `${rawCommand} · pid=${pid ?? 'unknown'}`,
-  });
-
-  return {
-    ok: true,
-    isError: false,
-    text:
-      `Background task started: ${taskId}\n` +
-      `  command: ${rawCommand}\n` +
-      `  cwd: ${resolved.relative}\n` +
-      `  pid: ${pid ?? 'unknown'}\n\n` +
-      `Poll output with agent__task_output { taskId: "${taskId}" }.\n` +
-      `Stop with agent__task_stop { taskId: "${taskId}" }.`,
-  };
-}
-
-export async function taskOutputTool(args: Record<string, unknown>, ctx: AgentToolContext): Promise<HarnessToolResult> {
-  const taskId = str(args, 'taskId').trim();
-  if (!taskId) return { ok: false, isError: true, text: 'task_output needs a "taskId".' };
-
-  const task = tasks.get(taskId);
-  if (!task) {
-    return { ok: false, isError: true, text: `No background task with id "${taskId}". Running tasks: ${runningIds()}.` };
-  }
-  if (!ownsTask(task, ctx.sessionId)) {
-    return { ok: false, isError: true, text: `Task "${taskId}" belongs to another session — it is not yours to read.` };
-  }
-
-  const waitMs = Math.min(Math.max(num(args, 'waitMs') ?? 0, 0), 30_000);
-  if (waitMs > 0 && !task.exited) {
-    await new Promise((resolve) => setTimeout(resolve, waitMs));
-  }
-
-  const elapsed = Math.round((Date.now() - task.startedAt) / 100) / 10;
-  const status = task.exited ? `exited (code ${task.exitCode ?? 'null'}${task.endedBy ? ` · ${task.endedBy}` : ''})` : 'running';
-  const header = `${taskId} — ${status} — ${elapsed}s elapsed — pid ${task.child.pid ?? 'n/a'}`;
-
-  return {
-    ok: true,
-    isError: false,
-    text: truncateOutput(`${header}\n${task.output || '(no output yet)'}`),
-  };
-}
-
-export async function taskStopTool(args: Record<string, unknown>, ctx: AgentToolContext): Promise<HarnessToolResult> {
-  const taskId = str(args, 'taskId').trim();
-  if (!taskId) return { ok: false, isError: true, text: 'task_stop needs a "taskId".' };
-
-  const task = tasks.get(taskId);
-  if (!task) {
-    return { ok: false, isError: true, text: `No background task with id "${taskId}". Running tasks: ${runningIds()}.` };
-  }
-  if (!ownsTask(task, ctx.sessionId)) {
-    return { ok: false, isError: true, text: `Task "${taskId}" belongs to another session — it is not yours to stop.` };
-  }
-
-  await terminateTask(task, 'stopped by agent (task_stop)');
-
-  auditToolCall({
-    session: ctx.sessionId ?? 'default',
-    tool: 'task_stop',
-    ok: true,
-    durationMs: 0,
-    args: `${taskId} · ${task.command}`,
-  });
-
-  const elapsed = Math.round((Date.now() - task.startedAt) / 100) / 10;
-  return {
-    ok: true,
-    isError: false,
-    text: `Stopped ${taskId} (${task.command}, ran for ${elapsed}s).`,
-  };
 }
 
 
@@ -431,7 +347,7 @@ export interface ListBgTasksOptions {
 }
 
 export function listBgTasks(
-  sessionId?: string,
+  sessionId: string | undefined,
   options: ListBgTasksOptions = {},
 ): BgTaskDto[] {
   pruneExited();
@@ -465,6 +381,7 @@ export function listBgTasks(
 export async function stopBgTaskAsUser(
   taskId: string,
   sessionId?: string,
+  _ctx?: AgentToolContext,
 ): Promise<{ ok: boolean; error?: string }> {
   const task = tasks.get(taskId);
   if (!task) return { ok: false, error: `No background task with id "${taskId}".` };
@@ -474,7 +391,7 @@ export async function stopBgTaskAsUser(
     await terminateTask(task, 'stopped via process panel');
     auditToolCall({
       session: sessionId ?? 'default',
-      tool: 'task_stop_panel',
+      tool: 'shell_stop_panel',
       ok: true,
       durationMs: 0,
       args: `${taskId} · ${task.command}`,

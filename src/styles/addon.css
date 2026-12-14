@@ -1,13 +1,11 @@
 /* ============================================================================
-   ADDON.CSS — CSS milik ADDON (RSAT + COUNCIL), dipisahkan dari CSS harness.
-   Dipisah 2026-10 dari src/styles/index.css supaya css addon dan css harness
-   tidak tercampur dalam satu file (aturan: AGENTS.md "CSS: satu file = satu
-   pemilik"). Pemilik = addon; pemakai = DOM .rsat / .council (AddonViewHost).
-   Batas pemilikan — JANGAN dicampur lagi:
-   · Milik addon (file ini): token --c-rsat-* + --c-council-* (light/dark/mocha)
-     + blok .rsat + blok .council.
-   · Milik harness (tetap di index.css): .council-switch* (TopBar switcher),
-     .tb-addon-ic (ikon tombol TopBar), .addon-* kit host, token --c-notify-*.
+   ADDON.CSS — Addon-owned styles (RSAT + COUNCIL), separated from harness CSS.
+   Ownership boundaries — keep strictly separated:
+   · Addon-owned (this file): --c-rsat-* + --c-council-* tokens
+     (light/dark/mocha) + .rsat and .council blocks.
+   · Harness-owned (kept in modular host stylesheets): .council-switch*
+     (TopBar switcher), .tb-addon-ic (TopBar button icon), .addon-* host kit,
+     and --c-notify-* tokens.
    ========================================================================= */
 :root,.scope-light{
   --c-rsat-bronze:176 108 54;--c-rsat-silver:120 128 142;--c-rsat-gold:190 138 12;--c-rsat-diamond:10 150 170;
@@ -56,10 +54,8 @@
 }
 
 
---dn2).
-   Netralisasi gaya global host (.app/.work/.topbar/.crumb/.btn) wajib agar
-   tak bocor ke pixel style.
-   ========================================================================= */
+/* Neutralize global host styles (.app/.work/.topbar/.crumb/.btn) so they never
+   leak into pixel-art addon surfaces. */
 .rsat{
   --o3:0 -3px 0 0 rgb(var(--c-rsat-edge)),0 3px 0 0 rgb(var(--c-rsat-edge)),-3px 0 0 0 rgb(var(--c-rsat-edge)),3px 0 0 0 rgb(var(--c-rsat-edge));
   --o2:0 -2px 0 0 rgb(var(--c-rsat-edge)),0 2px 0 0 rgb(var(--c-rsat-edge)),-2px 0 0 0 rgb(var(--c-rsat-edge)),2px 0 0 0 rgb(var(--c-rsat-edge));
@@ -158,7 +154,7 @@
 .council .brief{
   width:100%;min-height:86px;resize:vertical;padding:10px 12px;border-radius:var(--r-md);
   border:1px solid var(--line);background:rgb(var(--c-field));color:rgb(var(--c-ink));
-  font:13px/1.5 var(--f-sans);outline:0}
+  font:13px/1.5 var(--f);outline:0}
 .council .brief:focus{border-color:rgb(var(--c-accent)/.6)}
 .council .members{display:flex;flex-direction:column;gap:8px}
 .council .member{display:flex;align-items:center;gap:10px;padding:10px 12px;border-radius:var(--r-md);

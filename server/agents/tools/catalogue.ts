@@ -79,6 +79,18 @@ export function listAgentToolDefs(): AgentToolDef[] {
       },
     },
     {
+      wireName: 'agent__read_full',
+      description:
+        'Read an ENTIRE file in one shot, whatever its size: no line cap, no window, no paging, no truncation and no unchanged-file stub — the whole text is returned and lands in your context. Use it when you need the complete file in front of you (whole-file rewrites, deep audits, verifying a full source). The result carries a complete read receipt (lines 1–N) plus the sha256 to pass as expected_read_hash, so it also unlocks edits across the whole file. Refuses directories and binary files only.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'File path (workspace-relative or addons-src/...).' },
+        },
+        required: ['path'],
+      },
+    },
+    {
       wireName: 'agent__edit_file',
       description: 'DEFAULT single-region edit: replace exact unique old_string (copied from receipted read output) with new_string; supports replace_all, line_hint (disambiguate multi-match), dry_run (preview; pass pre-edit hash as expected_read_hash on apply), expected_read_hash (blocks if file changed), preserve_eol (default true), verify_syntax (default true, rolls back broken .json/.js/.ts), word_level diff.',
       inputSchema: {
@@ -320,6 +332,7 @@ export function listAgentToolDefs(): AgentToolDef[] {
           priority: { type: 'string', enum: ['low', 'medium', 'high'], description: 'New priority.' },
           notes: { type: 'string', description: 'Notes (empty string clears).' },
           file: { type: 'string', description: 'Optional workspace file path produced for this todo.' },
+          files: { type: 'array', items: { type: 'string' }, description: 'Optional workspace file paths produced for this todo (when multiple files were delivered).' },
         },
       },
     },
@@ -335,6 +348,42 @@ export function listAgentToolDefs(): AgentToolDef[] {
       inputSchema: {
         type: 'object',
         properties: { todoId: { type: 'string', description: 'Todo id.' } },
+        required: ['todoId'],
+      },
+    },
+    {
+      wireName: 'agent__todo_scope_add',
+      description:
+        "ONLY for a todo the user has Force-locked: request extra scope files that the todo needs, so its force-lock write allowance covers those files too. Pass ANY number of files in one call via \"files\" (array, uncapped) or a single \"file\" — one Accept/Decline popup covers the whole batch. Added scope files must also be delivered to the todo via agent__todo_delivery before completing the todo. Cannot remove scope, change the locked file, or edit the todo. Pass a short reason describing why the todo needs them.",
+      inputSchema: {
+        type: 'object',
+        properties: {
+          todoId: { type: 'string', description: 'Todo id (from todo_list).' },
+          files: { type: 'array', items: { type: 'string' }, description: 'Workspace-relative paths (or file names) to add to the force-lock scope — any number, no cap.' },
+          file: { type: 'string', description: 'Single-file shorthand; merged into the batch.' },
+          reason: { type: 'string', description: 'Short justification shown to the user in the Accept/Decline popup.' },
+        },
+        required: ['todoId'],
+      },
+    },
+    {
+      wireName: 'agent__todo_delivery',
+      description:
+        'Deliver completed workspace files (1 to 50 files per call) to an open todo (for Force-locked todos or todos requiring file delivery). Pass "files" (array of 1–50 paths) or a single "file" shorthand. Every delivered file must exist on disk and match the todo\'s requirements; one Accept/Decline review covers the batch. Accepted files are saved onto the todo as delivered progress so large multi-file todos can be delivered in batches of up to 50 before completing the todo via agent__todo_update.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          todoId: { type: 'string', description: 'Todo id (from todo_list).' },
+          files: {
+            type: 'array',
+            minItems: 1,
+            maxItems: 50,
+            items: { type: 'string' },
+            description: 'Workspace-relative paths of completed files to deliver (1 to 50 files per call).',
+          },
+          file: { type: 'string', description: 'Single-file shorthand; merged into the batch (max 50 total).' },
+          note: { type: 'string', description: 'Optional short summary of this delivery batch shown to the user.' },
+        },
         required: ['todoId'],
       },
     },
@@ -431,8 +480,9 @@ export function listAgentToolDefs(): AgentToolDef[] {
       },
     },
     {
-      wireName: 'agent__run',
-      description: 'Run a blocking shell command in the workspace for quick commands (self-destruction commands blocked; use agent__task_start for dev servers/long builds and agent__task_stop to stop them).',
+      wireName: 'agent__shell_run',
+      description:
+        'Run a BLOCKING shell command (cmd/bash/powershell) and stay quiet until it exits — pipes, redirects and chaining allowed; self-destruction commands are blocked. Use agent__shell_background for dev servers or long builds.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -444,16 +494,28 @@ export function listAgentToolDefs(): AgentToolDef[] {
       },
     },
     {
-      wireName: 'agent__git',
-      description: 'Run a git sub-command (clone/push always ask first).',
+      wireName: 'agent__shell_background',
+      description:
+        'Fire a shell command into the BACKGROUND and return its task id immediately — keep working freely (other tools, edits, reads) while it runs; observe it anytime with agent__shell_wait. The USER stops it from the Processes panel.',
       inputSchema: {
         type: 'object',
         properties: {
-          subcommand: { type: 'string', description: 'The sub-command.' },
-          args: { type: 'array', items: { type: 'string' }, description: 'Arguments.' },
+          command: { type: 'string', description: 'Command line.' },
           cwd: { type: 'string', description: 'Working dir.' },
         },
-        required: ['subcommand'],
+        required: ['command'],
+      },
+    },
+    {
+      wireName: 'agent__shell_wait',
+      description:
+        'Wait for a background shell (by task_id, default = your latest running shell) to exit or until timeout_ms, then return its status and output buffer. Read-only — it never kills anything.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          taskId: { type: 'string', description: 'Task id from agent__shell_background (optional — defaults to your latest running shell).' },
+          timeoutMs: { type: 'number', description: 'Max wait before returning current status (default 30000, max 120000).' },
+        },
       },
     },
     {
@@ -596,17 +658,6 @@ export function listAgentToolDefs(): AgentToolDef[] {
       },
     },
     {
-      wireName: 'agent__typecheck',
-      description: 'Run pnpm typecheck (or custom command) with parsed, grouped errors (run ONLY when explicitly requested by the user).',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          command: { type: 'string', description: 'Override (default "pnpm typecheck").' },
-          cwd: { type: 'string', description: 'Working dir.' },
-        },
-      },
-    },
-    {
       wireName: 'agent__screenshot',
       description:
         'Standalone headless screenshot of ANY http/https page (localhost or web) — INDEPENDENT of the Web Access toggle and of the built-in browser. Returns an inline JPEG + a text report: final URL/title/viewport, FCP/TTFB/LCP, and a numbered interactive-element map (n, role, text, box, selector hint) usable for click targeting and by text-only models. Ephemeral: no profile, no cookies, writes nothing to disk.',
@@ -639,53 +690,6 @@ export function listAgentToolDefs(): AgentToolDef[] {
           url: { type: 'string', description: 'runtime: dev server url; mockup: image url.' },
           dataUrl: { type: 'string', description: 'mockup: data: URL.' },
         },
-      },
-    },
-    {
-      wireName: 'agent__test_run',
-      description: 'Run existing project tests (auto-detects vitest/jest/pytest/cargo/go, default node --test) with parsed per-file results (run ONLY when explicitly requested by the user; never author manual self-test scripts).',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          files: { type: 'array', items: { type: 'string' }, description: 'Test files (overrides pattern).' },
-          pattern: { type: 'string', description: 'Discovery glob (default "**/*.test.ts").' },
-          cwd: { type: 'string', description: 'Working dir.' },
-          timeoutSec: { type: 'number', description: 'Per-file timeout (default 120, max 600).' },
-          runner: { type: 'string', enum: ['node', 'vitest', 'jest', 'pytest', 'cargo', 'go'], description: 'Force a runner (default: auto-detect).' },
-        },
-      },
-    },
-    {
-      wireName: 'agent__task_start',
-      description: 'Start a non-blocking background process (dev servers, long builds), returns task_id (48 KB rolling buffer, max 10 in-memory tasks).',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          command: { type: 'string', description: 'Command line.' },
-          cwd: { type: 'string', description: 'Working dir.' },
-        },
-        required: ['command'],
-      },
-    },
-    {
-      wireName: 'agent__task_output',
-      description: 'Read a background task output buffer and status (running/exited); optional wait_ms (max 30000).',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          taskId: { type: 'string', description: 'Task id.' },
-          waitMs: { type: 'number', description: 'Wait before reading (max 30000).' },
-        },
-        required: ['taskId'],
-      },
-    },
-    {
-      wireName: 'agent__task_stop',
-      description: 'Kill and remove a background task by task_id.',
-      inputSchema: {
-        type: 'object',
-        properties: { taskId: { type: 'string', description: 'Task id.' } },
-        required: ['taskId'],
       },
     },
     {

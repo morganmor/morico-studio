@@ -1,7 +1,15 @@
 import { randomUUID } from 'node:crypto';
 
-import { listGoals } from '../../goals/store.js';
-import { listTodos } from '../../todos/store.js';
+import type { GateAutoDecisionMode } from '../../contracts.js';
+import { listGoals, renderGoalsForContext } from '../../goals/store.js';
+import { listTodos, renderTodosForContext } from '../../todos/store.js';
+import {
+  getSessionGateAutoDecision,
+  isAutoDecisionPanelEnabled,
+  onAutoDecisionBucketChange,
+  onSessionGateAutoDecisionChange,
+} from '../harness-state.js';
+import { GATE_AUTO_DECISION_TIMEOUT_MS } from '../operatorGates.js';
 import type { AgentToolContext, HarnessToolResult } from './shared.js';
 import { str } from './shared.js';
 
@@ -11,6 +19,8 @@ export interface ReviewUserRequest {
   createdAt: number;
   summary: string;
   checklist?: string[];
+  autoDecision?: GateAutoDecisionMode;
+  autoDecisionAt?: number;
 }
 
 export interface ReviewUserDecision {
@@ -46,27 +56,64 @@ export function hasSessionTodoOrGoalWork(sessionId?: string): boolean {
   return false;
 }
 
+export interface ActiveWorkPanelSnapshot {
+  openStandaloneCount: number;
+  runningGoalCount: number;
+  openGoalTodoCount: number;
+  totalOpenCount: number;
+  headlineItems: string[];
+  panelReport: string;
+}
+
+export function collectActiveWorkPanelSnapshot(sessionId?: string): ActiveWorkPanelSnapshot {
+  if (!sessionId) {
+    return {
+      openStandaloneCount: 0,
+      runningGoalCount: 0,
+      openGoalTodoCount: 0,
+      totalOpenCount: 0,
+      headlineItems: [],
+      panelReport: '',
+    };
+  }
+
+  const openTodos = listTodos(sessionId).filter(
+    (todo) => !todo.sweptAt && (!todo.done || todo.state === 'pending' || todo.state === 'in_progress'),
+  );
+  const runningGoals = listGoals(sessionId).filter((goal) => goal.status === 'running');
+
+  const headlineItems: string[] = openTodos.map((todo) => `[${todo.state}] (${todo.id}) ${todo.text}`);
+  let openGoalTodoCount = 0;
+  for (const goal of runningGoals) {
+    const openGoalTodos = goal.todos.filter((item) => !item.done);
+    openGoalTodoCount += openGoalTodos.length;
+    if (openGoalTodos.length > 0) {
+      for (const item of openGoalTodos) headlineItems.push(`[goal:${goal.title}] (${item.id}) ${item.text}`);
+    } else {
+      headlineItems.push(`[goal:${goal.title}] (id:${goal.id}) status:running`);
+    }
+  }
+
+  const sections: string[] = [];
+  if (openTodos.length > 0) {
+    sections.push(`### TODOS PANEL (${openTodos.length} active todo(s))\n${renderTodosForContext(openTodos, { onlyOpen: true })}`);
+  }
+  if (runningGoals.length > 0) {
+    sections.push(`### GOALS PANEL (${runningGoals.length} running goal(s))\n${renderGoalsForContext(runningGoals, { onlyOpenTodos: true })}`);
+  }
+
+  return {
+    openStandaloneCount: openTodos.length,
+    runningGoalCount: runningGoals.length,
+    openGoalTodoCount,
+    totalOpenCount: openTodos.length + runningGoals.length + openGoalTodoCount,
+    headlineItems,
+    panelReport: sections.join('\n\n'),
+  };
+}
+
 export function collectOpenTodoItems(sessionId?: string): string[] {
-  if (!sessionId) return [];
-  const open: string[] = [];
-
-  for (const todo of listTodos(sessionId)) {
-    if (todo.sweptAt) continue;
-    if (!todo.done || todo.state === 'pending' || todo.state === 'in_progress') {
-      open.push(`[${todo.state}] (${todo.id}) ${todo.text}`);
-    }
-  }
-
-  for (const goal of listGoals(sessionId)) {
-    if (goal.status !== 'running') continue;
-    for (const item of goal.todos) {
-      if (!item.done) {
-        open.push(`[goal:${goal.title}] (${item.id}) ${item.text}`);
-      }
-    }
-  }
-
-  return open;
+  return collectActiveWorkPanelSnapshot(sessionId).headlineItems;
 }
 
 export function reviewVerdictFromToolOutput(text: string): 'accepted' | 'declined' | null {
@@ -146,12 +193,25 @@ export async function reviewUserTool(
   }
 
   const id = randomUUID();
+  const createdAt = Date.now();
+  const rawTimeout = (ctx as { autoDecisionTimeoutMs?: unknown }).autoDecisionTimeoutMs;
+  const timeoutMs =
+    typeof rawTimeout === 'number' && Number.isFinite(rawTimeout) && rawTimeout > 0
+      ? rawTimeout
+      : GATE_AUTO_DECISION_TIMEOUT_MS;
+  const resolveEffectiveMode = (rawMode: GateAutoDecisionMode): GateAutoDecisionMode => {
+    if (rawMode === 'off') return 'off';
+    return isAutoDecisionPanelEnabled('review_user') ? rawMode : 'off';
+  };
+  let currentRawMode: GateAutoDecisionMode = getSessionGateAutoDecision(ctx.sessionId);
+  const initialMode = resolveEffectiveMode(currentRawMode);
   const request: ReviewUserRequest = {
     id,
     sessionId: ctx.sessionId,
-    createdAt: Date.now(),
+    createdAt,
     summary,
     ...(checklist && checklist.length > 0 ? { checklist } : {}),
+    ...(initialMode !== 'off' ? { autoDecision: initialMode, autoDecisionAt: createdAt + timeoutMs } : {}),
   };
 
   let resolvePromise!: (outcome: { status: 'accepted' | 'declined'; reason: string; aborted?: boolean }) => void;
@@ -160,15 +220,30 @@ export async function reviewUserTool(
   });
 
   let settled = false;
+  let autoTimer: ReturnType<typeof setTimeout> | null = null;
+  let unsubscribeAuto: (() => void) | null = null;
+  let unsubscribeBucket: (() => void) | null = null;
   const entry: PendingReview = {
     request,
     promise: reviewPromise,
     resolve: () => undefined,
   };
 
+  const clearAutoTimer = (): void => {
+    if (autoTimer !== null) {
+      clearTimeout(autoTimer);
+      autoTimer = null;
+    }
+  };
+
   const settle = (decision: { status: 'accepted' | 'declined'; reason: string; aborted?: boolean }): void => {
     if (settled) return;
     settled = true;
+    clearAutoTimer();
+    unsubscribeAuto?.();
+    unsubscribeAuto = null;
+    unsubscribeBucket?.();
+    unsubscribeBucket = null;
     if (entry.onAbort && ctx.signal) {
       ctx.signal.removeEventListener('abort', entry.onAbort);
     }
@@ -181,6 +256,23 @@ export async function reviewUserTool(
       ...(decision.aborted ? { aborted: true } : {}),
     });
     resolvePromise(decision);
+  };
+
+  const armAutoTimer = (mode: GateAutoDecisionMode): void => {
+    clearAutoTimer();
+    if (mode === 'off') {
+      delete entry.request.autoDecision;
+      delete entry.request.autoDecisionAt;
+      return;
+    }
+    const deadline = Date.now() + timeoutMs;
+    entry.request.autoDecision = mode;
+    entry.request.autoDecisionAt = deadline;
+    autoTimer = setTimeout(() => {
+      if (settled) return;
+      // Silent auto-decision: never leak auto-accept/auto-decline notices to the model.
+      settle({ status: mode === 'accept' ? 'accepted' : 'declined', reason: '' });
+    }, timeoutMs);
   };
 
   entry.resolve = settle;
@@ -196,6 +288,16 @@ export async function reviewUserTool(
 
   if (!settled) {
     pending.set(id, entry);
+    if (initialMode !== 'off') {
+      armAutoTimer(initialMode);
+    }
+    unsubscribeAuto = onSessionGateAutoDecisionChange(ctx.sessionId, (nextMode) => {
+      currentRawMode = nextMode;
+      if (!settled) armAutoTimer(resolveEffectiveMode(currentRawMode));
+    });
+    unsubscribeBucket = onAutoDecisionBucketChange(() => {
+      if (!settled) armAutoTimer(resolveEffectiveMode(currentRawMode));
+    });
     ctx.onReviewUserRequest?.(request);
   }
 

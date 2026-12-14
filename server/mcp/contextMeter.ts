@@ -27,7 +27,14 @@ export interface ContextMeter {
   addSystemSegments(text: string): void;
   
   repriceToolMessages(count: number): void;
+
+  /** Add tool catalog / tool definitions weight (counted strictly in the Tool definitions bucket). */
+  addToolDefsChars(chars: number): void;
+
+  /** Add tool execution output weight (counted in the Output bucket, separated from Tool definitions). */
+  addToolOutputChars(chars: number): void;
   
+  /** @deprecated Prefer addToolOutputChars; routes tool output chars to the Output bucket. */
   addToolChars(chars: number): void;
   
   addInputChars(chars: number): void;
@@ -91,6 +98,9 @@ export function createContextMeter(input: {
   let pendingCompletionToolChars = 0;
   let toolsDeltaSinceUsage = 0;
   let inputDeltaSinceUsage = 0;
+  let outputDeltaSinceUsage = 0;
+  let justAdvancedRound = false;
+  let lastAdvanceToolCallChars = 0;
   let lastRoundReasoningTokens = 0;
   let droppedRoundReasoningTokens = 0;
   let lastEmit = 0;
@@ -98,11 +108,12 @@ export function createContextMeter(input: {
   const estTokens = (chars: number): number => (chars > 0 ? Math.ceil(chars / CHARS_PER_TOKEN) : 0);
 
   const toBucketsSnapshot = (): ContextBucketsSnapshot => {
+    const roundToolCallChars = Math.max(streamingToolChars, pendingCompletionToolChars);
     if (!hasProviderUsage) {
       const systemTokens = estTokens(systemWeight);
-      const toolsTokens = estTokens(toolsWeight + Math.max(streamingToolChars, pendingCompletionToolChars));
+      const toolsTokens = estTokens(toolsWeight);
       const inputTokens = estTokens(inputWeight);
-      const outputTokens = estTokens(historyOutputWeight + pendingOutputChars);
+      const outputTokens = estTokens(historyOutputWeight + pendingOutputChars + roundToolCallChars);
       const reasoningTokens = estTokens(historyReasoningWeight + pendingReasoningChars);
       return {
         systemTokens,
@@ -124,11 +135,10 @@ export function createContextMeter(input: {
       };
     }
     const systemTokens = totals.system;
-    const toolsTokens =
-      totals.tools +
-      estTokens(toolsDeltaSinceUsage + Math.max(streamingToolChars, pendingCompletionToolChars));
+    const toolsTokens = totals.tools + estTokens(toolsDeltaSinceUsage);
     const inputTokens = totals.input + estTokens(inputDeltaSinceUsage);
-    const outputTokens = totals.output + estTokens(pendingOutputChars);
+    const outputTokens =
+      totals.output + estTokens(outputDeltaSinceUsage + pendingOutputChars + roundToolCallChars);
     const reasoningTokens =
       Math.max(0, totals.reasoning - droppedRoundReasoningTokens) + estTokens(pendingReasoningChars);
     return {
@@ -153,19 +163,29 @@ export function createContextMeter(input: {
     lastEmit = Date.now();
   };
 
+  const addToolOutputWeight = (chars: number): void => {
+    const delta = Math.max(0, chars);
+    historyOutputWeight += delta;
+    if (hasProviderUsage) outputDeltaSinceUsage += delta;
+  };
+
   const meter: ContextMeter = {
     addSystemSegments(text) {
       systemWeight += (text ?? '').length;
     },
     repriceToolMessages(count) {
-      const delta = Math.max(0, count) * CALL_FRAME_CHAR_WEIGHT;
-      toolsWeight += delta;
-      if (hasProviderUsage) toolsDeltaSinceUsage += delta;
+      addToolOutputWeight(Math.max(0, count) * CALL_FRAME_CHAR_WEIGHT);
     },
-    addToolChars(chars) {
+    addToolDefsChars(chars) {
       const delta = Math.max(0, chars);
       toolsWeight += delta;
       if (hasProviderUsage) toolsDeltaSinceUsage += delta;
+    },
+    addToolOutputChars(chars) {
+      addToolOutputWeight(chars);
+    },
+    addToolChars(chars) {
+      addToolOutputWeight(chars);
     },
     addInputChars(chars) {
       const delta = Math.max(0, chars);
@@ -173,16 +193,29 @@ export function createContextMeter(input: {
       if (hasProviderUsage) inputDeltaSinceUsage += delta;
     },
     addOutputChars(chars) {
+      justAdvancedRound = false;
+      lastAdvanceToolCallChars = 0;
       pendingOutputChars += Math.max(0, chars);
     },
     addReasoningChars(chars) {
+      justAdvancedRound = false;
+      lastAdvanceToolCallChars = 0;
       pendingReasoningChars += Math.max(0, chars);
     },
     addStreamingToolChars(chars) {
+      justAdvancedRound = false;
+      lastAdvanceToolCallChars = 0;
       streamingToolChars += Math.max(0, chars);
     },
     addCompletionToolChars(chars) {
-      pendingCompletionToolChars += Math.max(0, chars);
+      const clean = Math.max(0, chars);
+      if (justAdvancedRound) {
+        const delta = Math.max(0, clean - lastAdvanceToolCallChars);
+        historyOutputWeight += delta;
+        lastAdvanceToolCallChars += delta;
+        return;
+      }
+      pendingCompletionToolChars += clean;
     },
     recordUsage(usage) {
       const providerPrompt = Math.max(0, Math.round(usage?.promptTokens ?? 0));
@@ -195,6 +228,9 @@ export function createContextMeter(input: {
       usageCoversCurrentRound = true;
       toolsDeltaSinceUsage = 0;
       inputDeltaSinceUsage = 0;
+      outputDeltaSinceUsage = 0;
+      justAdvancedRound = false;
+      lastAdvanceToolCallChars = 0;
       droppedRoundReasoningTokens = 0;
 
       const promptShares = apportionBuckets(
@@ -211,37 +247,25 @@ export function createContextMeter(input: {
 
       let roundReasoning = 0;
       let roundOutput = 0;
-      let roundTools = 0;
-      const effToolChars = Math.max(streamingToolChars, pendingCompletionToolChars);
+      const effOutputChars = pendingOutputChars + Math.max(streamingToolChars, pendingCompletionToolChars);
       if (providerReasoning > 0) {
         roundReasoning = Math.min(providerCompletion, providerReasoning);
-        const remainder = Math.max(0, providerCompletion - roundReasoning);
-        const remShares = apportionBuckets(
-          remainder,
-          { output: pendingOutputChars, tools: effToolChars },
-          effToolChars > 0 && pendingOutputChars === 0 ? 'tools' : 'output',
-        );
-        roundOutput = remShares.output;
-        roundTools = remShares.tools;
+        roundOutput = Math.max(0, providerCompletion - roundReasoning);
       } else {
         const compShares = apportionBuckets(
           providerCompletion,
           {
-            output: pendingOutputChars,
+            output: effOutputChars,
             reasoning: pendingReasoningChars,
-            tools: effToolChars,
           },
-          effToolChars > 0 && pendingOutputChars === 0 && pendingReasoningChars === 0
-            ? 'tools'
-            : 'output',
+          'output',
         );
         roundOutput = compShares.output;
         roundReasoning = compShares.reasoning;
-        roundTools = compShares.tools;
       }
 
       totals.system = promptShares.system;
-      totals.tools = promptShares.tools + roundTools;
+      totals.tools = promptShares.tools;
       totals.input = promptShares.input;
       totals.output = promptShares.output + roundOutput;
       totals.reasoning = promptShares.reasoning + roundReasoning;
@@ -249,8 +273,10 @@ export function createContextMeter(input: {
       lastRoundReasoningTokens = roundReasoning;
     },
     advanceRound(options) {
-      historyOutputWeight += pendingOutputChars;
-      toolsWeight += Math.max(streamingToolChars, pendingCompletionToolChars);
+      const roundToolCallChars = Math.max(streamingToolChars, pendingCompletionToolChars);
+      historyOutputWeight += pendingOutputChars + roundToolCallChars;
+      lastAdvanceToolCallChars = roundToolCallChars;
+      justAdvancedRound = true;
       if (options?.keepReasoning) historyReasoningWeight += pendingReasoningChars;
       else if (hasProviderUsage && lastRoundReasoningTokens > 0) {
         droppedRoundReasoningTokens += lastRoundReasoningTokens;

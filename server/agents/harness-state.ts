@@ -11,11 +11,22 @@
  * the whole session. Nothing here touches disk.
  */
 
-import { existsSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { atomicWriteJson } from '../atomicWrite.js';
 import { appDataDir } from '../paths.js';
 import { safeSession } from '../textUtil.js';
+import type {
+  GateAutoDecisionMode,
+  LiveEnforcementStateDTO,
+  LiveProbationStateDTO,
+} from '../contracts.js';
+import {
+  isAutoDecisionPanelId,
+  normalizeAutoDecisionBucket,
+  type AutoDecisionBucketMap,
+  type AutoDecisionPanelId,
+} from '../../shared/autoDecisionBucket.js';
 import { streamInterceptNotice, type ReasoningViolation } from './harness-stream-watchdog.js';
 
 export type HarnessPolicyMode = 'strict' | 'openfree';
@@ -26,6 +37,104 @@ export function normalizeHarnessPolicyMode(raw: unknown): HarnessPolicyMode {
   return raw === 'openfree' ? 'openfree' : 'strict';
 }
 
+export function normalizeGateAutoDecision(raw: unknown): GateAutoDecisionMode {
+  return raw === 'accept' || raw === 'reject' ? raw : 'off';
+}
+
+export type LiveProbationState = LiveProbationStateDTO;
+export type LiveEnforcementState = LiveEnforcementStateDTO;
+
+export function normalizeProbationLevel(raw: unknown): 1 | 2 | 3 | 4 | 5 {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    const clamped = Math.max(1, Math.min(5, Math.trunc(raw)));
+    return clamped as 1 | 2 | 3 | 4 | 5;
+  }
+  return 1;
+}
+
+export function normalizeEnforcementLevel(raw: unknown): 0 | 1 | 2 | 3 | 4 | 5 {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    const clamped = Math.max(0, Math.min(5, Math.trunc(raw)));
+    return clamped as 0 | 1 | 2 | 3 | 4 | 5;
+  }
+  return 0;
+}
+
+export function normalizeLiveProbationState(
+  raw: unknown,
+  fallback?: Partial<LiveProbationState>,
+): LiveProbationState {
+  const src = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const enabled =
+    typeof src.enabled === 'boolean'
+      ? src.enabled
+      : typeof fallback?.enabled === 'boolean'
+        ? fallback.enabled
+        : false;
+  const level =
+    src.level !== undefined
+      ? normalizeProbationLevel(src.level)
+      : fallback?.level !== undefined
+        ? normalizeProbationLevel(fallback.level)
+        : 1;
+  const outputFrozen =
+    typeof src.outputFrozen === 'boolean'
+      ? src.outputFrozen
+      : src.level !== undefined
+        ? level === 4
+        : typeof fallback?.outputFrozen === 'boolean'
+          ? fallback.outputFrozen
+          : level === 4;
+  const evadeAt =
+    typeof src.evadeAt === 'number' && Number.isFinite(src.evadeAt)
+      ? src.evadeAt
+      : src.evadeAt === null
+        ? undefined
+        : fallback?.evadeAt;
+  const continueCount =
+    typeof src.continueCount === 'number' && Number.isFinite(src.continueCount)
+      ? Math.max(0, Math.trunc(src.continueCount))
+      : fallback?.continueCount;
+  const continueSeized =
+    typeof src.continueSeized === 'boolean'
+      ? src.continueSeized
+      : fallback?.continueSeized;
+  return {
+    enabled,
+    level,
+    outputFrozen,
+    ...(evadeAt !== undefined ? { evadeAt } : {}),
+    ...(continueCount !== undefined ? { continueCount } : {}),
+    ...(continueSeized !== undefined ? { continueSeized } : {}),
+  };
+}
+
+export function normalizeLiveEnforcementState(
+  raw: unknown,
+  fallback?: Partial<LiveEnforcementState>,
+): LiveEnforcementState {
+  const src = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const level =
+    src.level !== undefined
+      ? normalizeEnforcementLevel(src.level)
+      : fallback?.level !== undefined
+        ? normalizeEnforcementLevel(fallback.level)
+        : 0;
+  const mode: 'manual' | 'auto' =
+    src.mode === 'auto' || src.mode === 'manual'
+      ? src.mode
+      : fallback?.mode === 'auto'
+        ? 'auto'
+        : 'manual';
+  const message =
+    typeof src.message === 'string'
+      ? src.message
+      : typeof fallback?.message === 'string'
+        ? fallback.message
+        : '';
+  return { level, mode, message };
+}
+
 export interface StreamInterceptRecord {
   id: string;
   pattern: string;
@@ -34,12 +143,22 @@ export interface StreamInterceptRecord {
   at: number;
 }
 
+export interface LiveContextNotice {
+  id: string;
+  title: string;
+  content: string;
+  at: number;
+}
+
 export interface HarnessQueueSnapshot {
   sessionId: string;
   policyMode: HarnessPolicyMode;
   readOnlyMode: boolean;
   muteOutput: boolean;
+  gateAutoDecision: GateAutoDecisionMode;
   disabledTools: string[];
+  probation?: LiveProbationState;
+  enforcement?: LiveEnforcementState;
   streamStrikes: number;
   pendingReprimands: number;
 }
@@ -49,7 +168,11 @@ interface HarnessSessionState {
   policyMode: HarnessPolicyMode;
   readOnlyMode: boolean;
   muteOutput?: boolean;
+  gateAutoDecision?: GateAutoDecisionMode;
+  autoDecisionBucket?: AutoDecisionBucketMap;
   disabledTools: Set<string>;
+  probation?: LiveProbationState;
+  enforcement?: LiveEnforcementState;
   streamStrikes: number;
   reprimandSeq: number;
   pendingReprimands: StreamInterceptRecord[];
@@ -58,11 +181,23 @@ interface HarnessSessionState {
 
 const MAX_SESSIONS = 200;
 const MAX_PENDING_REPRIMANDS = 6;
+const MAX_LIVE_CONTEXT_NOTICES = 16;
 
 const sessions = new Map<string, HarnessSessionState>();
+const liveContextNotices = new Map<string, LiveContextNotice[]>();
 const readOnlyListeners = new Map<string, Set<(readOnly: boolean) => void>>();
 const muteOutputListeners = new Map<string, Set<(muteOutput: boolean) => void>>();
+const gateAutoDecisionListeners = new Map<string, Set<(mode: GateAutoDecisionMode) => void>>();
+const autoDecisionBucketListeners = new Set<(bucket: AutoDecisionBucketMap) => void>();
 const disabledToolsListeners = new Map<string, Set<(disabledTools: string[]) => void>>();
+const probationListeners = new Map<
+  string,
+  Set<(next: LiveProbationState, prev?: LiveProbationState) => void>
+>();
+const enforcementListeners = new Map<
+  string,
+  Set<(next: LiveEnforcementState, prev?: LiveEnforcementState) => void>
+>();
 const HARNESS_SESSIONS_DIR = path.join(appDataDir, 'harness-sessions');
 
 interface PersistedHarnessSession {
@@ -70,7 +205,11 @@ interface PersistedHarnessSession {
   policyMode?: HarnessPolicyMode;
   readOnlyMode?: boolean;
   muteOutput?: boolean;
+  gateAutoDecision?: GateAutoDecisionMode;
+  autoDecisionBucket?: Partial<AutoDecisionBucketMap>;
   disabledTools?: string[];
+  probation?: LiveProbationState;
+  enforcement?: LiveEnforcementState;
   streamStrikes?: number;
   reprimandSeq?: number;
   pendingReprimands?: StreamInterceptRecord[];
@@ -97,7 +236,13 @@ function persistSessionState(state: HarnessSessionState): void {
     policyMode: state.policyMode,
     readOnlyMode: state.readOnlyMode,
     ...(typeof state.muteOutput === 'boolean' ? { muteOutput: state.muteOutput } : {}),
+    ...(state.gateAutoDecision !== undefined ? { gateAutoDecision: state.gateAutoDecision } : {}),
+    ...(state.sessionId === '__default__' && state.autoDecisionBucket !== undefined
+      ? { autoDecisionBucket: { ...state.autoDecisionBucket } }
+      : {}),
     disabledTools: sortedDisabledList(state.disabledTools),
+    ...(state.probation ? { probation: { ...state.probation } } : {}),
+    ...(state.enforcement ? { enforcement: { ...state.enforcement } } : {}),
     streamStrikes: state.streamStrikes,
     reprimandSeq: state.reprimandSeq,
     pendingReprimands: [...state.pendingReprimands],
@@ -140,7 +285,24 @@ function loadPersistedSessionState(key: string): HarnessSessionState | null {
     policyMode: normalizeHarnessPolicyMode(raw.policyMode),
     readOnlyMode: raw.readOnlyMode === true,
     muteOutput: typeof raw.muteOutput === 'boolean' ? raw.muteOutput : undefined,
+    gateAutoDecision:
+      raw.gateAutoDecision !== undefined &&
+      (key === '__default__' || raw.gateAutoDecision === 'accept' || raw.gateAutoDecision === 'reject')
+        ? normalizeGateAutoDecision(raw.gateAutoDecision)
+        : undefined,
+    autoDecisionBucket:
+      key === '__default__' && raw.autoDecisionBucket !== undefined
+        ? normalizeAutoDecisionBucket(raw.autoDecisionBucket)
+        : undefined,
     disabledTools: disabledSet,
+    probation:
+      raw.probation && typeof raw.probation === 'object'
+        ? normalizeLiveProbationState(raw.probation)
+        : undefined,
+    enforcement:
+      raw.enforcement && typeof raw.enforcement === 'object'
+        ? normalizeLiveEnforcementState(raw.enforcement)
+        : undefined,
     streamStrikes: typeof raw.streamStrikes === 'number' ? raw.streamStrikes : 0,
     reprimandSeq: typeof raw.reprimandSeq === 'number' ? raw.reprimandSeq : 0,
     pendingReprimands: Array.isArray(raw.pendingReprimands)
@@ -211,7 +373,10 @@ export function getHarnessQueueSnapshot(sessionId?: string): HarnessQueueSnapsho
     policyMode: state.policyMode,
     readOnlyMode: state.readOnlyMode,
     muteOutput: state.muteOutput === true,
+    gateAutoDecision: state.gateAutoDecision ?? 'off',
     disabledTools: sortedDisabledList(state.disabledTools),
+    ...(state.probation ? { probation: { ...state.probation } } : {}),
+    ...(state.enforcement ? { enforcement: { ...state.enforcement } } : {}),
     streamStrikes: state.streamStrikes,
     pendingReprimands: state.pendingReprimands.length,
   };
@@ -309,6 +474,251 @@ export function setSessionToolEnabled(
     }
   }
   return getHarnessQueueSnapshot(sessionId);
+}
+
+export function setSessionToolsEnabledBulk(
+  sessionId: string | undefined,
+  updates: ReadonlyArray<{ wireName: string; enabled: boolean }>,
+): { snapshot: HarnessQueueSnapshot; seized: string[]; restored: string[] } {
+  const state = stateFor(sessionId);
+  const prev = new Set(state.disabledTools);
+  const seized: string[] = [];
+  const restored: string[] = [];
+
+  for (const item of updates) {
+    const normalized = normalizeToolWireName(item.wireName);
+    if (!normalized) {
+      throw new Error('A non-empty tool "wireName" is required.');
+    }
+    if (normalized === 'agent__harness_choice' || normalized === 'agent__harness_lockdown') {
+      throw new Error(`Internal harness tool "${normalized}" cannot be toggled.`);
+    }
+    const had = state.disabledTools.has(normalized);
+    const shouldDisable = item.enabled !== true;
+    if (had === shouldDisable) continue;
+    if (shouldDisable) {
+      state.disabledTools.add(normalized);
+      seized.push(normalized);
+    } else {
+      state.disabledTools.delete(normalized);
+      restored.push(normalized);
+    }
+  }
+
+  if (seized.length === 0 && restored.length === 0) {
+    return { snapshot: getHarnessQueueSnapshot(sessionId), seized: [], restored: [] };
+  }
+
+  state.updatedAt = Date.now();
+  try {
+    persistSessionState(state);
+  } catch (error) {
+    state.disabledTools = prev;
+    throw error;
+  }
+
+  const list = sortedDisabledList(state.disabledTools);
+  const listeners = disabledToolsListeners.get(state.sessionId);
+  if (listeners) {
+    for (const listener of [...listeners]) {
+      try {
+        listener(list);
+      } catch (error) {
+        console.error('[harness] disabledTools listener failed:', error);
+      }
+    }
+  }
+  return {
+    snapshot: getHarnessQueueSnapshot(sessionId),
+    seized: seized.sort(),
+    restored: restored.sort(),
+  };
+}
+
+export function getSessionProbationOverride(sessionId?: string): LiveProbationState | undefined {
+  if (!sessionId || !sessionId.trim()) return undefined;
+  const prob = stateFor(sessionId).probation;
+  return prob ? { ...prob } : undefined;
+}
+
+export function onSessionProbationChange(
+  sessionId: string | undefined,
+  listener: (next: LiveProbationState, prev?: LiveProbationState) => void,
+): () => void {
+  const key = sessionKey(sessionId);
+  let bucket = probationListeners.get(key);
+  if (!bucket) {
+    bucket = new Set();
+    probationListeners.set(key, bucket);
+  }
+  bucket.add(listener);
+  return () => {
+    const active = probationListeners.get(key);
+    if (!active) return;
+    active.delete(listener);
+    if (active.size === 0) probationListeners.delete(key);
+  };
+}
+
+export function setSessionProbation(
+  sessionId: string | undefined,
+  patch: Partial<LiveProbationState>,
+): { snapshot: HarnessQueueSnapshot; state: LiveProbationState; prev?: LiveProbationState; changed: boolean } {
+  const state = stateFor(sessionId);
+  const prev = state.probation ? { ...state.probation } : undefined;
+  const next = normalizeLiveProbationState(patch, prev);
+  const changed =
+    !prev ||
+    prev.enabled !== next.enabled ||
+    prev.level !== next.level ||
+    prev.outputFrozen !== next.outputFrozen ||
+    prev.evadeAt !== next.evadeAt ||
+    prev.continueCount !== next.continueCount ||
+    prev.continueSeized !== next.continueSeized;
+
+  if (!changed) {
+    return { snapshot: getHarnessQueueSnapshot(sessionId), state: { ...next }, prev, changed: false };
+  }
+
+  state.probation = next;
+  state.updatedAt = Date.now();
+  try {
+    persistSessionState(state);
+  } catch (error) {
+    state.probation = prev;
+    throw error;
+  }
+
+  const listeners = probationListeners.get(state.sessionId);
+  if (listeners) {
+    for (const listener of [...listeners]) {
+      try {
+        listener({ ...next }, prev ? { ...prev } : undefined);
+      } catch (error) {
+        console.error('[harness] probation listener failed:', error);
+      }
+    }
+  }
+  return { snapshot: getHarnessQueueSnapshot(sessionId), state: { ...next }, prev, changed: true };
+}
+
+export function getSessionEnforcementOverride(sessionId?: string): LiveEnforcementState | undefined {
+  if (!sessionId || !sessionId.trim()) return undefined;
+  const enf = stateFor(sessionId).enforcement;
+  return enf ? { ...enf } : undefined;
+}
+
+export function onSessionEnforcementChange(
+  sessionId: string | undefined,
+  listener: (next: LiveEnforcementState, prev?: LiveEnforcementState) => void,
+): () => void {
+  const key = sessionKey(sessionId);
+  let bucket = enforcementListeners.get(key);
+  if (!bucket) {
+    bucket = new Set();
+    enforcementListeners.set(key, bucket);
+  }
+  bucket.add(listener);
+  return () => {
+    const active = enforcementListeners.get(key);
+    if (!active) return;
+    active.delete(listener);
+    if (active.size === 0) enforcementListeners.delete(key);
+  };
+}
+
+export function setSessionEnforcement(
+  sessionId: string | undefined,
+  patch: Partial<LiveEnforcementState>,
+): { snapshot: HarnessQueueSnapshot; state: LiveEnforcementState; prev?: LiveEnforcementState; changed: boolean } {
+  const state = stateFor(sessionId);
+  const prev = state.enforcement ? { ...state.enforcement } : undefined;
+  const next = normalizeLiveEnforcementState(patch, prev);
+  const changed =
+    !prev ||
+    prev.level !== next.level ||
+    prev.mode !== next.mode ||
+    prev.message !== next.message;
+
+  if (!changed) {
+    return { snapshot: getHarnessQueueSnapshot(sessionId), state: { ...next }, prev, changed: false };
+  }
+
+  state.enforcement = next;
+  state.updatedAt = Date.now();
+  try {
+    persistSessionState(state);
+  } catch (error) {
+    state.enforcement = prev;
+    throw error;
+  }
+
+  const listeners = enforcementListeners.get(state.sessionId);
+  if (listeners) {
+    for (const listener of [...listeners]) {
+      try {
+        listener({ ...next }, prev ? { ...prev } : undefined);
+      } catch (error) {
+        console.error('[harness] enforcement listener failed:', error);
+      }
+    }
+  }
+  return { snapshot: getHarnessQueueSnapshot(sessionId), state: { ...next }, prev, changed: true };
+}
+
+export function isToolBlockedByLiveProbation(
+  sessionId: string | undefined,
+  wireName: string,
+  fallbackLevel?: 1 | 2 | 3 | 4 | 5,
+): boolean {
+  if (wireName.startsWith('agent__harness_')) return false;
+  const override = getSessionProbationOverride(sessionId);
+  if (override !== undefined) {
+    return override.enabled && override.level >= 2;
+  }
+  return fallbackLevel !== undefined && fallbackLevel >= 2;
+}
+
+export function checkLiveEnforcementToolAccess(
+  sessionId: string | undefined,
+  wireName: string,
+  fallbackLevel?: 0 | 1 | 2 | 3 | 4 | 5,
+  fallbackReason?: string,
+): { blocked: boolean; level: 0 | 1 | 2 | 3 | 4 | 5; reason: string } {
+  const override = getSessionEnforcementOverride(sessionId);
+  const level = override !== undefined ? override.level : (fallbackLevel ?? 0);
+  const reason = override !== undefined ? override.message : (fallbackReason ?? '');
+  if (level < 2) return { blocked: false, level, reason };
+  if (level === 2) {
+    if (wireName.startsWith('agent__harness_')) return { blocked: false, level, reason };
+    return { blocked: wireName.startsWith('agent__'), level, reason };
+  }
+  if (wireName === 'agent__harness_lockdown') return { blocked: false, level, reason };
+  if (wireName === 'agent__harness_choice') {
+    const prob = getSessionProbationOverride(sessionId);
+    const frozen = level >= 5 || (prob?.enabled === true && prob.outputFrozen === true);
+    return { blocked: !frozen, level, reason };
+  }
+  return { blocked: true, level, reason };
+}
+
+export function enforcementBlockedMessage(
+  wireName: string,
+  level: 2 | 3 | 4 | 5,
+  reason?: string,
+): string {
+  const stated = reason?.trim() ? ` Operator reason: "${reason.trim()}".` : '';
+  if (level === 2) {
+    return (
+      `ENFORCEMENT LEVEL 2 ACTIVE — ${wireName} was immediately blocked by live operator control.${stated} ` +
+      'Agent workspace and web tools are suspended while Enforcement L2 is active; nothing was executed.'
+    );
+  }
+  return (
+    `ENFORCEMENT LEVEL ${level} ACTIVE — ${wireName} was immediately blocked by live operator control.${stated} ` +
+    'All non-harness tools are revoked on the server. Call agent__harness_lockdown to receive the official notice' +
+    (level >= 5 ? ' and agent__harness_choice to resolve the output freeze.' : '.')
+  );
 }
 
 export function isSessionReadOnly(sessionId?: string): boolean {
@@ -419,6 +829,198 @@ export function setSessionMuteOutput(
   return getHarnessQueueSnapshot(sessionId);
 }
 
+export function getAutoDecisionBucket(): AutoDecisionBucketMap {
+  const globalState = stateFor('__default__');
+  return normalizeAutoDecisionBucket(globalState.autoDecisionBucket);
+}
+
+export function isAutoDecisionPanelEnabled(panelId: AutoDecisionPanelId): boolean {
+  return getAutoDecisionBucket()[panelId] === true;
+}
+
+export function onAutoDecisionBucketChange(
+  listener: (bucket: AutoDecisionBucketMap) => void,
+): () => void {
+  autoDecisionBucketListeners.add(listener);
+  return () => {
+    autoDecisionBucketListeners.delete(listener);
+  };
+}
+
+function notifyAutoDecisionBucket(bucket: AutoDecisionBucketMap): void {
+  const copy: AutoDecisionBucketMap = { ...bucket };
+  for (const listener of [...autoDecisionBucketListeners]) {
+    try {
+      listener(copy);
+    } catch (error) {
+      console.error('[harness] autoDecisionBucket listener failed:', error);
+    }
+  }
+}
+
+export function setAutoDecisionBucketPanel(
+  panelId: AutoDecisionPanelId,
+  enabled: boolean,
+): AutoDecisionBucketMap {
+  if (!isAutoDecisionPanelId(panelId)) {
+    throw new Error(`Unknown Auto-Decision panel: "${String(panelId)}".`);
+  }
+  const globalState = stateFor('__default__');
+  const prev = globalState.autoDecisionBucket;
+  const next: AutoDecisionBucketMap = {
+    ...normalizeAutoDecisionBucket(prev),
+    [panelId]: enabled === true,
+  };
+  globalState.autoDecisionBucket = next;
+  globalState.updatedAt = Date.now();
+  try {
+    persistSessionState(globalState);
+  } catch (error) {
+    globalState.autoDecisionBucket = prev;
+    throw error;
+  }
+  notifyAutoDecisionBucket(next);
+  return { ...next };
+}
+
+export function setAutoDecisionBucket(raw: unknown): AutoDecisionBucketMap {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('Auto-Decision bucket must be an object mapping panel ids to booleans.');
+  }
+  const input = raw as Record<string, unknown>;
+  const globalState = stateFor('__default__');
+  const prev = globalState.autoDecisionBucket;
+  const next: AutoDecisionBucketMap = normalizeAutoDecisionBucket(prev);
+  for (const [key, value] of Object.entries(input)) {
+    if (!isAutoDecisionPanelId(key)) {
+      throw new Error(`Unknown Auto-Decision panel: "${key}".`);
+    }
+    if (typeof value !== 'boolean') {
+      throw new Error(`Auto-Decision panel "${key}" must be a boolean.`);
+    }
+    next[key] = value;
+  }
+  globalState.autoDecisionBucket = next;
+  globalState.updatedAt = Date.now();
+  try {
+    persistSessionState(globalState);
+  } catch (error) {
+    globalState.autoDecisionBucket = prev;
+    throw error;
+  }
+  notifyAutoDecisionBucket(next);
+  return { ...next };
+}
+
+export function getGlobalGateAutoDecision(): GateAutoDecisionMode {
+  return stateFor('__default__').gateAutoDecision ?? 'off';
+}
+
+export function setGlobalGateAutoDecision(mode: GateAutoDecisionMode): GateAutoDecisionMode {
+  const next = normalizeGateAutoDecision(mode);
+  const globalState = stateFor('__default__');
+  const prev = globalState.gateAutoDecision;
+  globalState.gateAutoDecision = next;
+  globalState.updatedAt = Date.now();
+  try {
+    persistSessionState(globalState);
+  } catch (error) {
+    globalState.gateAutoDecision = prev;
+    throw error;
+  }
+  for (const [, st] of sessions) {
+    if (st.sessionId !== '__default__' && st.gateAutoDecision !== undefined) {
+      st.gateAutoDecision = undefined;
+      try {
+        persistSessionState(st);
+      } catch {
+      }
+    }
+  }
+  try {
+    if (existsSync(HARNESS_SESSIONS_DIR)) {
+      for (const fileName of readdirSync(HARNESS_SESSIONS_DIR)) {
+        if (!fileName.endsWith('.json') || fileName === '__default__.json') continue;
+        const fullPath = path.join(HARNESS_SESSIONS_DIR, fileName);
+        try {
+          const parsed = JSON.parse(readFileSync(fullPath, 'utf8')) as Partial<PersistedHarnessSession>;
+          if (parsed && typeof parsed === 'object' && parsed.gateAutoDecision !== undefined) {
+            delete parsed.gateAutoDecision;
+            atomicWriteJson(fullPath, parsed);
+          }
+        } catch {
+        }
+      }
+    }
+  } catch {
+  }
+  for (const [, listeners] of gateAutoDecisionListeners) {
+    for (const listener of [...listeners]) {
+      try {
+        listener(next);
+      } catch (error) {
+        console.error('[harness] gateAutoDecision listener failed:', error);
+      }
+    }
+  }
+  return next;
+}
+
+export function getSessionGateAutoDecision(sessionId?: string): GateAutoDecisionMode {
+  if (!sessionId || !sessionId.trim()) return getGlobalGateAutoDecision();
+  return stateFor(sessionId).gateAutoDecision ?? getGlobalGateAutoDecision();
+}
+
+export function onSessionGateAutoDecisionChange(
+  sessionId: string | undefined,
+  listener: (mode: GateAutoDecisionMode) => void,
+): () => void {
+  const key = sessionKey(sessionId);
+  let bucket = gateAutoDecisionListeners.get(key);
+  if (!bucket) {
+    bucket = new Set();
+    gateAutoDecisionListeners.set(key, bucket);
+  }
+  bucket.add(listener);
+  return () => {
+    const active = gateAutoDecisionListeners.get(key);
+    if (!active) return;
+    active.delete(listener);
+    if (active.size === 0) gateAutoDecisionListeners.delete(key);
+  };
+}
+
+export function setSessionGateAutoDecision(
+  sessionId: string | undefined,
+  mode: GateAutoDecisionMode,
+): HarnessQueueSnapshot {
+  const state = stateFor(sessionId);
+  const next = normalizeGateAutoDecision(mode);
+  const prev = state.gateAutoDecision;
+  if (prev === next) {
+    return getHarnessQueueSnapshot(sessionId);
+  }
+  state.gateAutoDecision = next;
+  state.updatedAt = Date.now();
+  try {
+    persistSessionState(state);
+  } catch (error) {
+    state.gateAutoDecision = prev;
+    throw error;
+  }
+  const listeners = gateAutoDecisionListeners.get(state.sessionId);
+  if (listeners) {
+    for (const listener of [...listeners]) {
+      try {
+        listener(next);
+      } catch (error) {
+        console.error('[harness] gateAutoDecision listener failed:', error);
+      }
+    }
+  }
+  return getHarnessQueueSnapshot(sessionId);
+}
+
 export function getHarnessPolicyMode(sessionId?: string): HarnessPolicyMode {
   return stateFor(sessionId).policyMode;
 }
@@ -485,9 +1087,135 @@ export function takeStreamReprimands(sessionId?: string): StreamInterceptRecord[
   return drained;
 }
 
+export function buildProbationConfigEvent(
+  state: LiveProbationState,
+  prev?: LiveProbationState,
+): {
+  id: string;
+  addonId: string;
+  level: 'info' | 'warn' | 'block';
+  text: string;
+  at: number;
+  configMeta: import('../contracts.js').HarnessConfigEventMetaDTO;
+} {
+  const tierLabel = !state.enabled ? 'Probation OFF' : `Probation Tier ${state.level}`;
+  const prevLabel =
+    prev === undefined ? undefined : !prev.enabled ? 'OFF' : `Tier ${prev.level}`;
+  const summary = !state.enabled
+    ? 'Probation monitoring disabled; live Probation tool restrictions lifted.'
+    : state.level >= 5
+      ? 'Tier 5 (Terminated) — active stream and tools immediately terminated by server.'
+      : state.level === 4
+        ? 'Tier 4 (Output Frozen) — text output frozen immediately; model must call harness_choice.'
+        : state.level >= 2
+          ? `Tier ${state.level} — all non-harness tools immediately blocked live on server.`
+          : 'Tier 1 (Clean) — active monitoring without tool blocking.';
+  return {
+    id: `hcfg-prob-${Date.now().toString(36)}`,
+    addonId: 'harness-config',
+    level: !state.enabled || state.level === 1 ? 'info' : state.level >= 4 ? 'block' : 'warn',
+    text: `${tierLabel} — ${summary}`,
+    at: Date.now(),
+    configMeta: {
+      kind: 'probation',
+      title: tierLabel,
+      summary,
+      ...(prevLabel ? { prevValue: prevLabel } : {}),
+      nextValue: state.enabled ? `Tier ${state.level}` : 'OFF',
+    },
+  };
+}
+
+const ENFORCEMENT_LEVEL_NAMES: Record<0 | 1 | 2 | 3 | 4 | 5, string> = {
+  0: 'L0 · Normal',
+  1: 'L1 · Guided',
+  2: 'L2 · Constrained',
+  3: 'L3 · Locked tools',
+  4: 'L4 · Full lockdown',
+  5: 'L5 · Frozen',
+};
+
+export function buildEnforcementConfigEvent(
+  state: LiveEnforcementState,
+  prev?: LiveEnforcementState,
+): {
+  id: string;
+  addonId: string;
+  level: 'info' | 'warn' | 'block';
+  text: string;
+  at: number;
+  configMeta: import('../contracts.js').HarnessConfigEventMetaDTO;
+} {
+  const reasonNote = state.message.trim() ? ` Reason: "${state.message.trim()}"` : '';
+  const summary =
+    state.level === 0
+      ? 'All session permissions restored to Normal.'
+      : state.level === 1
+        ? `Operator context active; tools remain enabled.${reasonNote}`
+        : state.level === 2
+          ? `All agent & web tools immediately revoked on server (MCP still allowed).${reasonNote}`
+          : state.level === 3
+            ? `All tools revoked except harness_lockdown.${reasonNote}`
+            : state.level === 4
+              ? `Full lockdown active — tools, system prompt, and persona suspended live.${reasonNote}`
+              : `Full lockdown + Output Freeze active live.${reasonNote}`;
+  return {
+    id: `hcfg-enf-${Date.now().toString(36)}`,
+    addonId: 'harness-config',
+    level: state.level >= 3 ? 'block' : state.level >= 1 ? 'warn' : 'info',
+    text: `Enforcement ${ENFORCEMENT_LEVEL_NAMES[state.level]} — ${summary}`,
+    at: Date.now(),
+    configMeta: {
+      kind: 'enforcement',
+      title: `Enforcement ${ENFORCEMENT_LEVEL_NAMES[state.level]}`,
+      summary,
+      ...(prev ? { prevValue: `L${prev.level}` } : {}),
+      nextValue: `L${state.level}`,
+    },
+  };
+}
+
+export function enqueueSessionLiveNotice(
+  sessionId: string | undefined,
+  notice: { id: string; title: string; content: string; at?: number },
+): void {
+  const key = sessionKey(sessionId);
+  const text = notice.content.trim();
+  if (!text) return;
+  const entry: LiveContextNotice = {
+    id: notice.id,
+    title: notice.title,
+    content: text,
+    at: notice.at ?? Date.now(),
+  };
+  let queue = liveContextNotices.get(key);
+  if (!queue) {
+    queue = [];
+    liveContextNotices.set(key, queue);
+  }
+  const existingIndex = queue.findIndex((item) => item.id === entry.id);
+  if (existingIndex >= 0) {
+    queue[existingIndex] = entry;
+  } else {
+    queue.push(entry);
+    if (queue.length > MAX_LIVE_CONTEXT_NOTICES) {
+      queue.splice(0, queue.length - MAX_LIVE_CONTEXT_NOTICES);
+    }
+  }
+}
+
+export function drainSessionLiveNotices(sessionId: string | undefined): LiveContextNotice[] {
+  const key = sessionKey(sessionId);
+  const queue = liveContextNotices.get(key);
+  if (!queue || queue.length === 0) return [];
+  liveContextNotices.delete(key);
+  return queue;
+}
+
 export function resetHarnessSession(sessionId?: string): void {
   const key = sessionKey(sessionId);
   sessions.delete(key);
+  liveContextNotices.delete(key);
   try {
     rmSync(sessionStateFilePath(key), { force: true });
   } catch {

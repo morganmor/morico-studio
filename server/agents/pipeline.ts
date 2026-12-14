@@ -10,8 +10,10 @@ import { markTouched } from './diagnostics-ledger.js';
 import * as ts from 'typescript';
 import { getActiveWorkspace } from './workspace.js';
 import { planGateDenial } from './plan-mode.js';
-import { describeToolMutation, evaluateForceTodoLock } from './mutationTools.js';
+import { describeToolMutation, evaluateForceTodoLock, isForceGatedShellTool } from './mutationTools.js';
 import { listActiveForcedTodos } from '../todos/store.js';
+import { requestOperatorGate } from './operatorGates.js';
+import { isDangerousShellCommand } from './tools/dangerousCommands.js';
 import {
   diagnosticSignature, ledgerFiles, recordFileDiagnostics, type UnresolvedDiagnostic,
 } from './diagnostics-ledger.js';
@@ -476,6 +478,65 @@ const hooks: ToolHook[] = [
       const forced = listActiveForcedTodos(call.ctx.sessionId);
       if (forced.length === 0) return null;
       const ws = getActiveWorkspace(call.ctx.sessionId);
+      if (isForceGatedShellTool(call.name)) {
+        if (
+          (call.name === 'shell_run' || call.name === 'shell_background') &&
+          call.ctx.terminalMode === 'off'
+        ) {
+          return null;
+        }
+        if (planGateDenial(call.name, call.args, call.ctx.sessionId)) {
+          return null;
+        }
+        const command = typeof call.args.command === 'string' ? call.args.command.trim() : '';
+        const cwd = typeof call.args.cwd === 'string' && call.args.cwd.trim() ? call.args.cwd.trim() : '.';
+        const taskId = typeof call.args.taskId === 'string' ? call.args.taskId.trim() : '';
+        const timeoutSec = typeof call.args.timeoutSec === 'number' && Number.isFinite(call.args.timeoutSec) ? call.args.timeoutSec : undefined;
+        const timeoutMs = typeof call.args.timeoutMs === 'number' && Number.isFinite(call.args.timeoutMs) ? call.args.timeoutMs : undefined;
+        const isDangerous =
+          command && ws?.path
+            ? isDangerousShellCommand(command, ws.path, path.resolve(ws.path, cwd))
+            : false;
+        const decision = await requestOperatorGate(
+          {
+            sessionId: call.ctx.sessionId,
+            kind: 'force_shell_review',
+            forceShell: {
+              tool: call.name as 'shell_run' | 'shell_background' | 'shell_wait',
+              ...(command ? { command } : {}),
+              ...(call.name !== 'shell_wait' ? { cwd } : {}),
+              ...(taskId ? { taskId } : {}),
+              ...(timeoutSec !== undefined ? { timeoutSec } : {}),
+              ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+              ...(ws?.path ? { workspaceRoot: ws.path } : {}),
+              ...(isDangerous ? { isDangerous: true } : {}),
+              forcedTodos: forced.map((entry) => ({
+                todoId: entry.todoId,
+                todoText: entry.todoText,
+                expectedFile: entry.expectedFile,
+              })),
+            },
+          },
+          call.ctx,
+        );
+        if (decision.verdict === 'accept') {
+          call.ctx = { ...call.ctx, forceShellApproved: true };
+          return null;
+        }
+        const why = decision.operatorReason.trim();
+        const summary =
+          call.name === 'shell_wait'
+            ? `agent__shell_wait${taskId ? ` (task_id: "${taskId}")` : ''}`
+            : `agent__${call.name} ("${command || '(empty)'}")`;
+        return new ToolPipelineError(
+          [
+            `FORCE TODO LOCK — ${summary} was DECLINED by the user.`,
+            why ? `User reason: ${why}` : 'The user declined this shell request while a Force Todo lock is active.',
+            'Nothing was executed.',
+          ].join('\n'),
+          'todo_force_shell_rejected',
+        );
+      }
       const denial = evaluateForceTodoLock(call.name, call.args, ws?.path ?? null, forced);
       if (denial) return new ToolPipelineError(denial, 'todo_force_blocked');
       return null;

@@ -346,7 +346,7 @@ export function ImageStudio() {
             <div
               role="alert"
               className="card"
-              style={{ marginBottom: 16, display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 12, padding: '8px 12px', fontSize: 12.5, lineHeight: 1.625, color: 'rgb(var(--c-danger))', borderColor: 'rgb(var(--c-danger) / 0.4)', background: 'rgb(var(--c-danger) / 0.1)' }}
+              style={{ marginBottom: 16, display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 12, padding: '8px 12px', fontSize: 12.5, lineHeight: 1.625, color: 'rgb(var(--c-danger))', borderColor: 'rgb(var(--c-danger) / 0.42)', background: 'color-mix(in srgb, rgb(var(--c-danger)) 12%, rgb(var(--c-field)))' }}
             >
               <p style={{ margin: 0, whiteSpace: 'pre-line' }}>
                 {gen.error}
@@ -380,7 +380,7 @@ export function ImageStudio() {
             {!canSendRefs && referenceImages.length > 0 ? (
               <div
                 className="card"
-                style={{ marginBottom: 8, display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8, padding: '6px 10px', fontSize: 11.5, color: 'rgb(var(--c-warn))', borderColor: 'rgb(var(--c-warn) / 0.4)', background: 'rgb(var(--c-warn) / 0.1)' }}
+                style={{ marginBottom: 8, display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8, padding: '6px 10px', fontSize: 11.5, color: 'rgb(var(--c-warn))', borderColor: 'rgb(var(--c-warn) / 0.42)', background: 'color-mix(in srgb, rgb(var(--c-warn)) 12%, rgb(var(--c-field)))' }}
               >
                 <AlertTriangle className="ic" style={{ width: 14, height: 14, flexShrink: 0 }} aria-hidden="true" />
                 <span style={{ minWidth: 0, flex: 1 }}>

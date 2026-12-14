@@ -71,6 +71,14 @@ export type PlanTurnSegment =
       coveredTurns?: number;
       summary?: string;
       at?: number;
+    }
+  | {
+      id: string;
+      type: 'harness_event';
+      addonId?: string;
+      level?: 'info' | 'warn' | 'block';
+      text?: string;
+      at?: number;
     };
 
 export interface PlanTurn {
@@ -78,6 +86,7 @@ export interface PlanTurn {
   role: 'user' | 'assistant' | 'system';
   kind?: string;
   content: string;
+  mutedMeta?: { content: string };
   reasoning?: string;
   segments?: PlanTurnSegment[];
   steers?: PlanSteer[];
@@ -472,8 +481,12 @@ function toolResultContent(summary: string): string {
   return summary.trim() ? summary : '(no output)';
 }
 
+function isSyntheticHarnessKickSegment(segment: { serverName?: string; toolName?: string }): boolean {
+  return segment.serverName === 'Harness' && segment.toolName === 'mute_eos_blocked';
+}
+
 function wireNameForSegment(segment: { serverName: string; toolName: string }): string | null {
-  if (!segment.toolName) return null;
+  if (!segment.toolName || isSyntheticHarnessKickSegment(segment)) return null;
   if (segment.serverName === 'Workspace') return `agent__${segment.toolName}`;
   if (segment.serverName && segment.serverName !== '?') {
     return `mcp__${segment.serverName}__${segment.toolName}`;
@@ -721,6 +734,15 @@ export function wireMessages(
         sawSteer = true;
       }
     } else if (segment.type === 'tool') {
+      if (isSyntheticHarnessKickSegment(segment)) {
+        flushRound();
+        const kickText = segment.summary?.trim();
+        if (kickText) {
+          messages.push({ role: 'user', content: kickText });
+          sawSteer = true;
+        }
+        continue;
+      }
       const wireName = wireNameForSegment(segment);
       if (!wireName) {
         pendingText += `${wireToolSegment(segment)}\n`;
@@ -789,12 +811,19 @@ export function contextPlan<M extends PlanWireMessage = PlanWireMessage>(
     const hasWork = Boolean(turn.content?.trim() || turn.reasoning?.trim() || turn.segments?.length);
     if (!hasWork) continue;
     if (turn.kind === 'probation') continue;
+    // A muted turn keeps its place here: the withheld prose lives in mutedMeta
+    // (turn.content stays empty), so skipping the whole turn would erase real
+    // tool calls and reasoning from the model's history.
 
     if (turn.kind === 'harness-event') {
       const addon = turn.eventAddon ?? 'addon';
+      const sourceLabel =
+        addon === 'harness-config'
+          ? 'an automated harness configuration notification'
+          : 'an automated addon event';
       messages.push({
         role: 'user',
-        content: `[Harness event · ${addon}] ${turn.content.replace(/^\[[^\]]+\] \[[^\]]+\] /, '')}\n(The line above is an automated addon event, NOT a user message.)`,
+        content: `[Harness event · ${addon}] ${turn.content.replace(/^\[[^\]]+\] \[[^\]]+\] /, '')}\n(The line above is ${sourceLabel}, NOT a user message.)`,
       } as M);
       tags.push(turn.id);
       continue;

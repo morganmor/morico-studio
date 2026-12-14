@@ -3,10 +3,16 @@ import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 
 import {
+  matchesExpectedFile,
+  normalizeFilePathForMatch,
   normalizeTodoContract,
+  normalizeTodoContracts,
+  normalizeTodoDeliveredFiles,
   normalizeTodoForceLock,
+  normalizeScopeFileList,
   type TodoContract,
   type TodoContractSubmission,
+  type TodoDeliveredFile,
   type TodoForceLock,
   type TodoOrigin,
 } from '../../shared/todoContract.js';
@@ -16,7 +22,7 @@ import { cleanText, safeSession } from '../textUtil.js';
 
 export type TodoPriority = 'low' | 'medium' | 'high';
 export type TodoState = 'pending' | 'in_progress' | 'completed';
-export type { TodoContract, TodoContractSubmission, TodoForceLock, TodoOrigin };
+export type { TodoContract, TodoContractSubmission, TodoDeliveredFile, TodoForceLock, TodoOrigin };
 
 export interface Todo {
   id: string;
@@ -28,7 +34,9 @@ export interface Todo {
   notes?: string;
   createdBy: TodoOrigin;
   contract?: TodoContract;
+  contracts?: TodoContract[];
   forceLock?: TodoForceLock;
+  deliveredFiles?: TodoDeliveredFile[];
   lastSubmission?: TodoContractSubmission;
   createdAt: number;
   updatedAt: number;
@@ -84,6 +92,17 @@ function normalizeSubmission(value: unknown): TodoContractSubmission | undefined
     verdict,
     at: typeof raw.at === 'number' && Number.isFinite(raw.at) ? raw.at : Date.now(),
   };
+  if (Array.isArray(raw.files)) {
+    const files = raw.files
+      .filter((entry): entry is Record<string, unknown> => Boolean(entry) && typeof entry === 'object' && !Array.isArray(entry))
+      .map((entry) => {
+        const f = typeof entry.file === 'string' ? entry.file.trim() : '';
+        const lc = typeof entry.lineCount === 'number' && Number.isFinite(entry.lineCount) ? Math.max(0, Math.trunc(entry.lineCount)) : -1;
+        return f && lc >= 0 ? { file: f, lineCount: lc } : null;
+      })
+      .filter((entry): entry is { file: string; lineCount: number } => entry !== null);
+    if (files.length > 0) submission.files = files;
+  }
   const reason = cleanText(raw.reason, MAX_NOTES);
   if (reason) submission.reason = reason;
   return submission;
@@ -108,13 +127,29 @@ function normalizeTodo(value: unknown): Todo | null {
   };
   if (activeForm) todo.activeForm = activeForm;
   if (notes) todo.notes = notes;
-  if (raw.contract !== undefined && raw.contract !== null) {
+  if (raw.contracts !== undefined && raw.contracts !== null) {
+    const contracts = normalizeTodoContracts(raw.contracts);
+    if (contracts.length > 0) {
+      todo.contracts = contracts;
+      todo.contract = contracts[0];
+    }
+  } else if (raw.contract !== undefined && raw.contract !== null) {
     const contract = normalizeTodoContract(raw.contract);
-    if (contract) todo.contract = contract;
+    if (contract) {
+      todo.contract = contract;
+      todo.contracts = [contract];
+    }
   }
   if (raw.forceLock !== undefined && raw.forceLock !== null && state !== 'completed') {
     const forceLock = normalizeTodoForceLock(raw.forceLock);
     if (forceLock) todo.forceLock = forceLock;
+  }
+  if (raw.deliveredFiles !== undefined && raw.deliveredFiles !== null) {
+    try {
+      const delivered = normalizeTodoDeliveredFiles(raw.deliveredFiles);
+      if (delivered.length > 0) todo.deliveredFiles = delivered;
+    } catch {
+    }
   }
   const submission = normalizeSubmission(raw.lastSubmission);
   if (submission) todo.lastSubmission = submission;
@@ -322,9 +357,9 @@ export function getTodoById(sessionId: string, todoId: string): Todo | undefined
 
 export function listActiveForcedTodos(
   sessionId: string | undefined,
-): Array<{ todoId: string; todoText: string; expectedFile: string }> {
+): Array<{ todoId: string; todoText: string; expectedFile: string; scopeFiles: string[] }> {
   if (!sessionId) return [];
-  const forced: Array<{ todoId: string; todoText: string; expectedFile: string }> = [];
+  const forced: Array<{ todoId: string; todoText: string; expectedFile: string; scopeFiles: string[] }> = [];
   for (const todo of loadSession(sessionId)) {
     if (todo.sweptAt || todo.state === 'completed' || todo.done) continue;
     if (todo.forceLock?.active && todo.forceLock.expectedFile) {
@@ -332,6 +367,7 @@ export function listActiveForcedTodos(
         todoId: todo.id,
         todoText: todo.text,
         expectedFile: todo.forceLock.expectedFile,
+        scopeFiles: todo.forceLock.scopeFiles ?? [],
       });
     }
   }
@@ -347,6 +383,7 @@ export function createTodo(
     activeForm?: unknown;
     createdBy?: TodoOrigin;
     contract?: unknown;
+    contracts?: unknown;
     forceLock?: unknown;
   },
 ): Todo {
@@ -356,7 +393,13 @@ export function createTodo(
   }
   const text = cleanText(input.text, MAX_TEXT);
   if (!text) throw new Error('A todo needs non-empty "text".');
-  const contract = input.contract !== undefined ? normalizeTodoContract(input.contract) : null;
+  let contracts: TodoContract[] = [];
+  if (input.contracts !== undefined) {
+    contracts = normalizeTodoContracts(input.contracts);
+  } else if (input.contract !== undefined) {
+    const single = normalizeTodoContract(input.contract);
+    if (single) contracts = [single];
+  }
   const forceLock = input.forceLock !== undefined ? normalizeTodoForceLock(input.forceLock) : null;
   const now = Date.now();
   const todo: Todo = {
@@ -373,7 +416,10 @@ export function createTodo(
   if (activeForm) todo.activeForm = activeForm;
   const notes = cleanText(input.notes, MAX_NOTES);
   if (notes) todo.notes = notes;
-  if (contract) todo.contract = contract;
+  if (contracts.length > 0) {
+    todo.contracts = contracts;
+    todo.contract = contracts[0];
+  }
   if (forceLock) todo.forceLock = forceLock;
 
   const prev = [...todos];
@@ -395,7 +441,9 @@ export interface TodoPatch {
   priority?: unknown;
   notes?: unknown;
   contract?: unknown;
+  contracts?: unknown;
   forceLock?: unknown;
+  deliveredFiles?: unknown;
   lastSubmission?: TodoContractSubmission | null;
 }
 
@@ -428,15 +476,38 @@ export function updateTodo(sessionId: string, todoId: string, patch: TodoPatch):
     if (notes) updated.notes = notes;
     else delete updated.notes;
   }
-  if (patch.contract !== undefined) {
+  if (patch.contracts !== undefined) {
+    const normalizedContracts = normalizeTodoContracts(patch.contracts);
+    if (normalizedContracts.length > 0) {
+      updated.contracts = normalizedContracts;
+      updated.contract = normalizedContracts[0];
+    } else {
+      delete updated.contracts;
+      delete updated.contract;
+    }
+  } else if (patch.contract !== undefined) {
     const normalizedContract = normalizeTodoContract(patch.contract);
-    if (normalizedContract) updated.contract = normalizedContract;
-    else delete updated.contract;
+    if (normalizedContract) {
+      updated.contract = normalizedContract;
+      updated.contracts = [normalizedContract];
+    } else {
+      delete updated.contract;
+      delete updated.contracts;
+    }
   }
   if (patch.forceLock !== undefined) {
     const normalizedForce = normalizeTodoForceLock(patch.forceLock);
     if (normalizedForce) updated.forceLock = normalizedForce;
     else delete updated.forceLock;
+  }
+  if (patch.deliveredFiles !== undefined) {
+    if (patch.deliveredFiles === null) {
+      delete updated.deliveredFiles;
+    } else {
+      const normalizedDelivered = normalizeTodoDeliveredFiles(patch.deliveredFiles);
+      if (normalizedDelivered.length > 0) updated.deliveredFiles = normalizedDelivered;
+      else delete updated.deliveredFiles;
+    }
   }
   if (patch.lastSubmission !== undefined) {
     if (patch.lastSubmission === null) delete updated.lastSubmission;
@@ -464,6 +535,96 @@ export function updateTodo(sessionId: string, todoId: string, patch: TodoPatch):
   }
 
   updated.updatedAt = Date.now();
+  const prev = [...todos];
+  const nextList = [...todos];
+  nextList[index] = updated;
+  store.set(sessionId, nextList);
+  try {
+    persistSession(sessionId);
+  } catch (error) {
+    store.set(sessionId, prev);
+    throw error;
+  }
+  return updated;
+}
+
+/**
+ * Add user-approved scope files to an active force lock. Accepts ANY number of files;
+ * scope files extend the write allowance beyond the locked `expectedFile` and can only
+ * reach this function through the operator gate in todo_scope_add (agent-side) or a
+ * forceLock PATCH (user-side). Entries already covered are skipped (idempotent).
+ */
+export function addTodoScopeFiles(sessionId: string, todoId: string, rawFiles: string[]): Todo {
+  const todos = loadSession(sessionId);
+  const index = todos.findIndex((entry) => entry.id === todoId);
+  if (index < 0) throw new Error(`Unknown todo id: ${todoId}`);
+  const current = todos[index];
+  if (current.state === 'completed' || current.done) {
+    throw new Error(`Todo "${todoId}" is already completed — its Force lock is released.`);
+  }
+  if (!current.forceLock?.active || !current.forceLock.expectedFile) {
+    throw new Error(`Todo "${todoId}" has no active Force lock — only the user can activate it.`);
+  }
+  const additions = normalizeScopeFileList(rawFiles, current.forceLock.expectedFile);
+  const existing = current.forceLock.scopeFiles ?? [];
+  const merged = [...existing];
+  for (const entry of additions) {
+    if (!merged.some((known) => matchesExpectedFile(entry, known))) merged.push(entry);
+  }
+  if (merged.length === existing.length) {
+    return current; // Nothing new — idempotent no-op.
+  }
+  const updated: Todo = {
+    ...current,
+    forceLock: {
+      ...current.forceLock,
+      scopeFiles: merged,
+    },
+    updatedAt: Date.now(),
+  };
+  const prev = [...todos];
+  const nextList = [...todos];
+  nextList[index] = updated;
+  store.set(sessionId, nextList);
+  try {
+    persistSession(sessionId);
+  } catch (error) {
+    store.set(sessionId, prev);
+    throw error;
+  }
+  return updated;
+}
+
+/**
+ * Record accepted delivered files onto a todo (append or update by normalized path).
+ * Called after a user-approved `agent__todo_delivery` batch or `agent__todo_update` submission.
+ */
+export function recordTodoDeliveredFiles(
+  sessionId: string,
+  todoId: string,
+  entries: TodoDeliveredFile[],
+): Todo {
+  const todos = loadSession(sessionId);
+  const index = todos.findIndex((entry) => entry.id === todoId);
+  if (index < 0) throw new Error(`Unknown todo id: ${todoId}`);
+  const current = todos[index];
+  const normalizedIncoming = normalizeTodoDeliveredFiles(entries);
+  if (normalizedIncoming.length === 0) return current;
+
+  const byFile = new Map<string, TodoDeliveredFile>();
+  for (const existing of current.deliveredFiles ?? []) {
+    const key = normalizeFilePathForMatch(existing.file);
+    if (key) byFile.set(key, existing);
+  }
+  for (const item of normalizedIncoming) {
+    byFile.set(item.file, item);
+  }
+
+  const updated: Todo = {
+    ...current,
+    deliveredFiles: [...byFile.values()],
+    updatedAt: Date.now(),
+  };
   const prev = [...todos];
   const nextList = [...todos];
   nextList[index] = updated;
@@ -519,10 +680,10 @@ const STATE_LABEL: Record<TodoState, string> = {
   completed: 'x',
 };
 
-export function renderTodosForContext(todos: Todo[]): string {
+export function renderTodosForContext(todos: Todo[], options?: { onlyOpen?: boolean }): string {
   if (todos.length === 0) return '(no standalone todos)';
   const open = todos.filter((todo) => todo.state !== 'completed');
-  const done = todos.filter((todo) => todo.state === 'completed');
+  const done = options?.onlyOpen ? [] : todos.filter((todo) => todo.state === 'completed');
   const render = (todo: Todo) => {
     const marker = STATE_LABEL[todo.state];
     const live = todo.state === 'in_progress' && todo.activeForm ? ' — doing: ' + todo.activeForm : '';

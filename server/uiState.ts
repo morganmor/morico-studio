@@ -16,6 +16,8 @@ export const UI_STATE_KEYS = [
   
   'ambient',
   
+  'wallpaper',
+  
   'reduceMotion',
   
   'confirmDel',

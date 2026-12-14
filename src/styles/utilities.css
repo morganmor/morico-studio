@@ -1,0 +1,95 @@
+.composer-shell{padding:0 var(--pad-x) 14px}
+@media (max-width:900px){
+  :root{--pad-x:20px}
+}
+@media (max-width:768px){
+  :root{--pad-x:14px}
+}
+
+.w-full{width:100%}.min-w-0{min-width:0}.h-4{height:16px}.w-4{width:16px}
+.order-first{order:-9999}.ml-auto{margin-left:auto}
+.relative{position:relative}.absolute{position:absolute}.fixed{position:fixed}
+.hidden{display:none}.grid{display:grid}.isolate{isolation:isolate}
+.break-words{overflow-wrap:break-word}.whitespace-pre-wrap{white-space:pre-wrap}
+
+.view-enter{animation:vin .38s var(--ease)}
+
+@media (max-width:1100px){
+  .dock{position:fixed;right:0;top:0;bottom:0;z-index:45;width:min(380px,92vw)!important;opacity:1!important;padding:10px;transform:translateX(105%);transition:transform .32s var(--ease)}
+  .dock-in{width:100%;border-radius:var(--r-xl);background:rgb(var(--c-canvas));border:1px solid var(--line);box-shadow:var(--sh2);padding:0 8px}
+  .dock-open .dock{transform:none}
+  #rsDock{display:none}
+  .app{padding-right:0}
+  .dock-open .scrim{opacity:1;pointer-events:auto}
+  .kpis{grid-template-columns:repeat(2,minmax(0,1fr))}
+}
+@media (max-width:768px){
+  .app{padding:0}
+  .work{border-radius:0;border:0}
+  .rail{position:fixed;left:0;top:0;bottom:0;z-index:46;width:min(300px,86vw)!important;background:rgb(var(--c-canvas));border-right:1px solid var(--line);transform:translateX(-105%);transition:transform .32s var(--ease)}
+  .rail .rail-full{display:flex!important}.rail .rail-mini{display:none!important}
+  .nav-open .rail{transform:none}
+  .nav-open .scrim{opacity:1;pointer-events:auto}
+  #rsRail{display:none}
+  .rail-sm .work{margin-left:0}
+  .thread,.cdock,.suggest,.composer-shell{padding-left:14px;padding-right:14px}
+  .page{padding:14px 16px 40px}
+  .grid2{grid-template-columns:1fr}
+  .cprail,.hint,.crumb{display:none}
+  .pill.tools span:not(.tcount),.composer-flat-btn.tools span,.sep2,#modelEff{display:none}
+  .pill.model .mn,.composer-flat-btn.model .mn{max-width:110px}
+  .themes{grid-template-columns:repeat(2,1fr)}
+  .set-row{flex-wrap:wrap}.set-row .seg{width:100%}
+}
+@media (max-width:560px){
+  .suggest{grid-template-columns:1fr}
+  .kpis{grid-template-columns:1fr 1fr}
+  .kv{font-size:22px}
+  .modal{align-items:flex-end;padding:0}
+  #m-palette{align-items:flex-end;padding-top:0}
+  .mpanel{width:100%;border-radius:var(--r-xl) var(--r-xl) 0 0;max-height:88vh}
+  .greet{font-size:22px}
+  .ub{max-width:92%}
+  .tiles{grid-template-columns:repeat(2,1fr)}
+}
+
+.reduce *,.reduce *::before,.reduce *::after{animation-duration:.001ms!important;animation-iteration-count:1!important;transition-duration:.001ms!important;scroll-behavior:auto!important}
+.reduce .toast .tprog{animation-duration:var(--dur,4s)!important}
+.reduce .ambient{display:none}
+::view-transition-old(root),::view-transition-new(root){animation:none;mix-blend-mode:normal}
+
+.surface-card{border-radius:var(--r-lg);border:1px solid var(--line);background:rgb(var(--c-paper))}
+.user-bubble{background-color:rgb(var(--c-bubble))}
+.icon-button{display:inline-flex;width:32px;height:32px;flex-shrink:0;align-items:center;justify-content:center;border-radius:var(--r-sm);color:var(--muted);transition:background .15s,color .15s}
+.icon-button:hover{background-color:rgb(var(--c-ink)/.07);color:rgb(var(--c-ink))}
+.icon-button:disabled{pointer-events:none;opacity:.45}
+.pill-button{display:inline-flex;align-items:center;gap:7px;height:30px;padding:0 11px;border-radius:var(--r-md);font-size:13px;font-weight:500;transition:background .15s,color .15s;border:1px solid var(--line);background:transparent;color:var(--muted)}
+.pill-button:disabled{pointer-events:none;opacity:.45}
+.field-label{display:block;margin-bottom:6px;font-size:12px;font-weight:500;color:var(--muted)}
+.cat-eye-cursor{display:inline-block;width:7px;height:12px;margin-left:5px;background:currentColor;animation:cat-eye-cursor 1s steps(2,start) infinite}
+
+@keyframes cat-eye-cursor {
+  to {
+    visibility: hidden;
+  }
+}
+
+.scrollbar-none {
+  scrollbar-width: none;
+}
+.scrollbar-none::-webkit-scrollbar {
+  display: none;
+}
+
+.retro-text {
+  background-image: linear-gradient(
+    100deg,
+    #ff7e00 0%,
+    #ffc20e 55%,
+    #b15700 100%
+  );
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  filter: drop-shadow(0 0 6px rgb(255 126 0 / 0.35));
+}

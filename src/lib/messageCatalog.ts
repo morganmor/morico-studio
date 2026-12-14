@@ -78,6 +78,19 @@ export const MESSAGE_CATALOG = {
   'attachments.readFailed': { text: 'Could not read {name}.', tone: 'error', surface: 'notice' },
 
   'appearance.textSizeSet': { text: 'Text size set to {label}.', tone: 'success', surface: 'notice' },
+  'wallpaper.saved': { text: 'Background image copied into Moriko storage.', tone: 'success', surface: 'notice' },
+  'wallpaper.removed': { text: 'Background image removed.', tone: 'info', surface: 'notice' },
+  'wallpaper.uploadFailed': { text: 'Could not save background image.', tone: 'error', surface: 'notice' },
+  'wallpaper.invalidType': {
+    text: 'Please choose a PNG, JPG, WebP, GIF, AVIF, or BMP image.',
+    tone: 'error',
+    surface: 'notice',
+  },
+  'wallpaper.tooLarge': {
+    text: 'Image is larger than 25 MB.',
+    tone: 'error',
+    surface: 'notice',
+  },
 
   'goal.updateFailed': { text: 'Could not update the goal.', tone: 'error', surface: 'notice' },
   'goal.deleted': { text: 'Goal deleted.', tone: 'success', surface: 'notice' },
@@ -223,6 +236,9 @@ export const MESSAGE_CATALOG = {
   'settings.visionSaveFailed': { text: 'Failed to save vision configuration.', tone: 'error', surface: 'notice' },
   'settings.retentionSaveFailed': { text: 'Could not save the retention setting.', tone: 'error', surface: 'notice' },
   'settings.muteOutputFailed': { text: 'Could not update Mute Output.', tone: 'error', surface: 'notice' },
+  'settings.gateAutoDecisionFailed': { text: 'Could not update Gate Auto-Decision.', tone: 'error', surface: 'notice' },
+  'settings.classifierSaved': { text: 'Classifier settings saved.', tone: 'success', surface: 'notice' },
+  'settings.classifierSaveFailed': { text: 'Could not update Classifier settings.', tone: 'error', surface: 'notice' },
 
   'export.conversationDone': {
     text: 'Conversation exported — import the file on any Moriko instance.',

@@ -1,21 +1,26 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
-import { Download, Folder, Loader2, MessageSquare, Palette, Plug, RotateCcw, Upload } from './icons';
+import { Download, Filter, Folder, ImagePlus, Loader2, MessageSquare, Palette, Plug, RotateCcw, ToyBrick, Trash2, Upload } from './icons';
 import { DIcon } from './designIcons';
 import { SHORTCUT_GROUPS } from './ShortcutsDialog';
 
 import {
+  fetchHarnessGateAutoDecisionApi,
+  fetchPendingOperatorGates,
   fetchStorageLocation,
   reloadHarness,
   saveStorageLocation,
+  setHarnessGateAutoDecisionApi,
   type StorageLocationView,
 } from '../lib/api';
 import { exportAll, importBundle } from '../lib/exportImport';
 import { isMotionReduced } from '../lib/appearance';
+import { AutoDecisionBucketCard } from './AutoDecisionBucketCard';
+import { Classifier } from './Classifier';
 import { McpServersCard } from './McpServersCard';
 import { McpBridgeCard } from './McpBridgeCard';
 import { isPhantomConversation, useStore } from '../store/useStore';
-import type { Accent, Density, FontFamily, ThemeMode } from '../types';
+import type { Accent, Density, FontFamily, GateAutoDecisionMode, ThemeMode } from '../types';
 import { Tip, Modal, Toggle } from './ui';
 
 
@@ -91,6 +96,377 @@ const DENSITY_SEG: Array<{ value: Density; label: string }> = [
   { value: 'compact', label: 'Compact' },
 ];
 
+const GATE_AUTO_DECISION_SEG: Array<{ value: GateAutoDecisionMode; label: string }> = [
+  { value: 'off', label: 'Off' },
+  { value: 'accept', label: 'Accept (1m)' },
+  { value: 'reject', label: 'Decline (1m)' },
+];
+
+const WALLPAPER_ACCEPT = 'image/png,image/jpeg,image/webp,image/gif,image/avif,image/bmp,.png,.jpg,.jpeg,.webp,.gif,.avif,.bmp';
+
+const WALLPAPER_ANCHORS: ReadonlyArray<{ x: number; y: number; label: string }> = [
+  { x: 0, y: 0, label: 'Top left' },
+  { x: 50, y: 0, label: 'Top center' },
+  { x: 100, y: 0, label: 'Top right' },
+  { x: 0, y: 50, label: 'Middle left' },
+  { x: 50, y: 50, label: 'Center' },
+  { x: 100, y: 50, label: 'Middle right' },
+  { x: 0, y: 100, label: 'Bottom left' },
+  { x: 50, y: 100, label: 'Bottom center' },
+  { x: 100, y: 100, label: 'Bottom right' },
+];
+
+function formatWallpaperBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function WallpaperAppearanceSection() {
+  const wallpaper = useStore((state) => state.wallpaper);
+  const wallpaperAsset = useStore((state) => state.wallpaperAsset);
+  const wallpaperLoaded = useStore((state) => state.wallpaperLoaded);
+  const wallpaperUploading = useStore((state) => state.wallpaperUploading);
+  const wallpaperOptimizing = useStore((state) => state.wallpaperOptimizing);
+  const loadWallpaperAsset = useStore((state) => state.loadWallpaperAsset);
+  const uploadWallpaper = useStore((state) => state.uploadWallpaper);
+  const removeWallpaper = useStore((state) => state.removeWallpaper);
+  const updateWallpaper = useStore((state) => state.updateWallpaper);
+  const resetWallpaperAppearance = useStore((state) => state.resetWallpaperAppearance);
+
+  const inputRef = useRef<HTMLInputElement>(null);
+  const [dragging, setDragging] = useState(false);
+  const [previewFocused, setPreviewFocused] = useState(false);
+
+  useEffect(() => {
+    if (!wallpaperLoaded) {
+      void loadWallpaperAsset();
+    }
+  }, [wallpaperLoaded, loadWallpaperAsset]);
+
+  const handleFile = (file: File | undefined | null) => {
+    if (!file || wallpaperUploading) return;
+    void uploadWallpaper(file);
+  };
+
+  const onDragOver = (event: React.DragEvent) => {
+    event.preventDefault();
+    if (!dragging) setDragging(true);
+  };
+
+  const onDragLeave = (event: React.DragEvent) => {
+    if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+      setDragging(false);
+    }
+  };
+
+  const onDrop = (event: React.DragEvent) => {
+    event.preventDefault();
+    setDragging(false);
+    const file = event.dataTransfer.files?.[0];
+    handleFile(file);
+  };
+
+  const previewStyle: React.CSSProperties = {
+    '--wp-pos-x': `${wallpaper.focalX}%`,
+    '--wp-pos-y': `${wallpaper.focalY}%`,
+    '--wp-focus-dim': String(wallpaper.focusDim),
+    '--wp-idle-dim': String(wallpaper.idleDim),
+    '--wp-ui-focus-alpha': String(wallpaper.surfaceContrast),
+  } as React.CSSProperties;
+
+  const previewSharpUrl = wallpaperAsset?.variants?.['preview-sharp']?.url ?? null;
+  const previewBlurUrl = wallpaperAsset?.variants?.['preview-blur']?.url ?? null;
+
+  const metaParts: string[] = [];
+  if (wallpaperAsset?.width && wallpaperAsset?.height) {
+    metaParts.push(`${wallpaperAsset.width} × ${wallpaperAsset.height}`);
+  }
+  if (wallpaperAsset?.byteSize) {
+    metaParts.push(formatWallpaperBytes(wallpaperAsset.byteSize));
+  }
+  metaParts.push('Stored copy in harness');
+
+  return (
+    <div className="set-sec">
+      <div className="lab">Background image</div>
+      <input
+        ref={inputRef}
+        type="file"
+        accept={WALLPAPER_ACCEPT}
+        hidden
+        onChange={(event) => {
+          const file = event.target.files?.[0];
+          event.target.value = '';
+          handleFile(file);
+        }}
+      />
+
+      {!wallpaperAsset ? (
+        <div
+          className={`wp-drop${dragging ? ' drag' : ''}`}
+          onDragOver={onDragOver}
+          onDragLeave={onDragLeave}
+          onDrop={onDrop}
+        >
+          <span className="wp-drop-ico" aria-hidden="true">
+            {wallpaperUploading ? (
+              <Loader2 className="ic spin" />
+            ) : (
+              <ImagePlus className="ic" />
+            )}
+          </span>
+          <p className="wp-drop-title">
+            {wallpaperUploading ? 'Saving copy to harness storage…' : 'Choose a local background image'}
+          </p>
+          <p className="wp-drop-sub">
+            Drop an image here or browse your computer (PNG, JPG, WebP, GIF, AVIF, BMP up to 25 MB).
+            Moriko saves its own copy in harness storage and auto-fits without stretching.
+          </p>
+          <button
+            type="button"
+            className="btn sm"
+            disabled={wallpaperUploading}
+            onClick={() => inputRef.current?.click()}
+            style={{ marginTop: 4 }}
+          >
+            <Upload className="ic" aria-hidden="true" />
+            Choose image
+          </button>
+        </div>
+      ) : (
+        <div
+          className={`wp-card${dragging ? ' drag' : ''}`}
+          onDragOver={onDragOver}
+          onDragLeave={onDragLeave}
+          onDrop={onDrop}
+        >
+          <div
+            className={`wp-preview${wallpaper.dynamicBlur ? ' wp-dynamic' : ''}${wallpaper.dynamicBlur && previewFocused ? ' wp-focus-active' : ''}${!wallpaper.enabled ? ' is-off' : ''}`}
+            style={previewStyle}
+            onPointerDown={(event) => {
+              if (!wallpaper.enabled || !wallpaper.dynamicBlur || event.button !== 0) return;
+              const targetEl = event.target instanceof Element ? event.target : null;
+              setPreviewFocused(Boolean(targetEl?.closest('.wp-preview-chat')));
+            }}
+          >
+            {previewSharpUrl ? (
+              <>
+                <img
+                  className="wp-preview-img wp-preview-img-sharp"
+                  src={previewSharpUrl}
+                  alt="Workspace background preview"
+                  decoding="async"
+                  draggable={false}
+                />
+                {previewBlurUrl ? (
+                  <img
+                    className="wp-preview-img wp-preview-img-blur"
+                    src={previewBlurUrl}
+                    alt=""
+                    aria-hidden="true"
+                    decoding="async"
+                    draggable={false}
+                  />
+                ) : null}
+              </>
+            ) : (
+              <div className="wp-preview-loading" aria-live="polite">
+                <Loader2 className="ic spin" aria-hidden="true" />
+                <span>Optimizing preview…</span>
+              </div>
+            )}
+            <div className="wp-preview-scrim" aria-hidden="true" />
+            <div className="wp-preview-topbar" aria-hidden="true">
+              <span className="wp-preview-bar-pill" style={{ width: 64 }} />
+              <span style={{ display: 'flex', gap: 4 }}>
+                <span className="wp-preview-bar-pill" style={{ width: 14 }} />
+                <span className="wp-preview-bar-pill" style={{ width: 14 }} />
+              </span>
+            </div>
+            <div className="wp-preview-stage">
+              <div className="wp-preview-chat" title="Click here to blur; click outside on the wallpaper to clear">
+                <div className="wp-preview-cards">
+                  <span className="wp-preview-pill user" />
+                  <span className="wp-preview-pill" style={{ width: '82%' }} />
+                  <span className="wp-preview-pill" style={{ width: '68%' }} />
+                </div>
+                <div className="wp-preview-composer">
+                  <span className="wp-preview-bar-pill" style={{ width: 54, opacity: 0.55 }} />
+                  <span className="wp-preview-send" />
+                </div>
+              </div>
+            </div>
+            <span className="wp-preview-hint">
+              {wallpaperOptimizing && !previewSharpUrl
+                ? 'Optimizing variants…'
+                : !wallpaper.enabled
+                  ? 'Background hidden'
+                  : wallpaper.dynamicBlur
+                    ? previewFocused
+                      ? 'Blurred · click wallpaper to clear'
+                      : 'Clear · click chat to blur'
+                    : 'Auto-fit cover'}
+            </span>
+          </div>
+
+          <div className="wp-meta-row">
+            <div className="wp-meta-info">
+              <span className="wp-meta-name" title={wallpaperAsset.originalName}>
+                {wallpaperAsset.originalName}
+              </span>
+              <span className="wp-meta-sub">{metaParts.join(' · ')}</span>
+            </div>
+            <div className="wp-meta-acts">
+              <button
+                type="button"
+                className="btn ghost xs"
+                disabled={wallpaperUploading}
+                onClick={() => inputRef.current?.click()}
+              >
+                {wallpaperUploading ? (
+                  <Loader2 className="ic spin" aria-hidden="true" />
+                ) : (
+                  <Upload className="ic" aria-hidden="true" />
+                )}
+                Replace
+              </button>
+              <button
+                type="button"
+                className="btn danger xs"
+                disabled={wallpaperUploading}
+                onClick={() => void removeWallpaper()}
+              >
+                <Trash2 className="ic" aria-hidden="true" />
+                Remove
+              </button>
+            </div>
+          </div>
+
+          <div style={{ display: 'flex', flexDirection: 'column' }}>
+            <div className="set-row">
+              <div className="min0">
+                <b>Show background</b>
+                <span>Keep the stored copy in harness storage while toggling visibility.</span>
+              </div>
+              <Toggle
+                hideLabel
+                label="Show background"
+                checked={wallpaper.enabled}
+                onChange={(enabled) => updateWallpaper({ enabled })}
+              />
+            </div>
+
+            <div className="set-row">
+              <div className="min0">
+                <b>Click-to-focus blur</b>
+                <span>Click inside the conversation to blur the background; click outside on the wallpaper to clear it.</span>
+              </div>
+              <Toggle
+                hideLabel
+                label="Click-to-focus blur"
+                checked={wallpaper.dynamicBlur}
+                onChange={(dynamicBlur) => updateWallpaper({ dynamicBlur })}
+              />
+            </div>
+
+            <div className="set-row">
+              <div className="min0">
+                <b>Auto-fit focal anchor</b>
+                <span>Always keeps original aspect ratio without stretching or warping.</span>
+              </div>
+              <div className="wp-anchor-grid" role="radiogroup" aria-label="Background focal point">
+                {WALLPAPER_ANCHORS.map((anchor) => {
+                  const active = wallpaper.focalX === anchor.x && wallpaper.focalY === anchor.y;
+                  return (
+                    <button
+                      key={`${anchor.x}-${anchor.y}`}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      aria-label={anchor.label}
+                      title={anchor.label}
+                      className="wp-anchor-dot"
+                      onClick={() => updateWallpaper({ focalX: anchor.x, focalY: anchor.y })}
+                    />
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 12, paddingTop: 4 }}>
+            {wallpaper.dynamicBlur ? (
+              <>
+                <SliderRow
+                  label="Focus blur"
+                  value={wallpaper.focusBlur}
+                  min={8}
+                  max={40}
+                  step={1}
+                  format={(value) => `${value}px`}
+                  hint="Blur intensity after clicking inside the conversation area."
+                  onChange={(focusBlur) => updateWallpaper({ focusBlur })}
+                />
+                <SliderRow
+                  label="Focus dim"
+                  value={wallpaper.focusDim}
+                  min={0}
+                  max={0.8}
+                  step={0.02}
+                  format={(value) => `${Math.round(value * 100)}%`}
+                  hint="Background contrast dim while focused on the conversation."
+                  onChange={(focusDim) => updateWallpaper({ focusDim })}
+                />
+              </>
+            ) : null}
+            <SliderRow
+              label={wallpaper.dynamicBlur ? 'Clear dim' : 'Background dim'}
+              value={wallpaper.idleDim}
+              min={0}
+              max={0.6}
+              step={0.02}
+              format={(value) => `${Math.round(value * 100)}%`}
+              hint={
+                wallpaper.dynamicBlur
+                  ? 'Subtle veil after clicking outside on the open wallpaper.'
+                  : 'Steady contrast veil over the background image.'
+              }
+              onChange={(idleDim) => updateWallpaper({ idleDim })}
+            />
+            <SliderRow
+              label="Card surface opacity"
+              value={wallpaper.surfaceContrast}
+              min={0.4}
+              max={1}
+              step={0.02}
+              format={(value) => `${Math.round(value * 100)}%`}
+              hint="Opacity of individual floating cards and composer over the open background."
+              onChange={(surfaceContrast) => updateWallpaper({ surfaceContrast })}
+            />
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, paddingTop: 2 }}>
+            <p style={{ margin: 0, flex: 1, minWidth: 0, fontSize: 11, lineHeight: 1.45, color: 'var(--faint)' }}>
+              Top bar keeps a fixed light frosted blur for consistent contrast and cannot be changed.
+            </p>
+            <button
+              type="button"
+              onClick={resetWallpaperAppearance}
+              className="btn ghost xs"
+              style={{ flexShrink: 0, width: 'auto', fontSize: 11, gap: 4 }}
+            >
+              <RotateCcw className="ic" style={{ width: 12, height: 12 }} aria-hidden="true" />
+              Reset
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 
 function SliderRow({
   label,
@@ -140,11 +516,13 @@ function SegControl<T extends string>({
   options,
   onChange,
   label,
+  style,
 }: {
   value: T;
   options: ReadonlyArray<{ value: T; label: string }>;
   onChange: (value: T) => void;
   label: string;
+  style?: React.CSSProperties;
 }) {
   const rootRef = useRef<HTMLDivElement>(null);
   const indRef = useRef<HTMLSpanElement>(null);
@@ -169,7 +547,7 @@ function SegControl<T extends string>({
   }, [layout]);
 
   return (
-    <div ref={rootRef} className="seg sm" role="radiogroup" aria-label={label}>
+    <div ref={rootRef} className="seg sm" role="radiogroup" aria-label={label} style={style}>
       <span ref={indRef} className="ind" aria-hidden="true" />
       {options.map((option) => (
         <button
@@ -309,28 +687,92 @@ function StorageLocationSection() {
   );
 }
 
-type SettingsTab = 'appearance' | 'mcp' | 'storage' | 'conversations' | 'shortcuts';
+function ToolsConfigurationSection() {
+  const gateAutoDecision = useStore((state) => state.gateAutoDecision);
+  const setGateAutoDecision = useStore((state) => state.setGateAutoDecision);
+  const setPendingOperatorGates = useStore((state) => state.setPendingOperatorGates);
+  const showNotice = useStore((state) => state.showNotice);
+  const [busy, setBusy] = useState(false);
 
+  useEffect(() => {
+    let cancelled = false;
+    void fetchHarnessGateAutoDecisionApi()
+      .then((serverMode) => {
+        if (!cancelled) setGateAutoDecision(serverMode);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [setGateAutoDecision]);
 
-const NAV_GROUPS: Array<{ label: string; items: Array<{ id: SettingsTab; label: string; icon: ReactNode }> }> = [
-  {
-    label: 'General',
-    items: [
-      { id: 'appearance', label: 'Appearance', icon: <Palette className="ic" aria-hidden="true" /> },
-      { id: 'shortcuts', label: 'Keyboard', icon: <DIcon name="keyboard" className="ic" aria-hidden="true" /> },
-    ],
-  },
-  {
-    label: 'Integrations',
-    items: [{ id: 'mcp', label: 'MCP servers', icon: <Plug className="ic" aria-hidden="true" /> }],
-  },
-  {
-    label: 'Data',
-    items: [
-      { id: 'storage', label: 'Storage', icon: <Folder className="ic" aria-hidden="true" /> },
-      { id: 'conversations', label: 'Conversations', icon: <MessageSquare className="ic" aria-hidden="true" /> },
-    ],
-  },
+  const handleModeChange = (next: GateAutoDecisionMode) => {
+    if (busy || next === gateAutoDecision) return;
+    const prev = gateAutoDecision;
+    setGateAutoDecision(next);
+    setBusy(true);
+    void setHarnessGateAutoDecisionApi(next)
+      .then(async () => {
+        try {
+          const freshGates = await fetchPendingOperatorGates();
+          setPendingOperatorGates(freshGates);
+        } catch {
+        }
+      })
+      .catch((error: unknown) => {
+        setGateAutoDecision(prev);
+        showNotice('settings.gateAutoDecisionFailed', undefined, {
+          detail: error instanceof Error ? error.message : String(error),
+        });
+      })
+      .finally(() => {
+        setBusy(false);
+      });
+  };
+
+  return (
+    <div className="set-panel">
+      <div className="set-head">
+        <h3>Tools Configuration</h3>
+        <p>Harness automation rules for operator gates and tool requests.</p>
+      </div>
+      <div className="set-sec">
+        <div className="lab">Operator gates</div>
+        <div className="set-row">
+          <div className="min0">
+            <b>Auto-decision timeout (1 minute)</b>
+            <span>
+              {gateAutoDecision === 'accept'
+                ? 'Automatically Accept enabled panels in the Auto-Decision Bucket below after 60s of no response.'
+                : gateAutoDecision === 'reject'
+                  ? 'Automatically Decline enabled panels in the Auto-Decision Bucket below after 60s of no response.'
+                  : 'Manual mode — all Accept/Decline panels wait indefinitely until you click Accept or Decline.'}
+            </span>
+          </div>
+          <SegControl
+            label="Auto-decision timeout"
+            value={gateAutoDecision}
+            options={GATE_AUTO_DECISION_SEG}
+            onChange={handleModeChange}
+            style={{ width: 268, flexShrink: 0, opacity: busy ? 0.6 : 1, pointerEvents: busy ? 'none' : undefined }}
+          />
+        </div>
+      </div>
+      <AutoDecisionBucketCard mode={gateAutoDecision} />
+    </div>
+  );
+}
+
+type SettingsTab = 'appearance' | 'shortcuts' | 'tools-config' | 'classifier' | 'mcp' | 'storage' | 'conversations';
+
+const NAV_ITEMS: Array<{ id: SettingsTab; label: string; icon: ReactNode }> = [
+  { id: 'appearance', label: 'Appearance', icon: <Palette className="ic" aria-hidden="true" /> },
+  { id: 'shortcuts', label: 'Keyboard', icon: <DIcon name="keyboard" className="ic" aria-hidden="true" /> },
+  { id: 'tools-config', label: 'Tools Configuration', icon: <ToyBrick className="ic" aria-hidden="true" /> },
+  { id: 'classifier', label: 'Classifier', icon: <Filter className="ic" aria-hidden="true" /> },
+  { id: 'mcp', label: 'MCP servers', icon: <Plug className="ic" aria-hidden="true" /> },
+  { id: 'storage', label: 'Storage', icon: <Folder className="ic" aria-hidden="true" /> },
+  { id: 'conversations', label: 'Conversations', icon: <MessageSquare className="ic" aria-hidden="true" /> },
 ];
 
 interface SettingsDialogProps {
@@ -389,21 +831,16 @@ export function SettingsDialog({ open, onClose }: SettingsDialogProps) {
     >
       <div className="set-body">
         <nav className="set-nav" role="tablist" aria-label="Settings sections">
-          {NAV_GROUPS.map((group) => (
-            <div key={group.label}>
-              <div className="gl">{group.label}</div>
-              {group.items.map((item) => (
-                <button
-                  key={item.id}
-                  role="tab"
-                  aria-selected={tab === item.id}
-                  onClick={() => setTab(item.id)}
-                >
-                  {item.icon}
-                  {item.label}
-                </button>
-              ))}
-            </div>
+          {NAV_ITEMS.map((item) => (
+            <button
+              key={item.id}
+              role="tab"
+              aria-selected={tab === item.id}
+              onClick={() => setTab(item.id)}
+            >
+              {item.icon}
+              {item.label}
+            </button>
           ))}
         </nav>
 
@@ -449,6 +886,7 @@ export function SettingsDialog({ open, onClose }: SettingsDialogProps) {
                   ))}
                 </div>
               </div>
+              <WallpaperAppearanceSection />
               <div className="set-sec">
                 <div className="lab">Interface</div>
                 <div className="set-row">
@@ -534,6 +972,10 @@ export function SettingsDialog({ open, onClose }: SettingsDialogProps) {
               </div>
             </div>
           )}
+
+          {tab === 'tools-config' && <ToolsConfigurationSection />}
+
+          {tab === 'classifier' && <Classifier />}
 
           {tab === 'mcp' && (
             <div className="set-panel">

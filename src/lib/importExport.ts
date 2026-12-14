@@ -112,6 +112,11 @@ function sanitizeSettings(value: unknown): ChatSettings {
     probation: {
       enabled: raw.probation?.enabled === true,
     },
+    muteOutput: raw.muteOutput === true,
+    gateAutoDecision:
+      raw.gateAutoDecision === 'accept' || raw.gateAutoDecision === 'reject'
+        ? raw.gateAutoDecision
+        : 'off',
   };
 }
 
@@ -392,6 +397,9 @@ function sanitizeTurn(value: unknown, index: number): Turn | null {
       : {}),
     ...(kind === 'probation' && raw.outputFrozenMeta
       ? { outputFrozenMeta: { content: asString(raw.outputFrozenMeta.content) } }
+      : {}),
+    ...(raw.mutedMeta
+      ? { mutedMeta: { content: asString(raw.mutedMeta.content) } }
       : {}),
     ...(kind === 'restore' && raw.restoreMeta
       ? {

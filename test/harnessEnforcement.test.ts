@@ -207,7 +207,7 @@ test('Strict supervision never blocks, locks or rolls back a mutation, and files
 
     // Shell writes are allowed and can target a file that was already written.
     const shell = await callAgentTool(
-      'agent__run',
+      'agent__shell_run',
       { command: 'echo hacked > src/lib/math.ts' },
       ctx,
     );

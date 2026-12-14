@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { statSync } from 'node:fs';
 import { open as openFileAsync, stat as statAsync } from 'node:fs/promises';
 import path from 'node:path';
 import type { HarnessToolResult, AgentToolContext } from './shared.js';
@@ -6,13 +6,16 @@ import { str, num, truncateOutput, resolveWithPermission, requireWorkspace, isLo
 import { getActiveWorkspace } from '../workspace.js';
 import { toolByName } from './registry.js';
 import { requestApproval } from '../permissions.js';
-import { formatRunOutcome, runShellCommand } from '../exec.js';
+import { formatRunOutcome } from '../exec.js';
 import { auditToolCall } from '../audit.js';
-import { detectDangerousCommand, isDangerousShellCommand } from './dangerousCommands.js';
+import { isDangerousShellCommand } from './dangerousCommands.js';
 
-export { detectDangerousCommand, isDangerousShellCommand };
-
-const GIT_REMOTE_SUBCOMMANDS = new Set(['clone', 'fetch', 'pull', 'push', 'ls-remote', 'submodule']);
+/**
+ * The ONLY two shell/command tools are `shell_run` (blocking) and
+ * `shell_background` (fire-and-forget). `shell_wait` only observes a background
+ * shell. Every command-execution vector outside this file was removed on
+ * purpose: the force-lock and plan-mode gates classify exactly these names.
+ */
 
 const WEB_DOWNLOAD_BINARIES = new Set([
   'curl',
@@ -276,14 +279,6 @@ export function sneakyWebRefusal(commandLine: string): string {
 }
 
 
-export function isDestructiveShellCommand(
-  commandLine: string,
-  workspaceRoot?: string,
-  initialCwd?: string,
-): boolean {
-  return isDangerousShellCommand(commandLine, workspaceRoot, initialCwd);
-}
-
 export async function approveCommand(
   tool: string,
   commandLine: string,
@@ -293,6 +288,7 @@ export async function approveCommand(
 ): Promise<boolean> {
   const mode = ctx.terminalMode ?? 'auto';
   if (mode === 'off') return false;
+  if (ctx.forceShellApproved === true && !alwaysAsk) return true;
   const root = getActiveWorkspace(ctx.sessionId)?.path ?? cwdAbsolute;
   const mustAsk = alwaysAsk || isDangerousShellCommand(commandLine, root, cwdAbsolute);
   if (mode === 'auto' && !mustAsk) return true;
@@ -303,23 +299,39 @@ export async function approveCommand(
   return decision.granted;
 }
 
-export async function runTool(args: Record<string, unknown>, ctx: AgentToolContext): Promise<HarnessToolResult> {
+/** True for the two shell-execution tools — they are hidden from the model when Terminal is OFF. */
+export function isTerminalTool(wireName: string): boolean {
+  return (
+    wireName === 'agent__shell_run' ||
+    wireName === 'agent__shell_background' ||
+    toolByName(wireName)?.terminal === true
+  );
+}
+
+function terminalOffRefusal(tool: string): HarnessToolResult {
+  return {
+    ok: false,
+    isError: true,
+    text:
+      `Terminal execution is turned OFF in the harness settings. Ask the user to enable it ` +
+      `(Tools → Terminal: Ask or Auto) if ${tool} is needed for the task.`,
+  };
+}
+
+/**
+ * shell_run — BLOCKING shell. The model stays quiet while the command runs and
+ * gets the full outcome back when it exits. Registered in the shared process
+ * registry while alive so the Processes panel sees (and can kill) it.
+ */
+export async function shellRunTool(args: Record<string, unknown>, ctx: AgentToolContext): Promise<HarnessToolResult> {
   const rawCommand = str(args, 'command').trim();
-  if (!rawCommand) return { ok: false, isError: true, text: 'run needs a "command" line.' };
+  if (!rawCommand) return { ok: false, isError: true, text: 'shell_run needs a "command" line.' };
 
   const mode = ctx.terminalMode ?? 'auto';
-  if (mode === 'off') {
-    return {
-      ok: false,
-      isError: true,
-      text:
-        'Terminal execution is turned OFF in the harness settings. Ask the user to enable it ' +
-        '(Tools → Terminal: Ask or Auto) if running commands is needed for the task.',
-    };
-  }
+  if (mode === 'off') return terminalOffRefusal('running commands');
 
   const cwdRaw = str(args, 'cwd').trim() || '.';
-  const cwd = await resolveWithPermission('run', cwdRaw, ctx);
+  const cwd = await resolveWithPermission('shell_run', cwdRaw, ctx);
   if (!statSync(cwd.absolute).isDirectory()) {
     return { ok: false, isError: true, text: `cwd "${cwd.relative}" is not a directory.` };
   }
@@ -330,7 +342,7 @@ export async function runTool(args: Record<string, unknown>, ctx: AgentToolConte
   ) {
     return { ok: false, isError: true, errorCode: 'web_access_off', text: sneakyWebRefusal(rawCommand) };
   }
-  const approved = await approveCommand('run', rawCommand, cwd.absolute, false, ctx);
+  const approved = await approveCommand('shell_run', rawCommand, cwd.absolute, false, ctx);
   if (!approved) {
     return { ok: false, isError: true, text: `The user did not approve running "${rawCommand}".` };
   }
@@ -342,7 +354,7 @@ export async function runTool(args: Record<string, unknown>, ctx: AgentToolConte
   };
   // Registered in the shared process registry while it runs: the PROCESSES
   // panel lists it and its Stop button kills the whole tree. Loaded lazily to
-  // keep the terminal policy module free of a runtime import cycle with bg-task.
+  // keep this module free of a runtime import cycle with bg-task.
   const { runTrackedCommand } = await import('./bg-task.js');
   const outcome = await runTrackedCommand(rawCommand, {
     cwd: cwd.absolute,
@@ -354,7 +366,7 @@ export async function runTool(args: Record<string, unknown>, ctx: AgentToolConte
   });
   auditToolCall({
     session: ctx.sessionId ?? 'default',
-    tool: 'run/exec',
+    tool: 'shell_run',
     ok: outcome.exitCode === 0 && !outcome.timedOut,
     durationMs: 0,
     args: `[sandbox:workspace-write] ${rawCommand}`.slice(0, 280) + ` · exit=${outcome.exitCode ?? 'signal'}` + (outcome.timedOut ? ' · TIMED OUT' : ''),
@@ -366,156 +378,133 @@ export async function runTool(args: Record<string, unknown>, ctx: AgentToolConte
   };
 }
 
-function gitRemoteUrl(repoDir: string, remoteName: string): string | null {
-  let dir = path.resolve(repoDir);
-  for (let i = 0; i < 8; i += 1) {
-    const cfgPath = path.join(dir, '.git', 'config');
-    if (existsSync(cfgPath)) {
-      try {
-        const cfg = readFileSync(cfgPath, 'utf8');
-        const escaped = remoteName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        const sectionRe = new RegExp(`\\[remote\\s+"${escaped}"\\]([\\s\\S]*?)(?:\\n\\[|$)`, 'i');
-        const m = cfg.match(sectionRe);
-        if (!m) return null;
-        const urlMatch = m[1].match(/^\s*url\s*=\s*(.+)$/m);
-        return urlMatch ? urlMatch[1].trim() : null;
-      } catch {
-        return null;
-      }
-    }
-    const parent = path.dirname(dir);
-    if (parent === dir) break;
-    dir = parent;
-  }
-  return null;
-}
+const MAX_SHELLS = 10;
 
-function isLocalOrLoopbackGitTarget(target: string, repoDir: string): boolean {
-  const t = target.trim();
-  if (!t) return false;
-  if (/^file:\/\//i.test(t)) return true;
-  if (/^https?:\/\//i.test(t)) return isLoopbackUrl(t);
-  if (/^(?:ssh|git):\/\/([^/:]+)/i.test(t)) {
-    const host = RegExp.$1.toLowerCase();
-    return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
-  }
-  if (/^[^@\s]+@([^:]+):/.test(t)) {
-    const host = RegExp.$1.toLowerCase();
-    return host === 'localhost' || host === '127.0.0.1';
-  }
-  return existsSync(path.resolve(repoDir, t));
-}
-
-function isRemoteGitDisallowed(subcommand: string, rawArgs: string[], repoDir: string): string | null {
-  if (!GIT_REMOTE_SUBCOMMANDS.has(subcommand)) return null;
-  const positional = rawArgs.filter((a) => !a.startsWith('-'));
-  if (subcommand === 'clone') {
-    const source = positional[0];
-    if (!source || !isLocalOrLoopbackGitTarget(source, repoDir)) {
-      return source || '(remote)';
-    }
-    return null;
-  }
-  if (subcommand === 'submodule') {
-    const sub = (positional[0] ?? '').toLowerCase();
-    if (sub === 'update' || sub === 'sync' || sub === 'add') {
-      const explicitUrl = positional.find((p) => /:\/\/|@[^:]+:/.test(p));
-      if (explicitUrl) return isLocalOrLoopbackGitTarget(explicitUrl, repoDir) ? null : explicitUrl;
-      const originUrl = gitRemoteUrl(repoDir, 'origin');
-      if (!originUrl || !isLocalOrLoopbackGitTarget(originUrl, repoDir)) return originUrl ?? 'origin';
-    }
-    return null;
-  }
-  const explicitTarget = positional[0];
-  if (explicitTarget) {
-    if (/:\/\/|@[^:]+:|[\\/]/.test(explicitTarget)) {
-      return isLocalOrLoopbackGitTarget(explicitTarget, repoDir) ? null : explicitTarget;
-    }
-    const remoteUrl = gitRemoteUrl(repoDir, explicitTarget);
-    if (!remoteUrl || !isLocalOrLoopbackGitTarget(remoteUrl, repoDir)) return remoteUrl ?? explicitTarget;
-    return null;
-  }
-  const originUrl = gitRemoteUrl(repoDir, 'origin');
-  if (!originUrl || !isLocalOrLoopbackGitTarget(originUrl, repoDir)) return originUrl ?? 'origin';
-  return null;
-}
-
-export async function gitTool(args: Record<string, unknown>, ctx: AgentToolContext): Promise<HarnessToolResult> {
-  const subcommand = str(args, 'subcommand').trim().toLowerCase();
-  if (!subcommand) return { ok: false, isError: true, text: 'git needs a "subcommand".' };
-
+/**
+ * shell_background — fire a command into the BACKGROUND and return immediately
+ * with its task id. The model is free to do anything else meanwhile; it can
+ * observe progress with agent__shell_wait. Stopping is the USER'S business:
+ * the Processes panel is the kill switch (no agent stop tool exists).
+ */
+export async function shellBackgroundTool(args: Record<string, unknown>, ctx: AgentToolContext): Promise<HarnessToolResult> {
   const mode = ctx.terminalMode ?? 'auto';
-  if (mode === 'off') {
-    return {
-      ok: false,
-      isError: true,
-      text:
-        'Terminal execution is turned OFF in the harness settings. Ask the user to enable it ' +
-        '(Tools → Terminal: Ask or Auto) if git operations are needed for the task.',
-    };
-  }
+  if (mode === 'off') return terminalOffRefusal('starting background shells');
 
-  const rawArgs = Array.isArray(args.args)
-    ? args.args.filter((entry): entry is string => typeof entry === 'string')
-    : [];
+  const rawCommand = str(args, 'command').trim();
+  if (!rawCommand) return { ok: false, isError: true, text: 'shell_background needs a "command" line.' };
 
-  if (subcommand === 'clone') {
-    const target = rawArgs.find((token) => !token.startsWith('-')) ?? '';
-    const isHttp = /^https?:\/\//i.test(target);
-    if (!target || (isHttp && !/^https?:\/\/[\w.-]+/i.test(target))) {
-      return { ok: false, isError: true, text: 'git clone needs an https:// (or local/loopback) repository URL.' };
-    }
-    if (!rawArgs.some((token) => /^--depth\b|^--depth$/i.test(token) || token === '--depth=1')) {
-      rawArgs.unshift('--depth', '1');
-    }
+  if (ctx.webAccess === false && isSneakyWebCommand(rawCommand)) {
+    return { ok: false, isError: true, errorCode: 'web_access_off', text: sneakyWebRefusal(rawCommand) };
   }
 
   const cwdRaw = str(args, 'cwd').trim() || '.';
-  const cwd = await resolveWithPermission('git', cwdRaw, ctx);
-  if (!statSync(cwd.absolute).isDirectory()) {
-    return { ok: false, isError: true, text: `cwd "${cwd.relative}" is not a directory.` };
+  const resolved = await resolveWithPermission('shell_background', cwdRaw, ctx);
+  if (!statSync(resolved.absolute).isDirectory()) {
+    return { ok: false, isError: true, text: `cwd "${resolved.relative}" is not a directory.` };
   }
 
-  if (ctx.webAccess === false) {
-    const blockedTarget = isRemoteGitDisallowed(subcommand, rawArgs, cwd.absolute);
-    if (blockedTarget) {
+  if (ctx.webAccess === false && (await commandTouchesWebScripts(rawCommand, resolved.absolute))) {
+    return { ok: false, isError: true, errorCode: 'web_access_off', text: sneakyWebRefusal(rawCommand) };
+  }
+
+  const { startTrackedTask, countRunningTrackedTasks } = await import('./bg-task.js');
+  if (countRunningTrackedTasks() >= MAX_SHELLS) {
+    return {
+      ok: false,
+      isError: true,
+      text: `Background shell limit reached (${MAX_SHELLS} running). Ask the user to stop one from the Processes panel first.`,
+    };
+  }
+
+  const approved = await approveCommand('shell_background', rawCommand, resolved.absolute, false, ctx);
+  if (!approved) {
+    return {
+      ok: false,
+      isError: true,
+      errorCode: 'approval_denied',
+      text: `The user did not approve starting background shell "${rawCommand}".`,
+    };
+  }
+
+  const { taskId, pid } = startTrackedTask({
+    command: rawCommand,
+    cwd: resolved.absolute,
+    cwdLabel: resolved.relative,
+    sessionId: ctx.sessionId ?? 'default',
+  });
+
+  auditToolCall({
+    session: ctx.sessionId ?? 'default',
+    tool: 'shell_background',
+    ok: true,
+    durationMs: 0,
+    args: `${rawCommand} · pid=${pid ?? 'unknown'}`,
+  });
+
+  return {
+    ok: true,
+    isError: false,
+    text:
+      `Background shell started: ${taskId}\n` +
+      `  command: ${rawCommand}\n` +
+      `  cwd: ${resolved.relative}\n` +
+      `  pid: ${pid ?? 'unknown'}\n\n` +
+      `You are free to keep working — observe it anytime with agent__shell_wait { "task_id": "${taskId}" }.\n` +
+      `Stopping is user-only: the Processes panel is the kill switch.`,
+  };
+}
+
+const WAIT_POLL_MS = 200;
+const WAIT_DEFAULT_MS = 30_000;
+const WAIT_MAX_MS = 120_000;
+
+/**
+ * shell_wait — observe a background shell: block until it exits or until
+ * timeout_ms elapses, then return status + output. Read-only; never kills.
+ */
+export async function shellWaitTool(args: Record<string, unknown>, ctx: AgentToolContext): Promise<HarnessToolResult> {
+  const { getTrackedTask, latestOwnRunningTaskId, runningTrackedTaskIds } = await import('./bg-task.js');
+
+  const taskId = str(args, 'taskId').trim();
+  let targetId = taskId;
+  if (!targetId) {
+    targetId = latestOwnRunningTaskId(ctx.sessionId) ?? '';
+    if (!targetId) {
       return {
         ok: false,
         isError: true,
-        errorCode: 'web_access_off',
-        text:
-          `Web access is OFF — "git ${subcommand}" targeting external remote "${blockedTarget}" is blocked. ` +
-          'Only local paths, file://, or localhost/loopback remotes are permitted while Web Access is disabled.',
+        text: `shell_wait needs a "task_id" from agent__shell_background (or at least one running background shell). Running: ${runningTrackedTaskIds()}.`,
       };
     }
   }
 
-  const commandLine = ['git', subcommand, ...rawArgs].join(' ');
-  const approved = await approveCommand('git', commandLine, cwd.absolute, false, ctx);
-  if (!approved) {
-    return { ok: false, isError: true, text: `The user did not approve "git ${subcommand}".` };
+  const task = getTrackedTask(targetId);
+  if (!task) {
+    return {
+      ok: false,
+      isError: true,
+      text: `No background shell with id "${targetId}". Running: ${runningTrackedTaskIds()}.`,
+    };
+  }
+  if (!task.owns(ctx.sessionId)) {
+    return { ok: false, isError: true, text: `Background shell "${targetId}" belongs to another session — it is not yours to observe.` };
   }
 
-  const gitOutcome = await runShellCommand(commandLine, {
-    cwd: cwd.absolute,
-    signal: ctx.signal,
-    sandbox: { workspaceRoot: requireWorkspace(ctx).root, policy: 'workspace-write' },
-  });
-  auditToolCall({
-    session: ctx.sessionId ?? 'default',
-    tool: 'git/exec',
-    ok: gitOutcome.exitCode === 0 && !gitOutcome.timedOut,
-    durationMs: 0,
-    args: `[sandbox:workspace-write] ${commandLine}`.slice(0, 280) + ` · exit=${gitOutcome.exitCode ?? 'signal'}` + (gitOutcome.timedOut ? ' · TIMED OUT' : ''),
-  });
+  const timeoutMs = Math.min(Math.max(num(args, 'timeoutMs') ?? WAIT_DEFAULT_MS, 0), WAIT_MAX_MS);
+  const deadline = Date.now() + timeoutMs;
+  while (!task.exited && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, WAIT_POLL_MS));
+  }
+
+  const elapsed = Math.round((Date.now() - task.startedAt) / 100) / 10;
+  const status = task.exited
+    ? `exited (code ${task.exitCode ?? 'null'}${task.endedBy ? ` · ${task.endedBy}` : ''})`
+    : `still running after ${Math.round(timeoutMs / 100) / 10}s wait`;
+  const header = `${targetId} — ${status} — ${elapsed}s elapsed — pid ${task.pid ?? 'n/a'}`;
+
   return {
-    ok: !gitOutcome.timedOut && (gitOutcome.exitCode === 0 || gitOutcome.exitCode === null),
-    isError: gitOutcome.timedOut || (gitOutcome.exitCode !== 0 && gitOutcome.exitCode !== null),
-    text: truncateOutput(formatRunOutcome(gitOutcome, commandLine)),
+    ok: true,
+    isError: false,
+    text: truncateOutput(`${header}\n${task.tailOutput() || '(no output yet)'}`),
   };
-}
-
-
-export function isTerminalTool(wireName: string): boolean {
-  return wireName === 'agent__run' || wireName === 'agent__git' || toolByName(wireName)?.terminal === true;
 }

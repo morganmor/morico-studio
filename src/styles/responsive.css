@@ -1,0 +1,192 @@
+:root {
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+}
+
+@media (pointer: coarse) {
+  .icon-button {
+    min-width: 44px;
+    min-height: 44px;
+  }
+  .pill-button {
+    min-height: 44px;
+  }
+  .field {
+    min-height: 44px;
+    font-size: 16px;
+  }
+  .m-acts {
+    opacity: 1;
+  }
+}
+
+.composer-row-1,
+.composer-row-2,
+.composer-actions {
+  display: contents;
+}
+
+.composer-row-1 > * {
+  order: 0;
+}
+.composer-row-2 > * {
+  order: 1;
+}
+.composer-actions > * {
+  order: 2;
+}
+
+.composer-controls{display:flex;align-items:center;gap:4px}
+.composer-nav{position:absolute;right:0;bottom:calc(100% + 6px);display:flex;flex-direction:row;align-items:center;gap:6px;z-index:5}
+
+@media (max-width: 1023px) {
+  .dock-card {
+    height: 100%;
+    overflow: hidden;
+    background: rgb(var(--c-canvas));
+  }
+  .notice-stack {
+    z-index: 30;
+  }
+  .rd-slot {
+    min-width: 0;
+    max-width: 46vw;
+    overflow: hidden;
+  }
+}
+
+@media (min-width: 561px) and (max-width: 1023px) {
+  .drawer-slide-right {
+    width: 100vw;
+  }
+}
+
+@media (max-width: 560px) {
+  .modal-shell {
+    padding: 0;
+    align-items: flex-end;
+  }
+  .modal-panel {
+    max-height: calc(100dvh - 1.5rem);
+    border-bottom-left-radius: 0;
+    border-bottom-right-radius: 0;
+    padding-bottom: var(--safe-bottom);
+  }
+  #moriko-session-bar {
+    height: 3rem;
+    padding-left: 0.75rem;
+    padding-right: 0.75rem;
+  }
+}
+
+@media (min-width: 561px) and (max-width: 1024px) {
+  .modal-shell {
+    padding: 0.75rem;
+  }
+}
+
+@media (max-width: 560px) {
+  .composer-controls {
+    flex-wrap: nowrap;
+    gap: 6px;
+  }
+  .composer-controls .composer-row-1,
+  .composer-controls .composer-row-2,
+  .composer-controls .composer-actions {
+    display: contents;
+  }
+  .composer-controls .composer-row-1 > * {
+    order: 0;
+  }
+  .composer-controls .composer-row-2 > * {
+    order: 1;
+  }
+  .composer-controls .composer-actions > * {
+    order: 2;
+  }
+  .composer-controls .cc-ws,
+  .composer-controls .composer-spacer,
+  .composer-controls .cc-ctx {
+    display: none;
+  }
+  .composer-controls .cc-model {
+    flex: 1 1 auto;
+    min-width: 0;
+    max-width: none;
+  }
+  .composer-controls .cc-model > button {
+    width: 100%;
+    max-width: 100%;
+    overflow: hidden;
+  }
+  .composer-controls .cc-model > button > span:first-child {
+    max-width: none;
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+  .composer-controls .cc-model > button > span:nth-child(2) {
+    display: none;
+  }
+  .composer-controls .cc-chip > button,
+  .composer-controls .cc-chip > .pill-button {
+    max-width: 100%;
+    overflow: hidden;
+  }
+
+  [data-model-popover] > [role='menu'] {
+    display: none;
+  }
+
+  [data-tools-popover],
+  [data-context-popover] {
+    position: static;
+  }
+  [data-tools-popover] > [role='menu'],
+  [data-context-popover] > [role='dialog'] {
+    position: fixed;
+    left: 8px;
+    right: 8px;
+    bottom: max(8px, var(--safe-bottom, 0px));
+    width: auto;
+    max-width: none;
+    margin-bottom: 0;
+    max-height: 72dvh;
+    overflow-y: auto;
+    z-index: 60;
+    transform: none;
+    border-radius: 16px;
+    padding: 8px;
+  }
+
+  .composer-nav {
+    left: auto;
+    right: 0;
+    top: auto;
+    bottom: 100%;
+    margin-left: 0;
+    margin-bottom: 8px;
+    transform: none;
+    flex-direction: row;
+    z-index: 10;
+  }
+
+  .composer-shell {
+    padding-left: 14px;
+    padding-right: 14px;
+  }
+}
+
+#moriko-session-bar > button {
+  flex-shrink: 0;
+}
+
+@media (hover: none) {
+  [role='tooltip'] {
+    display: none;
+  }
+  [class*='group-hover:opacity-100'] {
+    opacity: 0 !important;
+  }
+}

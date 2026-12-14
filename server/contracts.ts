@@ -2,6 +2,8 @@
 
 export type ProviderKind = 'openai' | 'gemini' | 'anthropic' | 'mistral' | '9router';
 
+export type GateAutoDecisionMode = 'off' | 'accept' | 'reject';
+
 export type ProviderPresetId =
   | 'openai'
   | 'anthropic'
@@ -234,6 +236,8 @@ export interface ChatSettingsDTO {
   };
 
   muteOutput?: boolean;
+
+  gateAutoDecision?: GateAutoDecisionMode;
   
   trust?: {
     level: 1 | 2 | 3 | 4 | 5;
@@ -318,6 +322,63 @@ export interface ContextBucketsSnapshot {
   totalTokens: number;
 }
 
+export interface LiveProbationStateDTO {
+  enabled: boolean;
+  level: 1 | 2 | 3 | 4 | 5;
+  outputFrozen: boolean;
+  evadeAt?: number;
+  continueCount?: number;
+  continueSeized?: boolean;
+}
+
+export interface LiveEnforcementStateDTO {
+  level: 0 | 1 | 2 | 3 | 4 | 5;
+  mode: 'manual' | 'auto';
+  message: string;
+}
+
+export interface WorkspacePeerSessionDTO {
+  sessionId: string;
+  conversationId: string;
+  title: string;
+  workspaceId?: string;
+  workspacePath?: string;
+  workspaceLabel?: string;
+  providerId?: string;
+  model?: string;
+  phase: 'thinking' | 'tool' | 'responding' | 'waiting_user' | 'compacting' | 'idle';
+  activeTool?: string;
+  activeTarget?: string;
+  activeTodo?: string;
+  stepCount: number;
+  diffAdded: number;
+  diffRemoved: number;
+  recentActions: string[];
+  startedAt: number;
+  lastActive: number;
+  running: boolean;
+}
+
+export interface HarnessConfigEventMetaDTO {
+  kind:
+    | 'system_prompt'
+    | 'tools_bucket'
+    | 'probation'
+    | 'enforcement'
+    | 'read_only'
+    | 'mute_output'
+    | 'workflow'
+    | 'classifier';
+  title: string;
+  summary?: string;
+  seizedTools?: string[];
+  restoredTools?: string[];
+  prevValue?: string | number | boolean;
+  nextValue?: string | number | boolean;
+  promptPreview?: string;
+  prevPromptPreview?: string;
+}
+
 export type StreamEvent =
   | { type: 'meta'; model: string; providerId: string }
   | {
@@ -328,6 +389,15 @@ export type StreamEvent =
       turnId?: string;
     }
   | { type: 'text'; delta: string }
+  | {
+      
+      type: 'muted_text';
+      delta: string;
+    }
+  | {
+      type: 'frozen_text';
+      delta: string;
+    }
   | {
       
       type: 'reasoning_start';
@@ -370,6 +440,8 @@ export type StreamEvent =
       contextLimit: number | null;
       
       ratio: number | null;
+      turnCompletionTokens?: number;
+      turnReasoningTokens?: number;
     }
   | {
       
@@ -482,6 +554,24 @@ export type StreamEvent =
       level: 'info' | 'warn' | 'block';
       text: string;
       at: number;
+      configMeta?: HarnessConfigEventMetaDTO;
+    }
+  | {
+      type: 'tools_bucket_state';
+      sessionId: string;
+      disabledTools: string[];
+      seizedTools?: string[];
+      restoredTools?: string[];
+    }
+  | {
+      type: 'probation_state';
+      sessionId: string;
+      probation: LiveProbationStateDTO;
+    }
+  | {
+      type: 'enforcement_state';
+      sessionId: string;
+      enforcement: LiveEnforcementStateDTO;
     }
   | {
       

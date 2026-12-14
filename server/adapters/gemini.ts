@@ -29,7 +29,11 @@ import {
 } from '../mcp/loop.js';
 import { createContextMeter, createTurnUsageAccumulator, type ContextMeter, type RoundUsageInput } from '../mcp/contextMeter.js';
 import { ToolBuildTracker } from './toolCallProgress.js';
-import { createAdapterOutputGate } from './muteOutput.js';
+import { createAdapterOutputGate, createLiveHarnessMonitor } from './muteOutput.js';
+import {
+  buildGeminiWireContentsWithClassifier,
+  takeEphemeralClassifierInjection,
+} from '../classifier.js';
 import { geminiToolName, toGeminiDeclaration, toGeminiDeclarationLegacy } from './geminiSchema.js';
 import {
   extractPrimaryToolError,
@@ -239,7 +243,7 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
   if (prepared.count > 0 && prepared.defs) {
     const defsChars = JSON.stringify(prepared.defs).length;
     onEvent({ type: 'context_tools', chars: defsChars });
-    meter.addToolChars(defsChars);
+    meter.addToolDefsChars(defsChars);
   }
   meter.flush(onEvent);
 
@@ -249,7 +253,9 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
     usageAcc.flush(onEvent, meter);
   };
 
-  const frozen = params.settings.trust?.outputFrozen === true;
+  const liveHarness = createLiveHarnessMonitor(params, () => {
+    activeStreamIdle?.abort();
+  });
   let choiceMade = false;
   
   const freeze = {
@@ -260,8 +266,9 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
   const completionGate = createTurnCompletionGate({
     enabled:
       params.reviewGateEnabled ??
-      Boolean(params.sessionId && settings.agentMode === true && !frozen && (settings.enforcement?.level ?? 0) < 2),
+      Boolean(params.sessionId && settings.agentMode === true && !liveHarness.isFrozen() && liveHarness.enforcementLevel() < 2),
     sessionId: params.sessionId,
+    isMuted: () => outputGate.isMuted() && !liveHarness.isFrozen(),
   });
 
   const appendGeminiUserNotice = (notice: string): void => {
@@ -275,15 +282,25 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
   };
 
   try {
-  for (;;) {
+  for (let iteration = 0; ; iteration += 1) {
     if (signal?.aborted) {
       meter.flush(onEvent);
       flushUsage();
       onEvent({ type: 'done', finishReason: 'aborted' });
       return;
     }
+    if (liveHarness.isTerminated()) {
+      meter.flush(onEvent);
+      flushUsage();
+      onEvent({ type: 'done', finishReason: 'probation_terminated' });
+      return;
+    }
+    if (liveHarness.consumeFreezeChoiceReset()) {
+      choiceMade = false;
+    }
     const liveReadOnly = isSessionReadOnly(params.sessionId);
-    if (liveReadOnly !== lastPreparedReadOnly) {
+    const readOnlyChanged = liveReadOnly !== lastPreparedReadOnly;
+    if (readOnlyChanged || liveHarness.consumeCatalogueRefresh()) {
       prepared = await prepareTools(settings, buildGeminiTools, {
         sessionId: params.sessionId,
         readOnly: liveReadOnly,
@@ -291,14 +308,16 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
       lastPreparedReadOnly = liveReadOnly;
       const defsChars = prepared.count > 0 && prepared.defs ? JSON.stringify(prepared.defs).length : 0;
       onEvent({ type: 'context_tools', chars: defsChars });
-      const notice = liveReadOnly ? LIVE_READ_ONLY_ACTIVATED_NOTICE : LIVE_READ_ONLY_RELEASED_NOTICE;
-      onEvent({
-        type: 'harness_injection',
-        id: liveReadOnly ? 'read-only-mode-live' : 'read-only-mode-released',
-        title: liveReadOnly ? 'System prompt · READ-ONLY MODE (LIVE)' : 'System prompt · WRITE/EDIT RESTORED',
-        content: notice,
-      });
-      appendGeminiUserNotice(notice);
+      if (readOnlyChanged) {
+        const notice = liveReadOnly ? LIVE_READ_ONLY_ACTIVATED_NOTICE : LIVE_READ_ONLY_RELEASED_NOTICE;
+        onEvent({
+          type: 'harness_injection',
+          id: liveReadOnly ? 'read-only-mode-live' : 'read-only-mode-released',
+          title: liveReadOnly ? 'System prompt · READ-ONLY MODE (LIVE)' : 'System prompt · WRITE/EDIT RESTORED',
+          content: notice,
+        });
+        appendGeminiUserNotice(notice);
+      }
     } else {
       prepared = await syncToolsBucketIfChanged(
         prepared,
@@ -308,13 +327,21 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
         (chars) => onEvent({ type: 'context_tools', chars }),
       );
     }
+    const muteNotice = outputGate.pollLiveNotice();
+    if (muteNotice) appendGeminiUserNotice(muteNotice);
+    const ephemeralClassifier = takeEphemeralClassifierInjection({
+      injection: reasoningBlocks.consumeClassifierInjection(),
+      isCompaction: params.isCompaction === true,
+      onEvent,
+    });
     readOnlyInterrupted = false;
     outputGate.resetRound();
     let roundText = '';
     const streamIdle = idle(signal, STREAM_IDLE_MS, 'STREAM_IDLE');
     activeStreamIdle = streamIdle;
     try {
-    const useTools = prepared.count > 0 && !forcedStop;
+    const frozenNow = liveHarness.isFrozen();
+    const useTools = prepared.count > 0 && (!forcedStop || outputGate.isMuted() || frozenNow);
 
     const generationConfig: Record<string, unknown> = {
       ...(settings.temperatureEnabled !== false ? { temperature: settings.temperature } : {}),
@@ -333,14 +360,16 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
     }
 
     const body: Record<string, unknown> = {
-      contents: convo,
+      contents: buildGeminiWireContentsWithClassifier(convo, ephemeralClassifier),
       generationConfig,
       ...(prepared.defs && useTools
         ? {
             tools: losslessDeclarations ? prepared.defs : legacyDefs(),
-            ...(frozen && !choiceMade
+            ...(frozenNow && !choiceMade
               ? { toolConfig: { functionCallingConfig: { mode: 'ANY', allowedFunctionNames: ['agent__harness_choice'] } } }
-              : {}),
+              : outputGate.shouldForceTool()
+                ? { toolConfig: { functionCallingConfig: { mode: 'ANY' } } }
+                : {}),
           }
         : {}),
     };
@@ -447,7 +476,10 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
             args: argsObj,
             ...(part.thoughtSignature ? { signature: part.thoughtSignature } : {}),
           });
-          buildTracker.ingest(callIndex, name, Object.keys(argsObj).length > 0 ? JSON.stringify(argsObj) : '');
+          const argsJson = Object.keys(argsObj).length > 0 ? JSON.stringify(argsObj) : '';
+          meter.addStreamingToolChars(name.length + argsJson.length);
+          meter.maybeEmit(onEvent);
+          buildTracker.ingest(callIndex, name, argsJson);
           buildTracker.maybeEmit(onEvent, true);
           continue;
         }
@@ -477,7 +509,7 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
         usage = chunk.usageMetadata;
       }
       if (candidate?.finishReason) finishReason = candidate.finishReason;
-      if (reasoningBlocks.violation || readOnlyInterrupted) break;
+      if (reasoningBlocks.violation || readOnlyInterrupted || liveHarness.isInterrupted()) break;
     }
 
     const nativeTail = flushNativeReasoning(nativeScrub);
@@ -486,6 +518,21 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
       reasoningBlocks.push(nativeTail);
     }
     reasoningBlocks.end();
+    if (liveHarness.isTerminated() && !signal?.aborted) {
+      meter.flush(onEvent);
+      flushUsage();
+      onEvent({ type: 'done', finishReason: 'probation_terminated' });
+      return;
+    }
+    if (liveHarness.consumeInterrupt() && !signal?.aborted) {
+      meter.advanceRound({ keepReasoning: false });
+      convo.push({
+        role: 'model',
+        parts: [{ text: outputGate.blockedAssistantText(roundText, '[Interrupted: live harness intervention applied mid-stream]') }],
+      });
+      meter.flush(onEvent);
+      continue;
+    }
     if (readOnlyInterrupted && !signal?.aborted) {
       readOnlyInterrupted = false;
       const nowReadOnly = isSessionReadOnly(params.sessionId);
@@ -557,6 +604,7 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
       const gateBlock =
         useTools && !signal?.aborted ? completionGate.evaluateStop(finishReason) : null;
       if (gateBlock) {
+        outputGate.onGateBlock({ iteration, finishReason, discardedText: roundText, gateBlock });
         if (roundUsage) {
           guard.record([`__turn_gate__:${gateBlock.reason}`], roundUsage, 0);
           meter.recordUsage(roundUsage);
@@ -568,7 +616,7 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
         meter.advanceRound({ keepReasoning: false });
         convo.push({
           role: 'model',
-          parts: [{ text: roundText.trim() ? roundText : '(attempted to stop)' }],
+          parts: [{ text: outputGate.blockedAssistantText(roundText, '(attempted to stop)') }],
         });
         meter.addInputChars(gateBlock.prompt.length);
         convo.push({ role: 'user', parts: [{ text: gateBlock.prompt }] });
@@ -588,7 +636,7 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
           return;
         }
         if (forcedStop) {
-          convo.push({ role: 'user', parts: [{ text: wrapUpInstruction(forcedStop) }] });
+          convo.push({ role: 'user', parts: [{ text: wrapUpInstruction(forcedStop, outputGate.isMuted()) }] });
         }
         meter.flush(onEvent);
         continue;
@@ -611,6 +659,7 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
     }
     meter.advanceRound({ keepReasoning: false });
 
+    outputGate.onToolCallRound();
     const modelParts: GeminiRequestPart[] = [];
     convo.push({ role: 'model', parts: modelParts });
 
@@ -635,13 +684,11 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
       params.settings.terminalMode ?? 'auto',
       params.settings.confirmDeletes !== false,
       params.model,
-      params.settings.enforcement?.level && params.settings.enforcement.level >= 3
-        ? (params.settings.enforcement.level as 3 | 4 | 5)
-        : undefined,
-      params.settings.enforcement?.message ?? params.settings.lockdown?.message,
-      params.settings.webAccess,
+      liveHarness.enforcementLevel3Plus(),
+      liveHarness.enforcementReason(),
+      liveHarness.webAccess(),
       params.capability,
-      params.settings.trust?.level,
+      liveHarness.probationLevel(),
       freeze,
     );
 
@@ -679,7 +726,7 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
       onEvent(event as Parameters<StreamHandler>[0]);
     }
 
-    if (frozen) {
+    if (liveHarness.isFrozen()) {
       for (const event of executed.events) {
         if (event.type === 'tool_call' && event.toolName === 'harness_choice') {
           try {
@@ -701,6 +748,22 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
           } catch {
           }
         }
+      }
+    }
+
+    if (outputGate.isMuted()) {
+      const reviewAccepted = executed.followUp.some(
+        (output) =>
+          output.wireName === 'agent__review_user' &&
+          output.ok !== false &&
+          typeof output.text === 'string' &&
+          /"status"\s*:\s*"accepted"/.test(output.text),
+      );
+      if (reviewAccepted) {
+        meter.flush(onEvent);
+        flushUsage();
+        onEvent({ type: 'done', finishReason: 'harness_stopped' });
+        return;
       }
     }
 
@@ -738,7 +801,7 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
         errorCode: output.errorCode as string | undefined,
       })),
     );
-    meter.addToolChars(modelToolTexts.reduce((sum, item) => sum + item.length, 0));
+    meter.addToolOutputChars(modelToolTexts.reduce((sum, item) => sum + item.length, 0));
     forcedStop = guard.stopReason();
 
     {
@@ -758,7 +821,7 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
     }
 
     if (forcedStop) {
-      responseParts.push({ text: wrapUpInstruction(forcedStop) });
+      responseParts.push({ text: wrapUpInstruction(forcedStop, outputGate.isMuted()) });
     }
 
     const steered = drainSteers(params.sessionId);
@@ -787,6 +850,23 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
       return;
     }
     } catch (error) {
+      if (liveHarness.isTerminated() && !signal?.aborted) {
+        reasoningBlocks.end();
+        meter.flush(onEvent);
+        flushUsage();
+        onEvent({ type: 'done', finishReason: 'probation_terminated' });
+        return;
+      }
+      if (liveHarness.consumeInterrupt() && !signal?.aborted) {
+        reasoningBlocks.end();
+        meter.advanceRound({ keepReasoning: false });
+        convo.push({
+          role: 'model',
+          parts: [{ text: outputGate.blockedAssistantText(roundText, '[Interrupted: live harness intervention applied mid-stream]') }],
+        });
+        meter.flush(onEvent);
+        continue;
+      }
       if (readOnlyInterrupted && !signal?.aborted) {
         readOnlyInterrupted = false;
         reasoningBlocks.end();
@@ -840,5 +920,6 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
   }
   } finally {
     unsubscribeReadOnly();
+    liveHarness.dispose();
   }
 }

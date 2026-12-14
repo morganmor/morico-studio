@@ -209,7 +209,7 @@ function ReviewInteractiveBody({
             }}
           >
             <History className="ic" style={{ width: 12.5, height: 12.5 }} aria-hidden="true" />
-            <span>Riwayat ({scopedHistory.length})</span>
+            <span>History ({scopedHistory.length})</span>
           </button>
         </div>
 
@@ -218,7 +218,7 @@ function ReviewInteractiveBody({
             type="button"
             className="btn ghost xs"
             onClick={() => clearReviewHistory(activeId ?? undefined)}
-            title="Bersihkan riwayat review di chat ini"
+            title="Clear review history in this chat"
           >
             <Trash2 className="ic" style={{ width: 12, height: 12 }} aria-hidden="true" />
             Clear
@@ -297,7 +297,7 @@ function ReviewInteractiveBody({
                       }}
                     />
                     <span style={{ fontSize: 12, fontWeight: 600, color: 'rgb(var(--c-ink))' }}>
-                      Menunggu persetujuan Anda
+                      Waiting for your approval
                     </span>
                   </div>
                   <span style={{ fontSize: 11, color: 'var(--faint)', flexShrink: 0 }}>
@@ -338,7 +338,7 @@ function ReviewInteractiveBody({
                         if (current.sessionId) selectConversation(current.sessionId);
                       }}
                     >
-                      Buka chat
+                      Open chat
                     </button>
                   </div>
                 ) : null}
@@ -360,7 +360,7 @@ function ReviewInteractiveBody({
                   </div>
                 ) : (
                   <p style={{ margin: 0, fontSize: 12, color: 'var(--muted)', lineHeight: 1.5 }}>
-                    Seluruh todo telah ditandai selesai. Silakan periksa hasilnya, lalu pilih <strong>Accept</strong> untuk menutup turn atau <strong>Decline</strong> beserta catatan revisi.
+                    All todos have been marked done. Please review the results, then choose <strong>Accept</strong> to close the turn or <strong>Decline</strong> with revision notes.
                   </p>
                 )}
 
@@ -378,7 +378,7 @@ function ReviewInteractiveBody({
                     }}
                   >
                     <span style={{ fontSize: 10.5, fontWeight: 600, letterSpacing: '0.04em', textTransform: 'uppercase', color: 'var(--faint)' }}>
-                      Checklist verifikasi
+                      Verification checklist
                     </span>
                     {current.checklist.map((item, idx) => (
                       <div key={idx} style={{ display: 'flex', alignItems: 'flex-start', gap: 6, fontSize: 12, color: 'rgb(var(--c-ink))', lineHeight: 1.45 }}>
@@ -402,9 +402,9 @@ function ReviewInteractiveBody({
                   lineHeight: 1.5,
                 }}
               >
-                Tidak ada <code style={{ fontSize: 11.5 }}>review_user</code> yang sedang menunggu.
+                No pending <code style={{ fontSize: 11.5 }}>review_user</code> requests.
                 <div style={{ marginTop: 4, fontSize: 11 }}>
-                  Saat agen menyelesaikan semua todo tugas, permintaan persetujuan akan muncul di sini.
+                  When the agent completes all todos, approval requests will appear here.
                 </div>
               </div>
             )}
@@ -440,7 +440,7 @@ function ReviewInteractiveBody({
                 </div>
                 {item.reason ? (
                   <p style={{ margin: 0, color: 'rgb(var(--c-ink))', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', lineHeight: 1.45 }}>
-                    <strong>Catatan:</strong> {item.reason}
+                    <strong>Note:</strong> {item.reason}
                   </p>
                 ) : null}
                 {item.summary ? (
@@ -471,7 +471,7 @@ function ReviewInteractiveBody({
               fontSize: 12,
             }}
           >
-            Belum ada riwayat keputusan review pada chat ini.
+            No review decisions recorded in this chat yet.
           </div>
         )}
       </div>
@@ -500,8 +500,8 @@ function ReviewInteractiveBody({
                 void handleDecision(draft.trim() ? 'declined' : 'accepted');
               }
             }}
-            placeholder="Tulis alasan / revisi jika Decline (opsional untuk Accept)…"
-            aria-label="Alasan review atau catatan revisi"
+            placeholder="Write a reason or revision notes for Decline (optional for Accept)…"
+            aria-label="Review reason or revision notes"
             className="field"
             style={{
               width: '100%',
@@ -516,7 +516,7 @@ function ReviewInteractiveBody({
 
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
             <span style={{ fontSize: 10.5, color: 'var(--faint)', lineHeight: 1.25 }}>
-              Tanpa timeout · stream aktif
+              No timeout · stream active
             </span>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
               <button
@@ -596,7 +596,7 @@ export function ReviewDockPanel({ width }: { width?: number }) {
           <button
             type="button"
             className="ib sm"
-            title="Buka sebagai jendela melayang"
+            title="Open as floating window"
             aria-label="Open review in floating window"
             onClick={() => {
               setRightPanelMode('config');
@@ -759,7 +759,7 @@ export function AgentReviewWindow() {
             type="button"
             className="ib sm"
             onClick={() => setReviewWindowCollapsed(!reviewWindowCollapsed)}
-            title={reviewWindowCollapsed ? 'Perluas panel review' : 'Kecilkan menjadi bar ringkas'}
+            title={reviewWindowCollapsed ? 'Expand review panel' : 'Collapse into compact bar'}
             aria-label={reviewWindowCollapsed ? 'Expand review panel' : 'Collapse review panel'}
           >
             {reviewWindowCollapsed ? (
@@ -772,7 +772,7 @@ export function AgentReviewWindow() {
             type="button"
             className="ib sm"
             onClick={openReviewPanelInDock}
-            title="Pindahkan ke Sidebar Kanan"
+            title="Dock to right sidebar"
             aria-label="Dock review panel to right sidebar"
           >
             <PanelRight className="ic" style={{ width: 14, height: 14 }} aria-hidden="true" />
@@ -781,7 +781,7 @@ export function AgentReviewWindow() {
             type="button"
             className="ib sm"
             onClick={() => setReviewWindowOpen(false)}
-            title="Sembunyikan jendela (tool review tetap aktif — buka lagi dari Navbar atau Sidebar kanan)"
+            title="Hide window (review tool remains active — reopen from the top bar or right sidebar)"
             aria-label="Hide review window without cancelling review"
           >
             <Minus className="ic" style={{ width: 14, height: 14 }} aria-hidden="true" />

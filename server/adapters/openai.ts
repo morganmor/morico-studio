@@ -39,7 +39,13 @@ import {
 import { createContextMeter, createTurnUsageAccumulator, type ContextMeter, type RoundUsageInput } from '../mcp/contextMeter.js';
 import { gateToolImages, imageCapableFor, separateImageParts, separateVideoParts, IMAGE_OMITTED_NOTE, VIDEO_OMITTED_NOTE } from './visionGate.js';
 import { ToolBuildTracker } from './toolCallProgress.js';
-import { createAdapterOutputGate } from './muteOutput.js';
+import { createAdapterOutputGate, createLiveHarnessMonitor } from './muteOutput.js';
+import {
+  buildOpenAiWireMessagesWithClassifier,
+  nextClassifierWireTierOnError,
+  takeEphemeralClassifierInjection,
+  type ClassifierWireTier,
+} from '../classifier.js';
 import { isSessionReadOnly, onSessionReadOnlyChange } from '../agents/harness-state.js';
 import { LIVE_READ_ONLY_ACTIVATED_NOTICE, LIVE_READ_ONLY_RELEASED_NOTICE } from '../agents/systemPrompt.js';
 
@@ -225,11 +231,12 @@ export async function streamOpenAiCompatible(
   let forcedStop: LoopStopReason | null = null;
   
   let compactRequested = false;
+  let classifierWireTier: ClassifierWireTier = 'system';
 
   if (prepared.count > 0 && prepared.defs) {
     const defsChars = JSON.stringify(prepared.defs).length;
     onEvent({ type: 'context_tools', chars: defsChars });
-    meter.addToolChars(defsChars);
+    meter.addToolDefsChars(defsChars);
   }
   meter.flush(onEvent);
 
@@ -239,7 +246,9 @@ export async function streamOpenAiCompatible(
     usageAcc.flush(onEvent, meter);
   };
 
-  const frozen = params.settings.trust?.outputFrozen === true;
+  const liveHarness = createLiveHarnessMonitor(params, () => {
+    activeStreamIdle?.abort();
+  });
   let choiceMade = false;
   
   const freeze = {
@@ -250,8 +259,9 @@ export async function streamOpenAiCompatible(
   const completionGate = createTurnCompletionGate({
     enabled:
       params.reviewGateEnabled ??
-      Boolean(params.sessionId && settings.agentMode === true && !frozen && (settings.enforcement?.level ?? 0) < 2),
+      Boolean(params.sessionId && settings.agentMode === true && !liveHarness.isFrozen() && liveHarness.enforcementLevel() < 2),
     sessionId: params.sessionId,
+    isMuted: () => outputGate.isMuted() && !liveHarness.isFrozen(),
   });
 
   try {
@@ -262,8 +272,18 @@ export async function streamOpenAiCompatible(
       onEvent({ type: 'done', finishReason: 'aborted' });
       return;
     }
+    if (liveHarness.isTerminated()) {
+      meter.flush(onEvent);
+      flushUsage();
+      onEvent({ type: 'done', finishReason: 'probation_terminated' });
+      return;
+    }
+    if (liveHarness.consumeFreezeChoiceReset()) {
+      choiceMade = false;
+    }
     const liveReadOnly = isSessionReadOnly(params.sessionId);
-    if (liveReadOnly !== lastPreparedReadOnly) {
+    const readOnlyChanged = liveReadOnly !== lastPreparedReadOnly;
+    if (readOnlyChanged || liveHarness.consumeCatalogueRefresh()) {
       prepared = await prepareTools(settings, buildOpenAiTools, {
         sessionId: params.sessionId,
         readOnly: liveReadOnly,
@@ -271,15 +291,17 @@ export async function streamOpenAiCompatible(
       lastPreparedReadOnly = liveReadOnly;
       const defsChars = prepared.count > 0 && prepared.defs ? JSON.stringify(prepared.defs).length : 0;
       onEvent({ type: 'context_tools', chars: defsChars });
-      const notice = liveReadOnly ? LIVE_READ_ONLY_ACTIVATED_NOTICE : LIVE_READ_ONLY_RELEASED_NOTICE;
-      onEvent({
-        type: 'harness_injection',
-        id: liveReadOnly ? 'read-only-mode-live' : 'read-only-mode-released',
-        title: liveReadOnly ? 'System prompt · READ-ONLY MODE (LIVE)' : 'System prompt · WRITE/EDIT RESTORED',
-        content: notice,
-      });
-      meter.addInputChars(notice.length);
-      convo.push({ role: 'user', content: notice });
+      if (readOnlyChanged) {
+        const notice = liveReadOnly ? LIVE_READ_ONLY_ACTIVATED_NOTICE : LIVE_READ_ONLY_RELEASED_NOTICE;
+        onEvent({
+          type: 'harness_injection',
+          id: liveReadOnly ? 'read-only-mode-live' : 'read-only-mode-released',
+          title: liveReadOnly ? 'System prompt · READ-ONLY MODE (LIVE)' : 'System prompt · WRITE/EDIT RESTORED',
+          content: notice,
+        });
+        meter.addInputChars(notice.length);
+        convo.push({ role: 'user', content: notice });
+      }
     } else {
       prepared = await syncToolsBucketIfChanged(
         prepared,
@@ -289,6 +311,16 @@ export async function streamOpenAiCompatible(
         (chars) => onEvent({ type: 'context_tools', chars }),
       );
     }
+    const muteNotice = outputGate.pollLiveNotice();
+    if (muteNotice) {
+      meter.addInputChars(muteNotice.length);
+      convo.push({ role: 'user', content: muteNotice });
+    }
+    const ephemeralClassifier = takeEphemeralClassifierInjection({
+      injection: reasoningBlocks.consumeClassifierInjection(),
+      isCompaction: params.isCompaction === true,
+      onEvent,
+    });
     readOnlyInterrupted = false;
     outputGate.resetRound();
     let text = '';
@@ -296,12 +328,13 @@ export async function streamOpenAiCompatible(
     const streamIdle = idle(signal, STREAM_IDLE_MS, 'STREAM_IDLE');
     activeStreamIdle = streamIdle;
     try {
-    const useTools = prepared.count > 0 && !forcedStop;
+    const frozenNow = liveHarness.isFrozen();
+    const useTools = prepared.count > 0 && (!forcedStop || outputGate.isMuted() || frozenNow);
     const body: Record<string, unknown> = {
       model,
       stream: true,
       stream_options: { include_usage: true },
-      messages: convo,
+      messages: buildOpenAiWireMessagesWithClassifier(convo, ephemeralClassifier, classifierWireTier),
       ...(!omitSampling && settings.temperatureEnabled !== false
         ? { temperature: settings.temperature }
         : {}),
@@ -312,7 +345,15 @@ export async function streamOpenAiCompatible(
         ? { max_tokens: settings.maxOutputTokens }
         : {}),
       ...(prepared.defs && useTools
-        ? { tools: prepared.defs, tool_choice: frozen && !choiceMade ? { type: 'function', function: { name: 'agent__harness_choice' } } : 'auto' }
+        ? {
+            tools: prepared.defs,
+            tool_choice:
+              frozenNow && !choiceMade
+                ? { type: 'function', function: { name: 'agent__harness_choice' } }
+                : outputGate.shouldForceTool()
+                  ? 'required'
+                  : 'auto',
+          }
         : {}),
     };
 
@@ -341,6 +382,22 @@ export async function streamOpenAiCompatible(
       body: JSON.stringify(body),
     });
 
+    while (!response.ok && ephemeralClassifier && (response.status === 400 || response.status === 422)) {
+      const detail = await response.text().catch(() => '');
+      const nextTier = nextClassifierWireTierOnError(classifierWireTier, response.status, detail);
+      if (!nextTier) {
+        await assertOk(new Response(detail, { status: response.status }), 'Provider');
+        break;
+      }
+      classifierWireTier = nextTier;
+      body.messages = buildOpenAiWireMessagesWithClassifier(convo, ephemeralClassifier, classifierWireTier);
+      response = await fetch(endpointUrl, {
+        method: 'POST',
+        signal: streamIdle.signal,
+        headers: reqHeaders,
+        body: JSON.stringify(body),
+      });
+    }
 
     await assertOk(response, 'Provider');
     if (!response.body) throw new Error('Provider returned an empty stream.');
@@ -430,7 +487,11 @@ export async function streamOpenAiCompatible(
         const pending = callsByIndex.get(index) ?? { name: '', arguments: '' };
         if (fragment.id) pending.id = fragment.id;
         const nameFragment = coerceText(fragment.function?.name);
-        if (nameFragment) pending.name += nameFragment;
+        if (nameFragment) {
+          pending.name += nameFragment;
+          meter.addStreamingToolChars(nameFragment.length);
+          meter.maybeEmit(onEvent);
+        }
         const argsFragment = coerceText(fragment.function?.arguments);
         if (argsFragment) {
           let argScrub = argsScrub.get(index);
@@ -451,7 +512,7 @@ export async function streamOpenAiCompatible(
         buildTracker.maybeEmit(onEvent, isFirst);
       }
       if (choice?.finish_reason) finishReason = choice.finish_reason;
-      if (reasoningBlocks.violation || readOnlyInterrupted) break;
+      if (reasoningBlocks.violation || readOnlyInterrupted || liveHarness.isInterrupted()) break;
 
       if (chunk.usage) {
         const total = chunk.usage.total_tokens;
@@ -487,6 +548,23 @@ export async function streamOpenAiCompatible(
       text += outputGate.emitText(contentTail);
     }
     reasoningBlocks.end();
+    if (liveHarness.isTerminated() && !signal?.aborted) {
+      meter.flush(onEvent);
+      flushUsage();
+      onEvent({ type: 'done', finishReason: 'probation_terminated' });
+      return;
+    }
+    if (liveHarness.consumeInterrupt() && !signal?.aborted) {
+      const assistantReasoning = turnReasoning || (requiresReasoningContent ? '' : undefined);
+      meter.advanceRound({ keepReasoning: Boolean(assistantReasoning) });
+      convo.push({
+        role: 'assistant',
+        content: outputGate.blockedAssistantText(text, '[Interrupted: live harness intervention applied mid-stream]'),
+        ...(assistantReasoning !== undefined ? { reasoning_content: assistantReasoning } : {}),
+      });
+      meter.flush(onEvent);
+      continue;
+    }
     if (readOnlyInterrupted && !signal?.aborted) {
       readOnlyInterrupted = false;
       const nowReadOnly = isSessionReadOnly(params.sessionId);
@@ -556,6 +634,7 @@ export async function streamOpenAiCompatible(
     if (!wantsTools || !useTools) {
       const gateBlock = !wantsTools && useTools && !signal?.aborted ? completionGate.evaluateStop(finishReason) : null;
       if (gateBlock) {
+        outputGate.onGateBlock({ iteration, finishReason, discardedText: text, gateBlock });
         if (sawUsage) {
           guard.record([`__turn_gate__:${gateBlock.reason}`], sawUsage, 0);
           meter.recordUsage(sawUsage);
@@ -568,7 +647,7 @@ export async function streamOpenAiCompatible(
         meter.advanceRound({ keepReasoning: Boolean(assistantReasoning) });
         convo.push({
           role: 'assistant',
-          content: text || '',
+          content: outputGate.blockedAssistantText(text),
           ...(assistantReasoning !== undefined ? { reasoning_content: assistantReasoning } : {}),
         });
         const steered = drainSteers(params.sessionId);
@@ -606,7 +685,7 @@ export async function streamOpenAiCompatible(
           return;
         }
         if (forcedStop) {
-          convo.push({ role: 'user', content: wrapUpInstruction(forcedStop) });
+          convo.push({ role: 'user', content: wrapUpInstruction(forcedStop, outputGate.isMuted()) });
         }
         meter.flush(onEvent);
         continue;
@@ -624,6 +703,7 @@ export async function streamOpenAiCompatible(
     }
 
     
+    outputGate.onToolCallRound();
     const toolRequests = pendingCalls.map((call, index) => {
       if (!call.id) call.id = `call_${iteration}_${index}`;
       return {
@@ -641,7 +721,7 @@ export async function streamOpenAiCompatible(
 
     const assistantEntry: Record<string, unknown> = {
       role: 'assistant',
-      content: text || '',
+      content: outputGate.toolRoundAssistantText(text),
       ...(assistantReasoning !== undefined ? { reasoning_content: assistantReasoning } : {}),
     };
     convo.push(assistantEntry);
@@ -686,13 +766,11 @@ export async function streamOpenAiCompatible(
       params.settings.terminalMode ?? 'auto',
       params.settings.confirmDeletes !== false,
       params.model,
-      params.settings.enforcement?.level && params.settings.enforcement.level >= 3
-        ? (params.settings.enforcement.level as 3 | 4 | 5)
-        : undefined,
-      params.settings.enforcement?.message ?? params.settings.lockdown?.message,
-      params.settings.webAccess,
+      liveHarness.enforcementLevel3Plus(),
+      liveHarness.enforcementReason(),
+      liveHarness.webAccess(),
       params.capability,
-      params.settings.trust?.level,
+      liveHarness.probationLevel(),
       freeze,
     );
 
@@ -729,7 +807,7 @@ export async function streamOpenAiCompatible(
       onEvent(event as Parameters<StreamHandler>[0]);
     }
 
-    if (frozen) {
+    if (liveHarness.isFrozen()) {
       for (const event of executed.events) {
         if (event.type === 'tool_call' && event.toolName === 'harness_choice') {
           try {
@@ -754,6 +832,22 @@ export async function streamOpenAiCompatible(
       }
     }
 
+    if (outputGate.isMuted()) {
+      const reviewAccepted = executed.followUp.some(
+        (output) =>
+          output.wireName === 'agent__review_user' &&
+          output.ok !== false &&
+          typeof output.text === 'string' &&
+          /"status"\s*:\s*"accepted"/.test(output.text),
+      );
+      if (reviewAccepted) {
+        meter.flush(onEvent);
+        flushUsage();
+        onEvent({ type: 'done', finishReason: 'harness_stopped' });
+        return;
+      }
+    }
+
     completionGate.observeFollowUp(executed.followUp);
     guard.record(
       toolRequests.map((call) => toolCallSignature(call.name, call.rawArgs)),
@@ -770,7 +864,7 @@ export async function streamOpenAiCompatible(
         ? extractPrimaryToolError(output.text as string, output.errorCode as string | undefined)
         : (output.text as string),
     );
-    meter.addToolChars(modelToolTexts.reduce((sum, item) => sum + item.length, 0));
+    meter.addToolOutputChars(modelToolTexts.reduce((sum, item) => sum + item.length, 0));
     forcedStop = guard.stopReason();
 
     {
@@ -813,7 +907,7 @@ export async function streamOpenAiCompatible(
     }
 
     if (forcedStop) {
-      convo.push({ role: 'user', content: wrapUpInstruction(forcedStop) });
+      convo.push({ role: 'user', content: wrapUpInstruction(forcedStop, outputGate.isMuted()) });
     }
     if (compactRequested) {
       flushUsage();
@@ -822,6 +916,25 @@ export async function streamOpenAiCompatible(
       return;
     }
     } catch (error) {
+      if (liveHarness.isTerminated() && !signal?.aborted) {
+        reasoningBlocks.end();
+        meter.flush(onEvent);
+        flushUsage();
+        onEvent({ type: 'done', finishReason: 'probation_terminated' });
+        return;
+      }
+      if (liveHarness.consumeInterrupt() && !signal?.aborted) {
+        reasoningBlocks.end();
+        const assistantReasoning = turnReasoning || (requiresReasoningContent ? '' : undefined);
+        meter.advanceRound({ keepReasoning: Boolean(assistantReasoning) });
+        convo.push({
+          role: 'assistant',
+          content: outputGate.blockedAssistantText(text, '[Interrupted: live harness intervention applied mid-stream]'),
+          ...(assistantReasoning !== undefined ? { reasoning_content: assistantReasoning } : {}),
+        });
+        meter.flush(onEvent);
+        continue;
+      }
       if (readOnlyInterrupted && !signal?.aborted) {
         readOnlyInterrupted = false;
         reasoningBlocks.end();
@@ -878,5 +991,6 @@ export async function streamOpenAiCompatible(
   }
   } finally {
     unsubscribeReadOnly();
+    liveHarness.dispose();
   }
 }

@@ -1,22 +1,15 @@
-
-
 export type DiffRowKind = 'ctx' | 'del' | 'add' | 'note';
 
 export interface DiffRow {
   kind: DiffRowKind;
-  
   beforeNo?: number;
-  
   afterNo?: number;
   text: string;
 }
 
 export interface DiffHunk {
-  
   header: string;
   rows: DiffRow[];
-  
-  truncated: boolean;
 }
 
 export interface ParsedDiffFile {
@@ -24,13 +17,59 @@ export interface ParsedDiffFile {
   hunks: DiffHunk[];
   added: number;
   removed: number;
-  truncated: boolean;
+}
+
+export interface DiffFileSummary {
+  path: string;
+  added: number;
+  removed: number;
 }
 
 const FILE_RE = /^--- a\/(.+)$/;
 const HUNK_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
-
 const NOTE_RE = /^ {6}[⇄│]/;
+
+/**
+ * Lightweight single-pass file summary scanner for DiffPanel's file list.
+ * Avoids allocating per-line DiffRow objects across large multi-thousand-line diffs.
+ */
+export function summarizeUnifiedDiffFiles(diff: string): DiffFileSummary[] {
+  const files: DiffFileSummary[] = [];
+  if (!diff || !diff.includes('--- a/')) return files;
+
+  let current: DiffFileSummary | null = null;
+  let inHunk = false;
+  let start = 0;
+  const len = diff.length;
+
+  while (start <= len) {
+    let end = diff.indexOf('\n', start);
+    if (end === -1) end = len;
+    const lineEnd = end > start && diff.charCodeAt(end - 1) === 13 ? end - 1 : end;
+    const lineLen = lineEnd - start;
+
+    if (lineLen >= 6 && diff.startsWith('--- a/', start)) {
+      current = { path: diff.slice(start + 6, lineEnd), added: 0, removed: 0 };
+      files.push(current);
+      inHunk = false;
+    } else if (current) {
+      if (lineLen >= 4 && diff.startsWith('+++ ', start)) {
+        // target path line
+      } else if (lineLen >= 4 && diff.startsWith('@@ -', start)) {
+        inHunk = true;
+      } else if (inHunk && lineLen > 0) {
+        const ch = diff.charCodeAt(start);
+        if (ch === 43) current.added += 1; // '+'
+        else if (ch === 45) current.removed += 1; // '-'
+      }
+    }
+
+    if (end === len) break;
+    start = end + 1;
+  }
+
+  return files;
+}
 
 export function parseUnifiedDiff(diff: string): ParsedDiffFile[] {
   const files: ParsedDiffFile[] = [];
@@ -40,23 +79,12 @@ export function parseUnifiedDiff(diff: string): ParsedDiffFile[] {
   let hunk: DiffHunk | null = null;
   let beforeNo = 0;
   let afterNo = 0;
-  let expectedBefore = 0;
-  let expectedAfter = 0;
-  let seenBefore = 0;
-  let seenAfter = 0;
-  const closeHunk = () => {
-    if (hunk && (seenBefore < expectedBefore || seenAfter < expectedAfter)) {
-      hunk.truncated = true;
-      if (current) current.truncated = true;
-    }
-    hunk = null;
-  };
 
   for (const raw of diff.replace(/\r\n/g, '\n').split('\n')) {
     const fileMatch = FILE_RE.exec(raw);
     if (fileMatch) {
-      closeHunk();
-      current = { path: fileMatch[1], hunks: [], added: 0, removed: 0, truncated: false };
+      hunk = null;
+      current = { path: fileMatch[1], hunks: [], added: 0, removed: 0 };
       files.push(current);
       continue;
     }
@@ -64,14 +92,9 @@ export function parseUnifiedDiff(diff: string): ParsedDiffFile[] {
     if (raw.startsWith('+++ ')) continue;
     const hunkMatch = HUNK_RE.exec(raw);
     if (hunkMatch) {
-      closeHunk();
       beforeNo = Number(hunkMatch[1]);
       afterNo = Number(hunkMatch[3]);
-      expectedBefore = Number(hunkMatch[2] ?? 1);
-      expectedAfter = Number(hunkMatch[4] ?? 1);
-      seenBefore = 0;
-      seenAfter = 0;
-      hunk = { header: raw, rows: [], truncated: false };
+      hunk = { header: raw, rows: [] };
       current.hunks.push(hunk);
       continue;
     }
@@ -85,36 +108,28 @@ export function parseUnifiedDiff(diff: string): ParsedDiffFile[] {
     if (marker === '-') {
       hunk.rows.push({ kind: 'del', beforeNo, text });
       beforeNo += 1;
-      seenBefore += 1;
       current.removed += 1;
     } else if (marker === '+') {
       hunk.rows.push({ kind: 'add', afterNo, text });
       afterNo += 1;
-      seenAfter += 1;
       current.added += 1;
     } else if (marker === ' ') {
       hunk.rows.push({ kind: 'ctx', beforeNo, afterNo, text });
       beforeNo += 1;
       afterNo += 1;
-      seenBefore += 1;
-      seenAfter += 1;
-    } else {
+    } else if (raw.trim()) {
       hunk.rows.push({ kind: 'note', text: raw.trim() });
     }
   }
-  closeHunk();
   return files;
 }
-
 
 export interface SplitRow {
   kind: 'ctx' | 'chg' | 'del' | 'add' | 'note';
   before?: { no?: number; text: string };
   after?: { no?: number; text: string };
-  
   text?: string;
 }
-
 
 export function toSplitRows(rows: DiffRow[]): SplitRow[] {
   const out: SplitRow[] = [];

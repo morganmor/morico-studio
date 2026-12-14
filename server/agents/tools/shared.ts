@@ -133,6 +133,9 @@ export interface AgentToolContext {
   freeze?: HarnessFreezeState;
   
   webAccess?: boolean;
+
+  /** Internal: set by todoForceGuard once the user explicitly Accepted a Force Lock shell gate for this call. */
+  forceShellApproved?: boolean;
 }
 
 

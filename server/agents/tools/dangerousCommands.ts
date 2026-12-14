@@ -407,7 +407,7 @@ export const DANGEROUS_COMMAND_RULES: readonly DangerousCommandRule[] = [
   },
 
   // =========================================================================
-  // 5. HAK AKSES, ELEVASI PRIVILEGE, & KEAMANAN OS
+  // 5. ACCESS CONTROL, PRIVILEGE ESCALATION, & OS SECURITY
   // =========================================================================
   {
     id: 'priv-ps-runas',
@@ -537,7 +537,7 @@ export const DANGEROUS_COMMAND_RULES: readonly DangerousCommandRule[] = [
   },
 
   // =========================================================================
-  // 9. JARINGAN, REMOTE EXECUTION, & EKSFILTRASI DATA
+  // 9. NETWORK, REMOTE EXECUTION, & DATA EXFILTRATION
   // =========================================================================
   {
     id: 'net-pipe-to-shell',

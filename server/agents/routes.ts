@@ -45,18 +45,44 @@ import {
 } from './treeIndex.js';
 import type { IgnoreRules } from './treeIndex.js';
 import {
+  buildEnforcementConfigEvent,
+  buildProbationConfigEvent,
+  enqueueSessionLiveNotice,
+  getAutoDecisionBucket,
   getDisabledTools,
+  getGlobalGateAutoDecision,
   getHarnessQueueSnapshot,
+  normalizeEnforcementLevel,
+  normalizeGateAutoDecision,
   normalizeHarnessPolicyMode,
+  normalizeProbationLevel,
   normalizeToolWireName,
+  setAutoDecisionBucket,
+  setAutoDecisionBucketPanel,
+  setGlobalGateAutoDecision,
   setHarnessPolicyMode,
+  setSessionEnforcement,
+  setSessionGateAutoDecision,
   setSessionMuteOutput,
+  setSessionProbation,
   setSessionReadOnly,
-  setSessionToolEnabled,
+  setSessionToolsEnabledBulk,
 } from './harness-state.js';
+import {
+  isAutoDecisionPanelId,
+  resolveAutoDecisionBucketEntries,
+} from '../../shared/autoDecisionBucket.js';
 import { patchConversationConfig } from '../conversationStore.js';
-import { broadcastConversationEvent } from '../streamRegistry.js';
+import { broadcastConversationEvent, emitConversationHarnessEvent } from '../streamRegistry.js';
+import { isSessionRunning } from './sessionRegistry.js';
 import { readReasoningRecon } from './reasoning-recon.js';
+import {
+  addClassifierWord,
+  getClassifierConfig,
+  removeClassifierWord,
+  saveClassifierConfig,
+  updateClassifierWord,
+} from '../classifier.js';
 
 
 function sanitizeTreeRules(input: unknown): IgnoreRules {
@@ -585,12 +611,12 @@ export function agentRouter(): Router {
   router.post(
     '/gates/:id/decision',
     asyncRoute(async (req, res) => {
-      const body = (req.body ?? {}) as { verdict?: unknown; reason?: unknown; updatedContract?: unknown };
+      const body = (req.body ?? {}) as { verdict?: unknown; reason?: unknown; updatedContract?: unknown; updatedContracts?: unknown };
       if (body.verdict !== 'accept' && body.verdict !== 'reject') {
         throw new HttpError(400, 'A "verdict" of "accept" or "reject" is required.');
       }
       const reason = typeof body.reason === 'string' ? body.reason : '';
-      const result = decideGate(req.params.id, body.verdict, reason, body.updatedContract);
+      const result = decideGate(req.params.id, body.verdict, reason, body.updatedContract, body.updatedContracts);
       if (!result.ok) {
         throw new HttpError(result.status, result.error);
       }
@@ -789,6 +815,20 @@ export function agentRouter(): Router {
         throw new HttpError(400, 'A boolean "readOnly" is required.');
       }
       const snapshot = setSessionReadOnly(targetSession, body.readOnly);
+      emitConversationHarnessEvent(targetSession, {
+        id: `hcfg-ro-${Date.now().toString(36)}`,
+        addonId: 'harness-config',
+        level: body.readOnly ? 'warn' : 'info',
+        text: body.readOnly
+          ? 'Read-Only Mode enabled — all write/edit/terminal tools blocked at the harness layer.'
+          : 'Read-Only Mode disabled — workspace tool access restored.',
+        at: Date.now(),
+        configMeta: {
+          kind: 'read_only',
+          title: body.readOnly ? 'Read-Only Mode ON' : 'Read-Only Mode OFF',
+          nextValue: body.readOnly,
+        },
+      });
       res.json({ ok: true, snapshot });
     }),
   );
@@ -811,7 +851,95 @@ export function agentRouter(): Router {
       patchConversationConfig(targetSession, {
         settings: { muteOutput: body.muteOutput },
       });
+      emitConversationHarnessEvent(targetSession, {
+        id: `hcfg-mute-${Date.now().toString(36)}`,
+        addonId: 'harness-config',
+        level: body.muteOutput ? 'warn' : 'info',
+        text: body.muteOutput
+          ? 'Mute Output enabled — text output muted, execution focused on tool calls.'
+          : 'Mute Output disabled — text response channel restored.',
+        at: Date.now(),
+        configMeta: {
+          kind: 'mute_output',
+          title: body.muteOutput ? 'Mute Output ON' : 'Mute Output OFF',
+          nextValue: body.muteOutput,
+        },
+      });
       res.json({ ok: true, snapshot });
+    }),
+  );
+
+  router.get('/harness/gate-auto-decision', (_req, res) => {
+    const bucket = getAutoDecisionBucket();
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      mode: getGlobalGateAutoDecision(),
+      bucket,
+      entries: resolveAutoDecisionBucketEntries(bucket),
+    });
+  });
+
+  router.post(
+    '/harness/gate-auto-decision',
+    asyncRoute(async (req, res) => {
+      const body = (req.body ?? {}) as { sessionId?: unknown; session?: unknown; mode?: unknown; global?: unknown };
+      if (body.mode !== 'off' && body.mode !== 'accept' && body.mode !== 'reject') {
+        throw new HttpError(400, '"mode" must be "off", "accept", or "reject".');
+      }
+      const mode = normalizeGateAutoDecision(body.mode);
+      const targetSession =
+        (typeof body.sessionId === 'string' && body.sessionId.trim()) ||
+        (typeof body.session === 'string' && body.session.trim()) ||
+        '';
+      if (body.global === true || !targetSession) {
+        const applied = setGlobalGateAutoDecision(mode);
+        res.json({ ok: true, mode: applied, snapshot: getHarnessQueueSnapshot('__default__') });
+        return;
+      }
+      const snapshot = setSessionGateAutoDecision(targetSession, mode);
+      patchConversationConfig(targetSession, {
+        settings: { gateAutoDecision: mode },
+      });
+      res.json({ ok: true, mode, snapshot });
+    }),
+  );
+
+  router.get('/harness/auto-decision-bucket', (_req, res) => {
+    const bucket = getAutoDecisionBucket();
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      mode: getGlobalGateAutoDecision(),
+      bucket,
+      entries: resolveAutoDecisionBucketEntries(bucket),
+    });
+  });
+
+  router.post(
+    '/harness/auto-decision-bucket',
+    asyncRoute(async (req, res) => {
+      const body = (req.body ?? {}) as { panelId?: unknown; enabled?: unknown; bucket?: unknown };
+      let nextBucket;
+      if (body.bucket !== undefined) {
+        try {
+          nextBucket = setAutoDecisionBucket(body.bucket);
+        } catch (error) {
+          throw new HttpError(400, error instanceof Error ? error.message : 'Invalid auto-decision bucket.');
+        }
+      } else {
+        if (!isAutoDecisionPanelId(body.panelId)) {
+          throw new HttpError(400, `Unknown Auto-Decision panel "${String(body.panelId ?? '')}".`);
+        }
+        if (typeof body.enabled !== 'boolean') {
+          throw new HttpError(400, 'A boolean "enabled" is required.');
+        }
+        nextBucket = setAutoDecisionBucketPanel(body.panelId, body.enabled);
+      }
+      res.json({
+        ok: true,
+        mode: getGlobalGateAutoDecision(),
+        bucket: nextBucket,
+        entries: resolveAutoDecisionBucketEntries(nextBucket),
+      });
     }),
   );
 
@@ -844,14 +972,17 @@ export function agentRouter(): Router {
   });
 
   router.post(
-    '/tools-bucket',
+    '/harness/probation',
     asyncRoute(async (req, res) => {
       const body = (req.body ?? {}) as {
         sessionId?: unknown;
         session?: unknown;
-        wireName?: unknown;
-        tool?: unknown;
         enabled?: unknown;
+        level?: unknown;
+        outputFrozen?: unknown;
+        evadeAt?: unknown;
+        continueCount?: unknown;
+        continueSeized?: unknown;
       };
       const targetSession =
         (typeof body.sessionId === 'string' && body.sessionId.trim()) ||
@@ -860,33 +991,234 @@ export function agentRouter(): Router {
       if (!targetSession) {
         throw new HttpError(400, 'A "sessionId" is required.');
       }
-      const rawTool =
-        typeof body.wireName === 'string' && body.wireName.trim()
-          ? body.wireName
-          : typeof body.tool === 'string' && body.tool.trim()
-            ? body.tool
-            : '';
-      const wireName = normalizeToolWireName(rawTool);
-      if (!wireName) {
-        throw new HttpError(400, 'A "wireName" is required.');
+      const patch: Record<string, unknown> = {};
+      if (typeof body.enabled === 'boolean') patch.enabled = body.enabled;
+      if (body.level !== undefined) patch.level = normalizeProbationLevel(body.level);
+      if (typeof body.outputFrozen === 'boolean') patch.outputFrozen = body.outputFrozen;
+      if (typeof body.evadeAt === 'number' || body.evadeAt === null) patch.evadeAt = body.evadeAt;
+      if (typeof body.continueCount === 'number') patch.continueCount = body.continueCount;
+      if (typeof body.continueSeized === 'boolean') patch.continueSeized = body.continueSeized;
+
+      const { snapshot, state, prev, changed } = setSessionProbation(targetSession, patch);
+      patchConversationConfig(targetSession, {
+        settings: { probation: { enabled: state.enabled } },
+        hasTrust: true,
+        trust: {
+          level: state.level,
+          outputFrozen: state.outputFrozen,
+          ...(state.evadeAt !== undefined ? { evadeAt: state.evadeAt } : {}),
+          ...(state.continueCount !== undefined ? { continueCount: state.continueCount } : {}),
+          ...(state.continueSeized !== undefined ? { continueSeized: state.continueSeized } : {}),
+        },
+      });
+      if (changed) {
+        broadcastConversationEvent(targetSession, {
+          type: 'probation_state',
+          sessionId: targetSession,
+          probation: state,
+        });
+        emitConversationHarnessEvent(targetSession, buildProbationConfigEvent(state, prev));
       }
-      if (!listAgentToolDefs().some((def) => def.wireName === wireName)) {
-        throw new HttpError(400, `Unknown harness tool "${wireName}".`);
+      res.json({ ok: true, probation: state, snapshot });
+    }),
+  );
+
+  router.post(
+    '/harness/enforcement',
+    asyncRoute(async (req, res) => {
+      const body = (req.body ?? {}) as {
+        sessionId?: unknown;
+        session?: unknown;
+        level?: unknown;
+        mode?: unknown;
+        message?: unknown;
+      };
+      const targetSession =
+        (typeof body.sessionId === 'string' && body.sessionId.trim()) ||
+        (typeof body.session === 'string' && body.session.trim()) ||
+        '';
+      if (!targetSession) {
+        throw new HttpError(400, 'A "sessionId" is required.');
       }
-      if (typeof body.enabled !== 'boolean') {
-        throw new HttpError(400, 'A boolean "enabled" is required.');
+      if (typeof body.level !== 'number' || !Number.isFinite(body.level)) {
+        throw new HttpError(400, 'A numeric enforcement "level" (0..5) is required.');
       }
-      const snapshot = setSessionToolEnabled(targetSession, wireName, body.enabled);
+      const level = normalizeEnforcementLevel(body.level);
+      const mode: 'manual' | 'auto' = body.mode === 'auto' ? 'auto' : 'manual';
+      const message = typeof body.message === 'string' ? body.message : '';
+
+      const { snapshot, state, prev, changed } = setSessionEnforcement(targetSession, {
+        level,
+        mode,
+        message,
+      });
+      patchConversationConfig(targetSession, {
+        settings: {
+          enforcement: state,
+          lockdown: {
+            active: state.level >= 4,
+            message: state.level >= 4 ? state.message : '',
+          },
+        },
+      });
+      if (changed) {
+        broadcastConversationEvent(targetSession, {
+          type: 'enforcement_state',
+          sessionId: targetSession,
+          enforcement: state,
+        });
+        emitConversationHarnessEvent(targetSession, buildEnforcementConfigEvent(state, prev));
+      }
+      res.json({ ok: true, enforcement: state, snapshot });
+    }),
+  );
+
+  router.post(
+    '/tools-bucket',
+    asyncRoute(async (req, res) => {
+      const body = (req.body ?? {}) as {
+        sessionId?: unknown;
+        session?: unknown;
+        wireName?: unknown;
+        tool?: unknown;
+        enabled?: unknown;
+        updates?: unknown;
+      };
+      const targetSession =
+        (typeof body.sessionId === 'string' && body.sessionId.trim()) ||
+        (typeof body.session === 'string' && body.session.trim()) ||
+        '';
+      if (!targetSession) {
+        throw new HttpError(400, 'A "sessionId" is required.');
+      }
+
+      const knownWireNames = new Set(listAgentToolDefs().map((def) => def.wireName));
+      const normalizedUpdates: Array<{ wireName: string; enabled: boolean }> = [];
+
+      if (Array.isArray(body.updates)) {
+        if (body.updates.length === 0) {
+          throw new HttpError(400, '"updates" array must not be empty.');
+        }
+        for (const item of body.updates) {
+          const entry = (item ?? {}) as { wireName?: unknown; tool?: unknown; enabled?: unknown };
+          const raw =
+            typeof entry.wireName === 'string' && entry.wireName.trim()
+              ? entry.wireName
+              : typeof entry.tool === 'string' && entry.tool.trim()
+                ? entry.tool
+                : '';
+          const wireName = normalizeToolWireName(raw);
+          if (!wireName) {
+            throw new HttpError(400, 'Each item in "updates" requires a "wireName".');
+          }
+          if (!knownWireNames.has(wireName)) {
+            throw new HttpError(400, `Unknown harness tool "${wireName}".`);
+          }
+          if (typeof entry.enabled !== 'boolean') {
+            throw new HttpError(400, `A boolean "enabled" is required for "${wireName}".`);
+          }
+          normalizedUpdates.push({ wireName, enabled: entry.enabled });
+        }
+      } else {
+        const rawTool =
+          typeof body.wireName === 'string' && body.wireName.trim()
+            ? body.wireName
+            : typeof body.tool === 'string' && body.tool.trim()
+              ? body.tool
+              : '';
+        const wireName = normalizeToolWireName(rawTool);
+        if (!wireName) {
+          throw new HttpError(400, 'A "wireName" is required.');
+        }
+        if (!knownWireNames.has(wireName)) {
+          throw new HttpError(400, `Unknown harness tool "${wireName}".`);
+        }
+        if (typeof body.enabled !== 'boolean') {
+          throw new HttpError(400, 'A boolean "enabled" is required.');
+        }
+        normalizedUpdates.push({ wireName, enabled: body.enabled });
+      }
+
+      const { snapshot, seized, restored } = setSessionToolsEnabledBulk(
+        targetSession,
+        normalizedUpdates,
+      );
       broadcastConversationEvent(targetSession, {
         type: 'tools_bucket_state',
         sessionId: targetSession,
         disabledTools: snapshot.disabledTools,
+        ...(seized.length > 0 ? { seizedTools: seized } : {}),
+        ...(restored.length > 0 ? { restoredTools: restored } : {}),
       });
+      if (seized.length > 0 || restored.length > 0) {
+        const shortNames = (list: string[]) => list.map((w) => w.replace(/^agent__/, ''));
+        const seizedShort = shortNames(seized);
+        const restoredShort = shortNames(restored);
+        const parts: string[] = [];
+        if (seizedShort.length > 0) {
+          parts.push(
+            seizedShort.length <= 4
+              ? `Seized: ${seizedShort.join(', ')}`
+              : `Seized ${seizedShort.length} tools (${seizedShort.slice(0, 3).join(', ')}, +${seizedShort.length - 3})`,
+          );
+        }
+        if (restoredShort.length > 0) {
+          parts.push(
+            restoredShort.length <= 4
+              ? `Restored: ${restoredShort.join(', ')}`
+              : `Restored ${restoredShort.length} tools (${restoredShort.slice(0, 3).join(', ')}, +${restoredShort.length - 3})`,
+          );
+        }
+        const summary = `${parts.join(' · ')} (enforced purely at the harness layer; provider catalog & KV-cache remain intact).`;
+        const title =
+          seizedShort.length > 0 && restoredShort.length > 0
+            ? `Tools Bucket · ${seizedShort.length} seized, ${restoredShort.length} restored`
+            : seizedShort.length > 0
+              ? seizedShort.length === 1
+                ? `Tool Seized · ${seizedShort[0]}`
+                : `${seizedShort.length} Tools Seized`
+              : restoredShort.length === 1
+                ? `Tool Restored · ${restoredShort[0]}`
+                : `${restoredShort.length} Tools Restored`;
+        emitConversationHarnessEvent(targetSession, {
+          id: `hcfg-tb-${Date.now().toString(36)}`,
+          addonId: 'harness-config',
+          level: seized.length > 0 ? 'warn' : 'info',
+          text: summary,
+          at: Date.now(),
+          configMeta: {
+            kind: 'tools_bucket',
+            title,
+            summary,
+            ...(seizedShort.length > 0 ? { seizedTools: seizedShort } : {}),
+            ...(restoredShort.length > 0 ? { restoredTools: restoredShort } : {}),
+          },
+        });
+        if (isSessionRunning(targetSession)) {
+          const noticeLines = [
+            '[HARNESS LIVE NOTICE — TOOLS BUCKET UPDATED MID-RUN]',
+            ...(seized.length > 0
+              ? [`SEIZED (immediately blocked at harness layer — do NOT call): ${seized.join(', ')}`]
+              : []),
+            ...(restored.length > 0
+              ? [`RESTORED (available to call again): ${restored.join(', ')}`]
+              : []),
+            'Blocking is enforced purely at the harness layer so the provider tool catalog & KV-cache remain intact.',
+          ];
+          enqueueSessionLiveNotice(targetSession, {
+            id: 'tools-bucket-live',
+            title: 'Context injection · Tools Bucket updated (LIVE)',
+            content: noticeLines.join('\n'),
+          });
+        }
+      }
+      const single = !Array.isArray(body.updates) ? normalizedUpdates[0] : undefined;
       res.json({
         ok: true,
         sessionId: targetSession,
-        wireName,
-        enabled: body.enabled,
+        ...(single ? { wireName: single.wireName, enabled: single.enabled } : {}),
+        seizedTools: seized,
+        restoredTools: restored,
         disabledTools: snapshot.disabledTools,
       });
     }),
@@ -898,6 +1230,78 @@ export function agentRouter(): Router {
     res.setHeader('Cache-Control', 'no-store');
     res.json(readReasoningRecon(session));
   });
+
+  router.get('/classifier', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ config: getClassifierConfig() });
+  });
+
+  router.put(
+    '/classifier',
+    asyncRoute(async (req, res) => {
+      const body = (req.body ?? {}) as {
+        enabled?: unknown;
+        feedbackMessage?: unknown;
+        words?: unknown;
+      };
+      const patch: Partial<ReturnType<typeof getClassifierConfig>> = {};
+      if (typeof body.enabled === 'boolean') patch.enabled = body.enabled;
+      if (typeof body.feedbackMessage === 'string') patch.feedbackMessage = body.feedbackMessage;
+      if (Array.isArray(body.words)) patch.words = body.words as ReturnType<typeof getClassifierConfig>['words'];
+      const config = saveClassifierConfig(patch);
+      res.json({ ok: true, config });
+    }),
+  );
+
+  router.post(
+    '/classifier/words',
+    asyncRoute(async (req, res) => {
+      const body = (req.body ?? {}) as { phrase?: unknown; word?: unknown };
+      const raw =
+        typeof body.phrase === 'string'
+          ? body.phrase
+          : typeof body.word === 'string'
+            ? body.word
+            : '';
+      try {
+        const result = addClassifierWord(raw);
+        res.status(201).json({ ok: true, ...result });
+      } catch (error) {
+        throw new HttpError(400, error instanceof Error ? error.message : 'Invalid word.');
+      }
+    }),
+  );
+
+  router.patch(
+    '/classifier/words/:id',
+    asyncRoute(async (req, res) => {
+      const body = (req.body ?? {}) as { phrase?: unknown; enabled?: unknown };
+      const patch: { phrase?: string; enabled?: boolean } = {};
+      if (typeof body.phrase === 'string') patch.phrase = body.phrase;
+      if (typeof body.enabled === 'boolean') patch.enabled = body.enabled;
+      try {
+        const result = updateClassifierWord(req.params.id, patch);
+        if (!result.updated) {
+          throw new HttpError(404, `Unknown classifier word "${req.params.id}".`);
+        }
+        res.json({ ok: true, config: result.config });
+      } catch (error) {
+        if (error instanceof HttpError) throw error;
+        throw new HttpError(400, error instanceof Error ? error.message : 'Invalid word update.');
+      }
+    }),
+  );
+
+  router.delete(
+    '/classifier/words/:id',
+    asyncRoute(async (req, res) => {
+      const result = removeClassifierWord(req.params.id);
+      if (!result.removed) {
+        throw new HttpError(404, `Unknown classifier word "${req.params.id}".`);
+      }
+      res.json({ ok: true, config: result.config });
+    }),
+  );
 
 
 

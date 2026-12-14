@@ -37,6 +37,19 @@ export function applyAppearance(state: AppearanceState): void {
   root.dataset.font = state.fontFamily;
   root.classList.toggle('no-amb', !state.ambient);
   root.classList.toggle('reduce', isMotionReduced(state.reduceMotion));
+  try {
+    localStorage.setItem(
+      'moriko.boot.appearance.v1',
+      JSON.stringify({
+        theme: state.theme,
+        accent: state.accent,
+        density: state.density,
+        fontFamily: state.fontFamily,
+      }),
+    );
+    localStorage.setItem('nova.theme.v1', JSON.stringify(state.theme));
+  } catch {
+  }
   const meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
   if (meta) meta.content = getComputedStyle(document.body).backgroundColor;
 }

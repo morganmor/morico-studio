@@ -79,7 +79,10 @@ export interface HarnessQueueSnapshot {
   policyMode: HarnessPolicyMode;
   readOnlyMode: boolean;
   muteOutput?: boolean;
+  gateAutoDecision?: import('../types').GateAutoDecisionMode;
   disabledTools?: string[];
+  probation?: import('../types').LiveProbationState;
+  enforcement?: import('../types').LiveEnforcementState;
   streamStrikes: number;
   pendingReprimands: number;
 }
@@ -131,6 +134,148 @@ export async function setHarnessMuteOutputApi(
   return (await response.json()) as { ok: boolean; snapshot: HarnessQueueSnapshot };
 }
 
+export async function setHarnessProbationApi(
+  sessionId: string,
+  patch: Partial<import('../types').LiveProbationState>,
+): Promise<{ ok: boolean; probation: import('../types').LiveProbationState; snapshot: HarnessQueueSnapshot }> {
+  const response = await fetch('/api/agent/harness/probation', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sessionId, ...patch }),
+  });
+  if (!response.ok) await parseError(response);
+  return (await response.json()) as {
+    ok: boolean;
+    probation: import('../types').LiveProbationState;
+    snapshot: HarnessQueueSnapshot;
+  };
+}
+
+export async function setHarnessEnforcementApi(
+  sessionId: string,
+  input: {
+    level: 0 | 1 | 2 | 3 | 4 | 5;
+    mode?: 'manual' | 'auto';
+    message?: string;
+  },
+): Promise<{ ok: boolean; enforcement: import('../types').LiveEnforcementState; snapshot: HarnessQueueSnapshot }> {
+  const response = await fetch('/api/agent/harness/enforcement', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sessionId, ...input }),
+  });
+  if (!response.ok) await parseError(response);
+  return (await response.json()) as {
+    ok: boolean;
+    enforcement: import('../types').LiveEnforcementState;
+    snapshot: HarnessQueueSnapshot;
+  };
+}
+
+export async function fetchHarnessGateAutoDecisionApi(): Promise<import('../types').GateAutoDecisionMode> {
+  const response = await fetch('/api/agent/harness/gate-auto-decision', { cache: 'no-store' });
+  if (!response.ok) await parseError(response);
+  const data = (await response.json()) as { mode?: unknown };
+  return data.mode === 'accept' || data.mode === 'reject' ? data.mode : 'off';
+}
+
+export async function setHarnessGateAutoDecisionApi(
+  mode: import('../types').GateAutoDecisionMode,
+  sessionId?: string,
+): Promise<{ ok: boolean; mode: import('../types').GateAutoDecisionMode; snapshot: HarnessQueueSnapshot }> {
+  const response = await fetch('/api/agent/harness/gate-auto-decision', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(sessionId ? { sessionId, mode } : { mode, global: true }),
+  });
+  if (!response.ok) await parseError(response);
+  return (await response.json()) as { ok: boolean; mode: import('../types').GateAutoDecisionMode; snapshot: HarnessQueueSnapshot };
+}
+
+export interface AutoDecisionBucketResponse {
+  mode: import('../types').GateAutoDecisionMode;
+  bucket: import('../types').AutoDecisionBucketMap;
+  entries: import('../types').AutoDecisionBucketItem[];
+}
+
+export async function fetchAutoDecisionBucketApi(): Promise<AutoDecisionBucketResponse> {
+  const response = await fetch('/api/agent/harness/auto-decision-bucket', { cache: 'no-store' });
+  if (!response.ok) await parseError(response);
+  return (await response.json()) as AutoDecisionBucketResponse;
+}
+
+export async function setAutoDecisionBucketApi(
+  payload:
+    | { panelId: import('../types').AutoDecisionPanelId; enabled: boolean }
+    | { bucket: import('../types').AutoDecisionBucketMap },
+): Promise<AutoDecisionBucketResponse & { ok: boolean }> {
+  const response = await fetch('/api/agent/harness/auto-decision-bucket', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) await parseError(response);
+  return (await response.json()) as AutoDecisionBucketResponse & { ok: boolean };
+}
+
+export async function fetchClassifierConfigApi(): Promise<import('../types').ClassifierConfig> {
+  const response = await fetch('/api/agent/classifier', { cache: 'no-store' });
+  if (!response.ok) await parseError(response);
+  const data = (await response.json()) as { config: import('../types').ClassifierConfig };
+  return data.config;
+}
+
+export async function updateClassifierConfigApi(
+  patch: Partial<Pick<import('../types').ClassifierConfig, 'enabled' | 'feedbackMessage' | 'words'>>,
+): Promise<import('../types').ClassifierConfig> {
+  const response = await fetch('/api/agent/classifier', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(patch),
+  });
+  if (!response.ok) await parseError(response);
+  const data = (await response.json()) as { config: import('../types').ClassifierConfig };
+  return data.config;
+}
+
+export async function addClassifierWordApi(
+  phrase: string,
+): Promise<import('../types').ClassifierConfig> {
+  const response = await fetch('/api/agent/classifier/words', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ phrase }),
+  });
+  if (!response.ok) await parseError(response);
+  const data = (await response.json()) as { config: import('../types').ClassifierConfig };
+  return data.config;
+}
+
+export async function updateClassifierWordApi(
+  id: string,
+  patch: { phrase?: string; enabled?: boolean },
+): Promise<import('../types').ClassifierConfig> {
+  const response = await fetch(`/api/agent/classifier/words/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(patch),
+  });
+  if (!response.ok) await parseError(response);
+  const data = (await response.json()) as { config: import('../types').ClassifierConfig };
+  return data.config;
+}
+
+export async function removeClassifierWordApi(
+  id: string,
+): Promise<import('../types').ClassifierConfig> {
+  const response = await fetch(`/api/agent/classifier/words/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+  if (!response.ok) await parseError(response);
+  const data = (await response.json()) as { config: import('../types').ClassifierConfig };
+  return data.config;
+}
+
 export async function fetchToolsBucket(
   sessionId: string,
   signal?: AbortSignal,
@@ -162,6 +307,31 @@ export async function setToolBucketEnabledApi(
     sessionId: string;
     wireName: string;
     enabled: boolean;
+    disabledTools: string[];
+  };
+}
+
+export async function setToolsBucketBulkApi(
+  sessionId: string,
+  updates: Array<{ wireName: string; enabled: boolean }>,
+): Promise<{
+  ok: boolean;
+  sessionId: string;
+  seizedTools: string[];
+  restoredTools: string[];
+  disabledTools: string[];
+}> {
+  const response = await fetch('/api/agent/tools-bucket', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sessionId, updates }),
+  });
+  if (!response.ok) await parseError(response);
+  return (await response.json()) as {
+    ok: boolean;
+    sessionId: string;
+    seizedTools: string[];
+    restoredTools: string[];
     disabledTools: string[];
   };
 }
@@ -219,6 +389,7 @@ export async function createTodoApi(
     priority?: Todo['priority'];
     notes?: string;
     contract?: TodoContract | null;
+    contracts?: TodoContract[] | null;
     forceLock?: TodoForceLock | null;
   },
 ): Promise<Todo> {
@@ -242,7 +413,9 @@ export async function patchTodoApi(
     priority?: Todo['priority'];
     notes?: string;
     contract?: TodoContract | null;
+    contracts?: TodoContract[] | null;
     forceLock?: TodoForceLock | null;
+    deliveredFiles?: Todo['deliveredFiles'] | null;
   },
 ): Promise<Todo> {
   const response = await fetch(`/api/todos/${encodeURIComponent(todoId)}`, {
@@ -865,6 +1038,7 @@ export async function decideOperatorGate(
   verdict: 'accept' | 'reject',
   reason: string,
   updatedContract?: TodoContract,
+  updatedContracts?: TodoContract[],
 ): Promise<void> {
   const response = await fetch(`/api/agent/gates/${encodeURIComponent(id)}/decision`, {
     method: 'POST',
@@ -873,6 +1047,7 @@ export async function decideOperatorGate(
       verdict,
       reason,
       ...(updatedContract ? { updatedContract } : {}),
+      ...(updatedContracts && updatedContracts.length > 0 ? { updatedContracts } : {}),
     }),
   });
   if (!response.ok) await parseError(response);
@@ -1816,15 +1991,29 @@ export interface LiveStreamInfo {
 }
 
 
-export async function fetchLiveStreams(): Promise<LiveStreamInfo[] | null> {
+export async function fetchLiveStreamsPayload(): Promise<{
+  streams: LiveStreamInfo[];
+  workspaceSessions: import('../types').WorkspacePeerSession[];
+} | null> {
   try {
     const response = await fetch('/api/chat/live');
     if (!response.ok) return null;
-    const payload = (await response.json()) as { streams?: unknown };
-    return Array.isArray(payload.streams) ? (payload.streams as LiveStreamInfo[]) : null;
+    const payload = (await response.json()) as { streams?: unknown; workspaceSessions?: unknown };
+    if (!Array.isArray(payload.streams)) return null;
+    return {
+      streams: payload.streams as LiveStreamInfo[],
+      workspaceSessions: Array.isArray(payload.workspaceSessions)
+        ? (payload.workspaceSessions as import('../types').WorkspacePeerSession[])
+        : [],
+    };
   } catch {
     return null;
   }
+}
+
+export async function fetchLiveStreams(): Promise<LiveStreamInfo[] | null> {
+  const payload = await fetchLiveStreamsPayload();
+  return payload ? payload.streams : null;
 }
 
 
@@ -2151,7 +2340,12 @@ export async function* streamChat(options: ChatStreamOptions): AsyncGenerator<St
           if (!payload) continue;
           try {
             const event = JSON.parse(payload) as StreamEvent;
-            if (event.type === 'text' || event.type === 'reasoning') {
+            if (
+              event.type === 'text' ||
+              event.type === 'reasoning' ||
+              event.type === 'muted_text' ||
+              event.type === 'frozen_text'
+            ) {
               const coerced = coerceDelta(event.delta);
               if (coerced === null || coerced === '') continue;
               yield { ...event, delta: coerced };
@@ -2331,6 +2525,72 @@ export async function saveStorageLocation(value: string): Promise<StorageLocatio
   const body = (await res.json()) as StorageLocationView & { error?: string };
   if (!res.ok) throw new Error(body.error || `storage location save failed (${res.status})`);
   return body;
+}
+
+export async function fetchWallpaperMeta(): Promise<import('../types').WallpaperAsset | null> {
+  const res = await fetch('/api/appearance/wallpaper/meta', { cache: 'no-store' });
+  if (!res.ok) throw new Error(`wallpaper meta fetch failed (${res.status})`);
+  const body = (await res.json()) as { wallpaper?: import('../types').WallpaperAsset | null };
+  return body.wallpaper ?? null;
+}
+
+export async function uploadWallpaperImage(
+  file: File,
+  dims?: { width?: number; height?: number },
+): Promise<import('../types').WallpaperAsset> {
+  const params = new URLSearchParams({ name: file.name || 'wallpaper' });
+  if (dims?.width && dims.width > 0) params.set('w', String(Math.round(dims.width)));
+  if (dims?.height && dims.height > 0) params.set('h', String(Math.round(dims.height)));
+  const res = await fetch(`/api/appearance/wallpaper?${params.toString()}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': file.type || 'application/octet-stream' },
+    body: file,
+  });
+  const body = (await res.json().catch(() => ({}))) as {
+    ok?: boolean;
+    wallpaper?: import('../types').WallpaperAsset;
+    error?: string;
+  };
+  if (!res.ok || !body.wallpaper) {
+    throw new Error(body.error || `wallpaper upload failed (${res.status})`);
+  }
+  return body.wallpaper;
+}
+
+export async function uploadWallpaperVariant(
+  id: string,
+  variant: import('../types').WallpaperVariantName,
+  blob: Blob,
+  meta: { width: number; height: number; blurRadius?: number; pipelineVersion?: number },
+): Promise<import('../types').WallpaperAsset> {
+  const params = new URLSearchParams({
+    w: String(Math.round(meta.width)),
+    h: String(Math.round(meta.height)),
+  });
+  if (meta.blurRadius !== undefined) params.set('blur', String(Math.round(meta.blurRadius)));
+  if (meta.pipelineVersion !== undefined) params.set('pv', String(Math.round(meta.pipelineVersion)));
+  const res = await fetch(
+    `/api/appearance/wallpaper/variant/${encodeURIComponent(id)}/${encodeURIComponent(variant)}?${params.toString()}`,
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': blob.type || 'image/webp' },
+      body: blob,
+    },
+  );
+  const body = (await res.json().catch(() => ({}))) as {
+    ok?: boolean;
+    wallpaper?: import('../types').WallpaperAsset;
+    error?: string;
+  };
+  if (!res.ok || !body.wallpaper) {
+    throw new Error(body.error || `wallpaper variant upload failed (${res.status})`);
+  }
+  return body.wallpaper;
+}
+
+export async function deleteWallpaperImage(): Promise<void> {
+  const res = await fetch('/api/appearance/wallpaper', { method: 'DELETE' });
+  if (!res.ok) throw new Error(`wallpaper delete failed (${res.status})`);
 }
 
 

@@ -32,6 +32,7 @@ export function Explore({
 
   return (
     <div className="hero" style={{ textAlign: 'center' }}>
+      <div className="hero-card wp-focus-zone">
       {}
       <div className="relative isolate">
         <span className="d1-halo" aria-hidden="true" />
@@ -74,6 +75,7 @@ export function Explore({
         Ask, plan, or let Moriko act on your workspace. Type <kbd>/</kbd> for commands,{' '}
         <kbd>Ctrl K</kbd> for everything else.
       </p>
+      </div>
 
       {}
       {children ? (

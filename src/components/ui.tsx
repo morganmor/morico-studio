@@ -33,7 +33,7 @@ export class LazyViewBoundary extends Component<{ label: string; children: React
   render() {
     if (this.state.error) {
       return (
-        <div style={{ margin: '0 auto', width: '100%', maxWidth: '576px', padding: '64px 24px', textAlign: 'center' }} role="alert">
+        <div className="card" style={{ margin: '32px auto', width: '100%', maxWidth: '576px', padding: '32px 24px', textAlign: 'center', background: 'rgb(var(--c-field))' }} role="alert">
           <p style={{ fontSize: 14, fontWeight: 500, color: 'rgb(var(--c-ink))' }}>{this.props.label} failed to load.</p>
           <p style={{ marginTop: 8, overflowWrap: 'break-word', fontSize: 12, lineHeight: 1.625, color: 'var(--faint)' }}>{this.state.error.message}</p>
           <button type="button" className="btn xs" style={{ margin: '16px auto 0' }} onClick={() => window.location.reload()}>
@@ -547,7 +547,7 @@ export function Modal({
         </header>
 
         {}
-        <div className="mb" style={{ display: 'flex', minHeight: 0, flex: 1, flexDirection: 'column' }}>{children}</div>
+        <div className="mb panel-scroll" style={{ display: 'flex', minHeight: 0, flex: 1, flexDirection: 'column' }}>{children}</div>
 
         {footer ? (
           <footer
