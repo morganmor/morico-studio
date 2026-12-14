@@ -15,6 +15,7 @@ import { listWorkspacePeerSessions } from './sessionRegistry.js';
 import { collectAgentsMd } from './agentsMd.js';
 import { listSkills, loadSkill } from '../skills/store.js';
 import {
+  getGlobalShellKind,
   getSessionEnforcementOverride,
   getSessionProbationOverride,
   isSessionMuteOutput,
@@ -22,6 +23,7 @@ import {
   type LiveEnforcementState,
   type LiveProbationState,
 } from './harness-state.js';
+import { getShellConfigView } from './exec.js';
 import { CLASSIFIER_INJECTION_HEADER, isClassifierArmed } from '../classifier.js';
 
 
@@ -239,12 +241,21 @@ export function agentHarnessInjection(
     .map((def) => `- ${def.wireName}: ${def.description}`)
     .join('\n');
 
+  const shellView = getShellConfigView(getGlobalShellKind());
+  const shellRuntimeLabel = shellView.active.variant ?? shellView.active.label;
+  const shellSyntaxNote =
+    shellView.shell === 'bash'
+      ? 'Write POSIX/Bash syntax (`&&`, `||`, pipes, `$VAR`).'
+      : shellRuntimeLabel === 'Windows PowerShell'
+        ? 'Write Windows PowerShell 5.1 syntax (use `;` instead of `&&`/`||`, PowerShell cmdlets, `$env:VAR`).'
+        : 'Write PowerShell syntax (PowerShell cmdlets, `$env:VAR`).';
+
   const terminalRule =
     terminalMode === 'off'
       ? null
       : terminalMode === 'ask'
-        ? '- shell_run and shell_background commands each show the user an approval dialog with the exact command line; a denial comes back as an error. Commands run through the native system shell (pipes, redirects, chaining allowed). Self-destruction commands (taskkill /IM node, pkill node) are BLOCKED.'
-        : '- Commands run without approval dialogs through the native system shell (pipes, redirects, chaining allowed); self-destruction commands (taskkill /IM node, pkill node) are BLOCKED — they would kill the harness server. Background shells keep running while you do other work; observe them with agent__shell_wait. Stopping a shell is USER-ONLY (Processes panel).';
+        ? `- Active shell: **${shellRuntimeLabel}** (${shellView.shell}). ${shellSyntaxNote} shell_run and shell_background commands each show the user an approval dialog with the exact command line; a denial comes back as an error. Self-destruction commands (taskkill /IM node, pkill node) are BLOCKED.`
+        : `- Active shell: **${shellRuntimeLabel}** (${shellView.shell}). ${shellSyntaxNote} Commands run without approval dialogs (pipes, redirects, chaining allowed); self-destruction commands (taskkill /IM node, pkill node) are BLOCKED — they would kill the harness server. Background shells keep running while you do other work; observe them with agent__shell_wait. Stopping a shell is USER-ONLY (Processes panel).`;
 
   return {
     id: 'agent-tools',

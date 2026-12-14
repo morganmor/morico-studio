@@ -91,6 +91,7 @@ export function isProviderKind(value: unknown): value is ProviderKind {
     value === 'gemini' ||
     value === 'anthropic' ||
     value === 'mistral' ||
-    value === '9router'
+    value === '9router' ||
+    value === 'modelscope'
   );
 }

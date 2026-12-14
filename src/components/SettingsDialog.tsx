@@ -1,26 +1,27 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
-import { Download, Filter, Folder, ImagePlus, Loader2, MessageSquare, Palette, Plug, RotateCcw, ToyBrick, Trash2, Upload } from './icons';
-import { DIcon } from './designIcons';
-import { SHORTCUT_GROUPS } from './ShortcutsDialog';
+import { Download, Filter, Folder, ImagePlus, Loader2, Palette, Plug, RotateCcw, SquareTerminal, ToyBrick, Trash2, Upload } from './icons';
 
 import {
   fetchHarnessGateAutoDecisionApi,
+  fetchHarnessShellConfigApi,
   fetchPendingOperatorGates,
   fetchStorageLocation,
   reloadHarness,
   saveStorageLocation,
   setHarnessGateAutoDecisionApi,
+  setHarnessShellConfigApi,
   type StorageLocationView,
 } from '../lib/api';
 import { exportAll, importBundle } from '../lib/exportImport';
 import { isMotionReduced } from '../lib/appearance';
+import { SHELL_LABELS, SHELL_TOOL_WIRE_NAMES } from '../../shared/shellConfig';
 import { AutoDecisionBucketCard } from './AutoDecisionBucketCard';
 import { Classifier } from './Classifier';
 import { McpServersCard } from './McpServersCard';
 import { McpBridgeCard } from './McpBridgeCard';
 import { isPhantomConversation, useStore } from '../store/useStore';
-import type { Accent, Density, FontFamily, GateAutoDecisionMode, ThemeMode } from '../types';
+import type { Accent, Density, FontFamily, GateAutoDecisionMode, ShellConfigView, ShellKind, ThemeMode } from '../types';
 import { Tip, Modal, Toggle } from './ui';
 
 
@@ -100,6 +101,11 @@ const GATE_AUTO_DECISION_SEG: Array<{ value: GateAutoDecisionMode; label: string
   { value: 'off', label: 'Off' },
   { value: 'accept', label: 'Accept (1m)' },
   { value: 'reject', label: 'Decline (1m)' },
+];
+
+const SHELL_KIND_SEG: Array<{ value: ShellKind; label: string }> = [
+  { value: 'bash', label: SHELL_LABELS.bash },
+  { value: 'powershell', label: SHELL_LABELS.powershell },
 ];
 
 const WALLPAPER_ACCEPT = 'image/png,image/jpeg,image/webp,image/gif,image/avif,image/bmp,.png,.jpg,.jpeg,.webp,.gif,.avif,.bmp';
@@ -690,9 +696,14 @@ function StorageLocationSection() {
 function ToolsConfigurationSection() {
   const gateAutoDecision = useStore((state) => state.gateAutoDecision);
   const setGateAutoDecision = useStore((state) => state.setGateAutoDecision);
+  const shellKind = useStore((state) => state.shellKind);
+  const setShellKind = useStore((state) => state.setShellKind);
   const setPendingOperatorGates = useStore((state) => state.setPendingOperatorGates);
   const showNotice = useStore((state) => state.showNotice);
   const [busy, setBusy] = useState(false);
+  const [shellBusy, setShellBusy] = useState(false);
+  const [shellLoading, setShellLoading] = useState(true);
+  const [shellView, setShellView] = useState<ShellConfigView | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -701,10 +712,42 @@ function ToolsConfigurationSection() {
         if (!cancelled) setGateAutoDecision(serverMode);
       })
       .catch(() => undefined);
+    void fetchHarnessShellConfigApi()
+      .then((serverShell) => {
+        if (cancelled) return;
+        setShellView(serverShell);
+        setShellKind(serverShell.shell);
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        if (!cancelled) setShellLoading(false);
+      });
     return () => {
       cancelled = true;
     };
-  }, [setGateAutoDecision]);
+  }, [setGateAutoDecision, setShellKind]);
+
+  const handleShellChange = (next: ShellKind) => {
+    if (shellBusy || next === shellKind) return;
+    const prev = shellKind;
+    setShellKind(next);
+    setShellBusy(true);
+    void setHarnessShellConfigApi(next)
+      .then((updated) => {
+        setShellView(updated);
+        setShellKind(updated.shell);
+        showNotice('settings.shellSaved', { label: SHELL_LABELS[updated.shell] });
+      })
+      .catch((error: unknown) => {
+        setShellKind(prev);
+        showNotice('settings.shellSaveFailed', undefined, {
+          detail: error instanceof Error ? error.message : String(error),
+        });
+      })
+      .finally(() => {
+        setShellBusy(false);
+      });
+  };
 
   const handleModeChange = (next: GateAutoDecisionMode) => {
     if (busy || next === gateAutoDecision) return;
@@ -730,12 +773,124 @@ function ToolsConfigurationSection() {
       });
   };
 
+  const selectedOption =
+    shellView?.options.find((option) => option.kind === shellKind) ??
+    (shellView?.shell === shellKind ? shellView.active : null);
+
   return (
     <div className="set-panel">
       <div className="set-head">
         <h3>Tools Configuration</h3>
-        <p>Harness automation rules for operator gates and tool requests.</p>
+        <p>Shell runtime and harness automation rules for operator gates and tool requests.</p>
       </div>
+
+      <div className="set-sec">
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <div className="lab" style={{ margin: 0 }}>Shell execution</div>
+          {shellLoading ? <Loader2 className="ic spin" style={{ width: 12, height: 12, color: 'var(--faint)' }} aria-hidden="true" /> : null}
+        </div>
+        <div className="set-row">
+          <div className="min0">
+            <b>Default shell</b>
+            <span>Choose which shell executes agent terminal commands (Bash or PowerShell).</span>
+          </div>
+          <SegControl
+            label="Default shell"
+            value={shellKind}
+            options={SHELL_KIND_SEG}
+            onChange={handleShellChange}
+            style={{ width: 220, flexShrink: 0, opacity: shellBusy ? 0.6 : 1, pointerEvents: shellBusy ? 'none' : undefined }}
+          />
+        </div>
+        <div
+          style={{
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 8,
+            borderRadius: 'var(--r-md)',
+            border: `1px solid ${selectedOption && !selectedOption.available ? 'rgb(var(--c-warn) / 0.45)' : 'var(--line)'}`,
+            background: selectedOption && !selectedOption.available ? 'rgb(var(--c-warn) / 0.06)' : 'rgb(var(--c-elev) / 0.4)',
+            padding: '10px 12px',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+              <SquareTerminal className="ic" style={{ width: 14, height: 14, flexShrink: 0, color: 'var(--muted)' }} aria-hidden="true" />
+              <span style={{ fontSize: 12, fontWeight: 600, color: 'rgb(var(--c-ink))' }}>
+                {selectedOption?.variant ?? SHELL_LABELS[shellKind]}
+              </span>
+            </div>
+            {selectedOption ? (
+              <span
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 5,
+                  fontSize: 10.5,
+                  fontWeight: 600,
+                  padding: '1px 7px',
+                  borderRadius: 999,
+                  border: `1px solid ${selectedOption.available ? 'rgb(var(--c-ok) / 0.36)' : 'rgb(var(--c-warn) / 0.45)'}`,
+                  background: selectedOption.available ? 'rgb(var(--c-ok) / 0.1)' : 'rgb(var(--c-warn) / 0.12)',
+                  color: selectedOption.available ? 'rgb(var(--c-ok))' : 'rgb(var(--c-warn))',
+                }}
+              >
+                <span
+                  aria-hidden="true"
+                  style={{
+                    width: 6,
+                    height: 6,
+                    borderRadius: '50%',
+                    background: selectedOption.available ? 'rgb(var(--c-ok))' : 'rgb(var(--c-warn))',
+                  }}
+                />
+                {selectedOption.available ? 'Detected' : 'Not found'}
+              </span>
+            ) : null}
+          </div>
+          {selectedOption ? (
+            selectedOption.available && selectedOption.executable ? (
+              <p
+                style={{
+                  margin: 0,
+                  fontFamily: 'var(--f-mono)',
+                  fontSize: 11,
+                  overflowWrap: 'anywhere',
+                  color: 'var(--muted)',
+                }}
+              >
+                {selectedOption.executable}
+              </p>
+            ) : (
+              <p style={{ margin: 0, fontSize: 11.5, lineHeight: 1.45, color: 'rgb(var(--c-warn))' }}>
+                {shellKind === 'bash'
+                  ? 'Bash executable was not detected on this machine. Install Git Bash (Windows) or bash, or switch to PowerShell.'
+                  : 'PowerShell executable was not detected on this machine. Install PowerShell (pwsh), or switch to Bash.'}
+              </p>
+            )
+          ) : null}
+          <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 4 }}>
+            <span style={{ fontSize: 11, color: 'var(--faint)', marginRight: 2 }}>Applies to:</span>
+            {SHELL_TOOL_WIRE_NAMES.map((tool) => (
+              <code
+                key={tool}
+                style={{
+                  fontFamily: 'var(--f-mono)',
+                  fontSize: 10.5,
+                  padding: '1px 5px',
+                  borderRadius: 4,
+                  background: 'rgb(var(--c-canvas) / 0.8)',
+                  border: '1px solid rgb(var(--c-line) / 0.7)',
+                  color: 'var(--muted)',
+                }}
+              >
+                {tool}
+              </code>
+            ))}
+          </div>
+        </div>
+      </div>
+
       <div className="set-sec">
         <div className="lab">Operator gates</div>
         <div className="set-row">
@@ -763,16 +918,14 @@ function ToolsConfigurationSection() {
   );
 }
 
-type SettingsTab = 'appearance' | 'shortcuts' | 'tools-config' | 'classifier' | 'mcp' | 'storage' | 'conversations';
+type SettingsTab = 'appearance' | 'tools-config' | 'classifier' | 'mcp' | 'storage';
 
 const NAV_ITEMS: Array<{ id: SettingsTab; label: string; icon: ReactNode }> = [
   { id: 'appearance', label: 'Appearance', icon: <Palette className="ic" aria-hidden="true" /> },
-  { id: 'shortcuts', label: 'Keyboard', icon: <DIcon name="keyboard" className="ic" aria-hidden="true" /> },
   { id: 'tools-config', label: 'Tools Configuration', icon: <ToyBrick className="ic" aria-hidden="true" /> },
   { id: 'classifier', label: 'Classifier', icon: <Filter className="ic" aria-hidden="true" /> },
   { id: 'mcp', label: 'MCP servers', icon: <Plug className="ic" aria-hidden="true" /> },
   { id: 'storage', label: 'Storage', icon: <Folder className="ic" aria-hidden="true" /> },
-  { id: 'conversations', label: 'Conversations', icon: <MessageSquare className="ic" aria-hidden="true" /> },
 ];
 
 interface SettingsDialogProps {
@@ -988,92 +1141,61 @@ export function SettingsDialog({ open, onClose }: SettingsDialogProps) {
             </div>
           )}
 
-          {tab === 'shortcuts' && (
-            <div className="set-panel">
-              <div className="set-head">
-                <h3>Keyboard shortcuts</h3>
-                <p>Everything reachable without leaving the keyboard.</p>
-              </div>
-              <div className="kbd-groups">
-                {SHORTCUT_GROUPS.map((group) => (
-                  <section key={group.title} className="kbd-group">
-                    <p className="sec-label">{group.title}</p>
-                    <ul className="kbd-list">
-                      {group.rows.map((row) => (
-                        <li key={row.keys} className="kbd-row">
-                          <kbd>{row.keys}</kbd>
-                          <span>{row.label}</span>
-                        </li>
-                      ))}
-                    </ul>
-                  </section>
-                ))}
-              </div>
-            </div>
-          )}
-
           {tab === 'storage' && (
             <div className="set-panel">
               <div className="set-head">
-                <h3>Storage</h3>
-                <p>Everything lives in one folder on this machine — chats, providers, images, agent state.</p>
+                <h3>Storage &amp; Conversations</h3>
+                <p>Everything lives in one folder on this machine — manage your data location, exports, and saved chats.</p>
               </div>
-              <StorageLocationSection />
-            </div>
-          )}
-
-          {tab === 'conversations' && (
-            <div className="set-panel">
-              <div className="set-head">
-                <h3>Conversations</h3>
-                <p>Portability for your chats.</p>
+              <div className="set-sec">
+                <div className="lab">Data folder</div>
+                <StorageLocationSection />
               </div>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 16 }}>
-                <div>
-                  <p style={{ margin: 0, fontSize: 13, fontWeight: 500, color: 'rgb(var(--c-ink))' }}>Export conversations</p>
-                  <p style={{ margin: '2px 0 0', fontSize: 11.5, color: 'var(--muted)' }}>
-                    Download all {conversationCount} conversation(s) as a JSON bundle.
-                  </p>
+              <div className="set-sec">
+                <div className="lab">Conversations</div>
+                <div className="set-row">
+                  <div className="min0">
+                    <b>Export conversations</b>
+                    <span>Download all {conversationCount} conversation(s) as a JSON bundle.</span>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn ghost sm"
+                    style={{ flexShrink: 0 }}
+                    onClick={() => void exportAll()}
+                  >
+                    <Download className="ic" aria-hidden="true" />
+                    Export
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  className="btn ghost sm"
-                  style={{ flexShrink: 0 }}
-                  onClick={() => void exportAll()}
-                >
-                  <Download className="ic" aria-hidden="true" />
-                  Export
-                </button>
-              </div>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 16 }}>
-                <div>
-                  <p style={{ margin: 0, fontSize: 13, fontWeight: 500, color: 'rgb(var(--c-ink))' }}>Import conversations</p>
-                  <p style={{ margin: '2px 0 0', fontSize: 11.5, color: 'var(--muted)' }}>
-                    Restore from a Moriko export bundle (.json). Replaces current chats.
-                  </p>
+                <div className="set-row">
+                  <div className="min0">
+                    <b>Import conversations</b>
+                    <span>Restore from a Moriko export bundle (.json). Replaces current chats.</span>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn ghost sm"
+                    style={{ flexShrink: 0 }}
+                    onClick={() => fileRef.current?.click()}
+                  >
+                    <Upload className="ic" aria-hidden="true" />
+                    Import
+                  </button>
+                  <input
+                    ref={fileRef}
+                    type="file"
+                    accept="application/json,.json"
+                    hidden
+                    onChange={(event) => {
+                      const file = event.target.files?.[0];
+                      event.target.value = '';
+                      if (file) void importBundle(file, async () => {});
+                    }}
+                  />
                 </div>
-                <button
-                  type="button"
-                  className="btn ghost sm"
-                  style={{ flexShrink: 0 }}
-                  onClick={() => fileRef.current?.click()}
-                >
-                  <Upload className="ic" aria-hidden="true" />
-                  Import
-                </button>
-                <input
-                  ref={fileRef}
-                  type="file"
-                  accept="application/json,.json"
-                  hidden
-                  onChange={(event) => {
-                    const file = event.target.files?.[0];
-                    event.target.value = '';
-                    if (file) void importBundle(file, async () => {});
-                  }}
-                />
               </div>
-              <div className="set-sec" style={{ marginTop: 4 }}>
+              <div className="set-sec">
                 <div className="lab" style={{ color: 'rgb(var(--c-danger))' }}>Danger zone</div>
                 <div style={{ border: '1px solid rgb(var(--c-danger) / 0.4)', borderRadius: 'var(--r-lg)', padding: '12px 16px' }}>
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 16 }}>

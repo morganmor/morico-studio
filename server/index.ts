@@ -13,6 +13,7 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import { streamAnthropic } from './adapters/anthropic.js';
 import { streamGemini } from './adapters/gemini.js';
 import { streamMistral } from './adapters/mistral.js';
+import { isModelScopeBaseUrl, streamModelScope } from './adapters/modelscope.js';
 import { streamNineRouter } from './adapters/nineRouter.js';
 import { streamOpenAiCompatible } from './adapters/openai.js';
 import { agentRouter } from './agents/routes.js';
@@ -418,7 +419,7 @@ app.post(
     if (!input?.label?.trim()) throw new HttpError(400, 'A provider label is required.');
     if (!input?.baseUrl?.trim()) throw new HttpError(400, 'A base URL is required.');
     if (!isProviderKind(input.kind)) {
-      throw new HttpError(400, 'Provider kind must be "openai", "gemini", "anthropic", "mistral", or "9router".');
+      throw new HttpError(400, 'Provider kind must be "openai", "gemini", "anthropic", "mistral", "9router", or "modelscope".');
     }
     if (input.id && findBuiltIn(input.id)) {
       throw new HttpError(400, `"${input.id}" is a built-in provider id. Choose another id.`);
@@ -690,7 +691,9 @@ app.post(
             ? 'mistral'
             : body.kind === '9router'
               ? '9router'
-              : 'openai';
+              : body.kind === 'modelscope'
+                ? 'modelscope'
+                : 'openai';
 
     if (await isComfyui(baseUrl)) {
       res.json({ models: await probeComfyuiModels(baseUrl), entries: [], hints: {}, family: 'opaque' });
@@ -1396,8 +1399,15 @@ app.post(
           case '9router':
             await streamNineRouter(params, send);
             break;
+          case 'modelscope':
+            await streamModelScope(params, send);
+            break;
           default:
-            await streamOpenAiCompatible(params, send);
+            if (isModelScopeBaseUrl(credentials.baseUrl)) {
+              await streamModelScope(params, send);
+            } else {
+              await streamOpenAiCompatible(params, send);
+            }
             break;
         }
       });

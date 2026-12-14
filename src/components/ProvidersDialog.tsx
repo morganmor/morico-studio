@@ -63,6 +63,7 @@ const IMAGE_ADAPTER_OPTIONS = [
 
 const KIND_OPTIONS: Array<{ value: ProviderKind; label: string; hint: string }> = [
   { value: 'openai', label: 'OpenAI-compatible', hint: '/chat/completions' },
+  { value: 'modelscope', label: 'ModelScope API-Inference', hint: '/v1/chat/completions (DeepSeek/Qwen tuned)' },
   { value: '9router', label: '9Router / Crowd AI', hint: '/chat/completions (tolerant)' },
   { value: 'gemini', label: 'Google Gemini', hint: 'generateContent' },
   { value: 'anthropic', label: 'Anthropic', hint: '/messages' },
@@ -74,6 +75,15 @@ const QUICK_TEMPLATES: Array<{ label: string; draft: Partial<ProviderDraft> }> =
   {
     label: 'OpenAI-compatible',
     draft: { label: 'My provider', kind: 'openai', baseUrl: 'https://api.example.com/v1' },
+  },
+  {
+    label: 'ModelScope API-Inference',
+    draft: {
+      label: 'ModelScope',
+      kind: 'modelscope',
+      baseUrl: 'https://api-inference.modelscope.ai/v1',
+      imageAdapter: 'modelscope-async',
+    },
   },
   {
     label: '9Router / Crowd AI',

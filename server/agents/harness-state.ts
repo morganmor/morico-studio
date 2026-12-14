@@ -27,6 +27,11 @@ import {
   type AutoDecisionBucketMap,
   type AutoDecisionPanelId,
 } from '../../shared/autoDecisionBucket.js';
+import {
+  defaultShellKindForPlatform,
+  isShellKind,
+  type ShellKind,
+} from '../../shared/shellConfig.js';
 import { streamInterceptNotice, type ReasoningViolation } from './harness-stream-watchdog.js';
 
 export type HarnessPolicyMode = 'strict' | 'openfree';
@@ -170,6 +175,7 @@ interface HarnessSessionState {
   muteOutput?: boolean;
   gateAutoDecision?: GateAutoDecisionMode;
   autoDecisionBucket?: AutoDecisionBucketMap;
+  shellKind?: ShellKind;
   disabledTools: Set<string>;
   probation?: LiveProbationState;
   enforcement?: LiveEnforcementState;
@@ -189,6 +195,7 @@ const readOnlyListeners = new Map<string, Set<(readOnly: boolean) => void>>();
 const muteOutputListeners = new Map<string, Set<(muteOutput: boolean) => void>>();
 const gateAutoDecisionListeners = new Map<string, Set<(mode: GateAutoDecisionMode) => void>>();
 const autoDecisionBucketListeners = new Set<(bucket: AutoDecisionBucketMap) => void>();
+const shellKindListeners = new Set<(shell: ShellKind) => void>();
 const disabledToolsListeners = new Map<string, Set<(disabledTools: string[]) => void>>();
 const probationListeners = new Map<
   string,
@@ -207,6 +214,7 @@ interface PersistedHarnessSession {
   muteOutput?: boolean;
   gateAutoDecision?: GateAutoDecisionMode;
   autoDecisionBucket?: Partial<AutoDecisionBucketMap>;
+  shellKind?: ShellKind;
   disabledTools?: string[];
   probation?: LiveProbationState;
   enforcement?: LiveEnforcementState;
@@ -239,6 +247,9 @@ function persistSessionState(state: HarnessSessionState): void {
     ...(state.gateAutoDecision !== undefined ? { gateAutoDecision: state.gateAutoDecision } : {}),
     ...(state.sessionId === '__default__' && state.autoDecisionBucket !== undefined
       ? { autoDecisionBucket: { ...state.autoDecisionBucket } }
+      : {}),
+    ...(state.sessionId === '__default__' && state.shellKind !== undefined
+      ? { shellKind: state.shellKind }
       : {}),
     disabledTools: sortedDisabledList(state.disabledTools),
     ...(state.probation ? { probation: { ...state.probation } } : {}),
@@ -293,6 +304,10 @@ function loadPersistedSessionState(key: string): HarnessSessionState | null {
     autoDecisionBucket:
       key === '__default__' && raw.autoDecisionBucket !== undefined
         ? normalizeAutoDecisionBucket(raw.autoDecisionBucket)
+        : undefined,
+    shellKind:
+      key === '__default__' && isShellKind(raw.shellKind)
+        ? raw.shellKind
         : undefined,
     disabledTools: disabledSet,
     probation:
@@ -910,6 +925,42 @@ export function setAutoDecisionBucket(raw: unknown): AutoDecisionBucketMap {
   }
   notifyAutoDecisionBucket(next);
   return { ...next };
+}
+
+export function getGlobalShellKind(): ShellKind {
+  return stateFor('__default__').shellKind ?? defaultShellKindForPlatform(process.platform);
+}
+
+export function onGlobalShellKindChange(listener: (shell: ShellKind) => void): () => void {
+  shellKindListeners.add(listener);
+  return () => {
+    shellKindListeners.delete(listener);
+  };
+}
+
+export function setGlobalShellKind(kind: ShellKind): ShellKind {
+  if (!isShellKind(kind)) {
+    throw new Error(`Unsupported shell "${String(kind)}". Expected "bash" or "powershell".`);
+  }
+  const globalState = stateFor('__default__');
+  const prev = globalState.shellKind;
+  if (prev === kind) return kind;
+  globalState.shellKind = kind;
+  globalState.updatedAt = Date.now();
+  try {
+    persistSessionState(globalState);
+  } catch (error) {
+    globalState.shellKind = prev;
+    throw error;
+  }
+  for (const listener of [...shellKindListeners]) {
+    try {
+      listener(kind);
+    } catch (error) {
+      console.error('[harness] shellKind listener failed:', error);
+    }
+  }
+  return kind;
 }
 
 export function getGlobalGateAutoDecision(): GateAutoDecisionMode {

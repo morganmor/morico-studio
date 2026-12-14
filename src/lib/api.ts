@@ -172,6 +172,24 @@ export async function setHarnessEnforcementApi(
   };
 }
 
+export async function fetchHarnessShellConfigApi(): Promise<import('../types').ShellConfigView> {
+  const response = await fetch('/api/agent/harness/shell', { cache: 'no-store' });
+  if (!response.ok) await parseError(response);
+  return (await response.json()) as import('../types').ShellConfigView;
+}
+
+export async function setHarnessShellConfigApi(
+  shell: import('../types').ShellKind,
+): Promise<import('../types').ShellConfigView & { ok: boolean }> {
+  const response = await fetch('/api/agent/harness/shell', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ shell }),
+  });
+  if (!response.ok) await parseError(response);
+  return (await response.json()) as import('../types').ShellConfigView & { ok: boolean };
+}
+
 export async function fetchHarnessGateAutoDecisionApi(): Promise<import('../types').GateAutoDecisionMode> {
   const response = await fetch('/api/agent/harness/gate-auto-decision', { cache: 'no-store' });
   if (!response.ok) await parseError(response);

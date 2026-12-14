@@ -9,6 +9,7 @@ import type {
   ProviderDraft,
   RightPanelMode,
   SavedPrompt,
+  ShellKind,
   ThemeMode,
   ViewId,
   WallpaperSettings,
@@ -87,6 +88,7 @@ const DEVICE_KEYS = {
   viewAnchors: 'viewAnchors',
   pendingSettings: 'pendingSettings',
   gateAutoDecision: 'gateAutoDecision',
+  shellKind: 'shellKind',
 } as const;
 
 
@@ -456,6 +458,12 @@ export const storage = {
     return value === 'accept' || value === 'reject' ? value : 'off';
   },
   saveGateAutoDecision: (mode: GateAutoDecisionMode): void => writeImmediate(DEVICE_KEYS.gateAutoDecision, mode),
+
+  loadShellKind: (): ShellKind => {
+    const value = read<unknown>(DEVICE_KEYS.shellKind, 'powershell');
+    return value === 'bash' || value === 'powershell' ? value : 'powershell';
+  },
+  saveShellKind: (shell: ShellKind): void => writeImmediate(DEVICE_KEYS.shellKind, shell),
 
   loadSidebarCollapsed: (): boolean => read<boolean>(DEVICE_KEYS.sidebar, false),
   saveSidebarCollapsed: (collapsed: boolean): void => write(DEVICE_KEYS.sidebar, collapsed),

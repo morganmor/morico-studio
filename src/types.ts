@@ -1,6 +1,6 @@
 
 
-export type ProviderKind = 'openai' | 'gemini' | 'anthropic' | 'mistral' | '9router';
+export type ProviderKind = 'openai' | 'gemini' | 'anthropic' | 'mistral' | '9router' | 'modelscope';
 
 
 export type BrowserEngineMode = 'playwright' | 'nodriver';
@@ -522,6 +522,12 @@ import type {
   ClassifierWordEntry,
 } from '../shared/classifier';
 
+import type {
+  ShellConfigView,
+  ShellKind,
+  ShellOptionStatus,
+} from '../shared/shellConfig';
+
 export type {
   AutoDecisionBucketCategory,
   AutoDecisionBucketEntry,
@@ -531,6 +537,9 @@ export type {
   ClassifierConfig,
   ClassifierWordEntry,
   CodeLineStats,
+  ShellConfigView,
+  ShellKind,
+  ShellOptionStatus,
   TodoContract,
   TodoContractChecks,
   TodoContractItemEvaluation,

@@ -11,6 +11,7 @@ import {
   revokeAllGrants,
 } from './permissions.js';
 import { listBgTasks, stopBgTaskAsUser } from './tools/bg-task.js';
+import { getShellConfigView } from './exec.js';
 import { decideGate, listPendingGates } from './operatorGates.js';
 import { answerQuestions, extendQuestionTimeout, listPendingQuestions } from './tools/ask.js';
 import { decideReviewUser, listPendingReviews } from './tools/reviewUser.js';
@@ -51,6 +52,7 @@ import {
   getAutoDecisionBucket,
   getDisabledTools,
   getGlobalGateAutoDecision,
+  getGlobalShellKind,
   getHarnessQueueSnapshot,
   normalizeEnforcementLevel,
   normalizeGateAutoDecision,
@@ -60,6 +62,7 @@ import {
   setAutoDecisionBucket,
   setAutoDecisionBucketPanel,
   setGlobalGateAutoDecision,
+  setGlobalShellKind,
   setHarnessPolicyMode,
   setSessionEnforcement,
   setSessionGateAutoDecision,
@@ -72,6 +75,7 @@ import {
   isAutoDecisionPanelId,
   resolveAutoDecisionBucketEntries,
 } from '../../shared/autoDecisionBucket.js';
+import { isShellKind } from '../../shared/shellConfig.js';
 import { patchConversationConfig } from '../conversationStore.js';
 import { broadcastConversationEvent, emitConversationHarnessEvent } from '../streamRegistry.js';
 import { isSessionRunning } from './sessionRegistry.js';
@@ -866,6 +870,23 @@ export function agentRouter(): Router {
         },
       });
       res.json({ ok: true, snapshot });
+    }),
+  );
+
+  router.get('/harness/shell', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(getShellConfigView(getGlobalShellKind()));
+  });
+
+  router.post(
+    '/harness/shell',
+    asyncRoute(async (req, res) => {
+      const body = (req.body ?? {}) as { shell?: unknown };
+      if (!isShellKind(body.shell)) {
+        throw new HttpError(400, '"shell" must be "bash" or "powershell".');
+      }
+      const applied = setGlobalShellKind(body.shell);
+      res.json({ ok: true, ...getShellConfigView(applied) });
     }),
   );
 

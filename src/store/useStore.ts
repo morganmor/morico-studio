@@ -27,6 +27,7 @@ import type {
   LiveContextTelemetry,
   ModelMeta,
   ProviderPublic,
+  ShellKind,
   Todo,
   TreeDelta,
   TreeIgnoreRules,
@@ -364,6 +365,7 @@ interface AppState {
   
   confirmDel: boolean;
   gateAutoDecision: GateAutoDecisionMode;
+  shellKind: ShellKind;
   
   pendingConfirmDelete: string | null;
   
@@ -594,6 +596,7 @@ interface AppState {
   
   setConfirmDel: (confirmDel: boolean) => void;
   setGateAutoDecision: (mode: GateAutoDecisionMode) => void;
+  setShellKind: (shell: ShellKind) => void;
   setFontScale: (scale: number) => void;
   setContextScale: (scale: number) => void;
   setContextWidth: (width: number) => void;
@@ -2003,6 +2006,7 @@ export const useStore = create<AppState>((set, get) => ({
   reduceMotion: storage.loadReduceMotion(),
   confirmDel: storage.loadConfirmDel(),
   gateAutoDecision: storage.loadGateAutoDecision(),
+  shellKind: storage.loadShellKind(),
   pendingConfirmDelete: null,
   fontScale: 1,
   contextScale: storage.loadContextScale(),
@@ -4040,6 +4044,10 @@ export const useStore = create<AppState>((set, get) => ({
   setGateAutoDecision: (gateAutoDecision) => {
     set({ gateAutoDecision });
     storage.saveGateAutoDecision(gateAutoDecision);
+  },
+  setShellKind: (shellKind) => {
+    set({ shellKind });
+    storage.saveShellKind(shellKind);
   },
   setFontScale: () => {
     set({ fontScale: 1 });

@@ -6,7 +6,8 @@ import { str, num, truncateOutput, resolveWithPermission, requireWorkspace, isLo
 import { getActiveWorkspace } from '../workspace.js';
 import { toolByName } from './registry.js';
 import { requestApproval } from '../permissions.js';
-import { formatRunOutcome } from '../exec.js';
+import { formatRunOutcome, resolveShellInvocation } from '../exec.js';
+import { getGlobalShellKind } from '../harness-state.js';
 import { auditToolCall } from '../audit.js';
 import { isDangerousShellCommand } from './dangerousCommands.js';
 
@@ -347,6 +348,12 @@ export async function shellRunTool(args: Record<string, unknown>, ctx: AgentTool
     return { ok: false, isError: true, text: `The user did not approve running "${rawCommand}".` };
   }
 
+  const shellKind = getGlobalShellKind();
+  const shellCheck = resolveShellInvocation(shellKind, rawCommand);
+  if (!shellCheck.ok) {
+    return { ok: false, isError: true, errorCode: 'shell_unavailable', text: shellCheck.error };
+  }
+
   const timeoutSec = num(args, 'timeoutSec');
   const sandboxOptions = {
     workspaceRoot: requireWorkspace(ctx).root,
@@ -363,6 +370,7 @@ export async function shellRunTool(args: Record<string, unknown>, ctx: AgentTool
     timeoutMs: timeoutSec ? timeoutSec * 1000 : undefined,
     signal: ctx.signal,
     sandbox: sandboxOptions,
+    shell: shellKind,
   });
   auditToolCall({
     session: ctx.sessionId ?? 'default',
@@ -416,6 +424,12 @@ export async function shellBackgroundTool(args: Record<string, unknown>, ctx: Ag
     };
   }
 
+  const shellKind = getGlobalShellKind();
+  const shellCheck = resolveShellInvocation(shellKind, rawCommand);
+  if (!shellCheck.ok) {
+    return { ok: false, isError: true, errorCode: 'shell_unavailable', text: shellCheck.error };
+  }
+
   const approved = await approveCommand('shell_background', rawCommand, resolved.absolute, false, ctx);
   if (!approved) {
     return {
@@ -431,6 +445,7 @@ export async function shellBackgroundTool(args: Record<string, unknown>, ctx: Ag
     cwd: resolved.absolute,
     cwdLabel: resolved.relative,
     sessionId: ctx.sessionId ?? 'default',
+    shell: shellKind,
   });
 
   auditToolCall({
@@ -438,7 +453,7 @@ export async function shellBackgroundTool(args: Record<string, unknown>, ctx: Ag
     tool: 'shell_background',
     ok: true,
     durationMs: 0,
-    args: `${rawCommand} · pid=${pid ?? 'unknown'}`,
+    args: `[shell:${shellKind}] ${rawCommand} · pid=${pid ?? 'unknown'}`,
   });
 
   return {
@@ -446,6 +461,7 @@ export async function shellBackgroundTool(args: Record<string, unknown>, ctx: Ag
     isError: false,
     text:
       `Background shell started: ${taskId}\n` +
+      `  shell: ${shellCheck.variant}\n` +
       `  command: ${rawCommand}\n` +
       `  cwd: ${resolved.relative}\n` +
       `  pid: ${pid ?? 'unknown'}\n\n` +

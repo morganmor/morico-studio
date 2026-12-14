@@ -1,8 +1,10 @@
 
 
-export type ProviderKind = 'openai' | 'gemini' | 'anthropic' | 'mistral' | '9router';
+export type ProviderKind = 'openai' | 'gemini' | 'anthropic' | 'mistral' | '9router' | 'modelscope';
 
 export type GateAutoDecisionMode = 'off' | 'accept' | 'reject';
+
+export type { ShellConfigView, ShellKind, ShellOptionStatus } from '../shared/shellConfig.js';
 
 export type ProviderPresetId =
   | 'openai'

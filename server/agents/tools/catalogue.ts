@@ -2,10 +2,14 @@
 import type { AgentToolDef } from './shared.js';
 import { listAddonToolDefs } from '../../addons/registry.js';
 import { builtinAddonIds } from '../../addons/seed.js';
+import { getShellConfigView } from '../exec.js';
+import { getGlobalShellKind } from '../harness-state.js';
 import { registeredTools } from './registry.js';
 import './registered.js';
 
 export function listAgentToolDefs(): AgentToolDef[] {
+  const activeShellView = getShellConfigView(getGlobalShellKind());
+  const activeShellLabel = activeShellView.active.variant ?? activeShellView.active.label;
   const defs: AgentToolDef[] = [
     {
       wireName: 'agent__list',
@@ -482,7 +486,7 @@ export function listAgentToolDefs(): AgentToolDef[] {
     {
       wireName: 'agent__shell_run',
       description:
-        'Run a BLOCKING shell command (cmd/bash/powershell) and stay quiet until it exits — pipes, redirects and chaining allowed; self-destruction commands are blocked. Use agent__shell_background for dev servers or long builds.',
+        `Run a BLOCKING ${activeShellLabel} command and stay quiet until it exits — pipes, redirects and chaining allowed; self-destruction commands are blocked. Use agent__shell_background for dev servers or long builds.`,
       inputSchema: {
         type: 'object',
         properties: {
@@ -496,7 +500,7 @@ export function listAgentToolDefs(): AgentToolDef[] {
     {
       wireName: 'agent__shell_background',
       description:
-        'Fire a shell command into the BACKGROUND and return its task id immediately — keep working freely (other tools, edits, reads) while it runs; observe it anytime with agent__shell_wait. The USER stops it from the Processes panel.',
+        `Fire a ${activeShellLabel} command into the BACKGROUND and return its task id immediately — keep working freely (other tools, edits, reads) while it runs; observe it anytime with agent__shell_wait. The USER stops it from the Processes panel.`,
       inputSchema: {
         type: 'object',
         properties: {

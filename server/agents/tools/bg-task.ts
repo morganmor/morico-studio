@@ -1,5 +1,6 @@
 
 import type { ChildProcess } from 'node:child_process';
+import type { ShellKind } from '../../../shared/shellConfig.js';
 import type { AgentToolContext } from './shared.js';
 import { runShellCommand, spawnBackgroundShell, type RunOutcome } from '../exec.js';
 import type { SandboxOptions } from '../sandbox.js';
@@ -106,11 +107,12 @@ export function startTrackedTask(options: {
   cwd: string;
   cwdLabel: string;
   sessionId: string;
+  shell?: ShellKind;
   signal?: AbortSignal;
 }): TrackedTaskStart {
   pruneExited();
   const taskId = `task-${++taskCounter}`;
-  const child = spawnBackgroundShell(options.command, { cwd: options.cwd });
+  const child = spawnBackgroundShell(options.command, { cwd: options.cwd, shell: options.shell });
 
   const task: BgTask = {
     id: taskId,
@@ -223,6 +225,7 @@ export async function runTrackedCommand(
     timeoutMs?: number;
     signal?: AbortSignal;
     sandbox?: SandboxOptions;
+    shell?: ShellKind;
   },
 ): Promise<RunOutcome> {
   const tracker = trackRunProcess({
@@ -237,6 +240,7 @@ export async function runTrackedCommand(
       timeoutMs: options.timeoutMs,
       signal: options.signal,
       sandbox: options.sandbox,
+      shell: options.shell,
       onSpawn: (child) => tracker.attach(child),
     });
   } finally {

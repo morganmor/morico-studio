@@ -237,6 +237,8 @@ export const MESSAGE_CATALOG = {
   'settings.retentionSaveFailed': { text: 'Could not save the retention setting.', tone: 'error', surface: 'notice' },
   'settings.muteOutputFailed': { text: 'Could not update Mute Output.', tone: 'error', surface: 'notice' },
   'settings.gateAutoDecisionFailed': { text: 'Could not update Gate Auto-Decision.', tone: 'error', surface: 'notice' },
+  'settings.shellSaved': { text: 'Default shell set to {label}.', tone: 'success', surface: 'notice' },
+  'settings.shellSaveFailed': { text: 'Could not update the default shell.', tone: 'error', surface: 'notice' },
   'settings.classifierSaved': { text: 'Classifier settings saved.', tone: 'success', surface: 'notice' },
   'settings.classifierSaveFailed': { text: 'Could not update Classifier settings.', tone: 'error', surface: 'notice' },
 

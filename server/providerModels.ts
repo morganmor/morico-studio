@@ -426,7 +426,7 @@ export function hintsFromListing(
 }
 
 
-export type ProbeKind = 'openai' | 'gemini' | 'anthropic' | 'mistral' | '9router';
+export type ProbeKind = 'openai' | 'gemini' | 'anthropic' | 'mistral' | '9router' | 'modelscope';
 
 export interface ProbeTarget {
   baseUrl: string;
@@ -457,7 +457,13 @@ function trimBase(baseUrl: string): string {
 
 
 export async function probeProviderModels(target: ProbeTarget): Promise<ProbeResult> {
-  const base = trimBase(target.baseUrl);
+  let base = trimBase(target.baseUrl);
+  if (
+    (target.kind === 'modelscope' || /api-inference\.modelscope\.(ai|cn)$/i.test(base)) &&
+    !/\/v1$/i.test(base)
+  ) {
+    base = `${base}/v1`;
+  }
 
   if (target.kind === 'gemini') {
     const { ok, status, payload } = await fetchJson(
