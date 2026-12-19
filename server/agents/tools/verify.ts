@@ -8,6 +8,8 @@ import { defineTool } from './registry.js';
 import { touchedFiles } from '../diagnostics-ledger.js';
 import { RULES_HINT } from './review-rules.js';
 import { approveCommand } from './shell.js';
+import { getGlobalShellKind } from '../harness-state.js';
+import { evaluateSessionShellPolicy } from './shellPolicy.js';
 
 interface StepResult {
   step: string;
@@ -60,8 +62,17 @@ async function verifyTool(args: Record<string, unknown>, ctx: AgentToolContext):
 
   if (level === 'full') {
     const termMode = ctx.terminalMode ?? 'auto';
+    const verifyShellPolicy = evaluateSessionShellPolicy({
+      sessionId: ctx.sessionId,
+      commandLine: 'pnpm typecheck',
+      workspaceRoot: root,
+      cwdAbsolute: root,
+      shellKind: getGlobalShellKind(),
+    });
     if (termMode === 'off') {
       steps.push({ step: 'typecheck(full)', ok: false, summary: 'skipped (terminal execution is OFF)' });
+    } else if (verifyShellPolicy.hardBlocked) {
+      steps.push({ step: 'typecheck(full)', ok: false, summary: verifyShellPolicy.refusalText });
     } else if (!(await approveCommand('verify', 'pnpm typecheck', root, false, ctx))) {
       steps.push({ step: 'typecheck(full)', ok: false, summary: 'skipped (user did not approve pnpm typecheck)' });
     } else {

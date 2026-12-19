@@ -360,7 +360,8 @@ export interface HarnessConfigEventMeta {
     | 'read_only'
     | 'mute_output'
     | 'workflow'
-    | 'classifier';
+    | 'classifier'
+    | 'shell_list';
   title: string;
   summary?: string;
   seizedTools?: string[];
@@ -514,6 +515,8 @@ import type {
   AutoDecisionBucketEntry,
   AutoDecisionBucketItem,
   AutoDecisionBucketMap,
+  AutoDecisionBucketSummary,
+  AutoDecisionMode,
   AutoDecisionPanelId,
 } from '../shared/autoDecisionBucket';
 
@@ -528,18 +531,42 @@ import type {
   ShellOptionStatus,
 } from '../shared/shellConfig';
 
+import type {
+  SessionShellListConfig,
+  ShellListDangerWarning,
+  ShellListEntry,
+} from '../shared/shellList';
+
+import type {
+  AutoContinueConfig,
+  AutoContinuePendingState,
+  AutoContinueTrigger,
+  AutoContinueTriggerKind,
+  StreamErrorCode,
+} from '../shared/autoContinueConfig';
+
 export type {
+  AutoContinueConfig,
+  AutoContinuePendingState,
+  AutoContinueTrigger,
+  AutoContinueTriggerKind,
   AutoDecisionBucketCategory,
   AutoDecisionBucketEntry,
   AutoDecisionBucketItem,
   AutoDecisionBucketMap,
+  AutoDecisionBucketSummary,
+  AutoDecisionMode,
   AutoDecisionPanelId,
   ClassifierConfig,
   ClassifierWordEntry,
   CodeLineStats,
+  SessionShellListConfig,
   ShellConfigView,
   ShellKind,
+  ShellListDangerWarning,
+  ShellListEntry,
   ShellOptionStatus,
+  StreamErrorCode,
   TodoContract,
   TodoContractChecks,
   TodoContractItemEvaluation,
@@ -622,6 +649,8 @@ export interface ForceShellReviewPayload {
   timeoutMs?: number;
   workspaceRoot?: string;
   isDangerous?: boolean;
+  dangerReason?: string;
+  dangerCategory?: string;
   forcedTodos: Array<{ todoId: string; todoText: string; expectedFile: string }>;
 }
 
@@ -682,7 +711,7 @@ export interface ReviewUserHistoryEntry {
   reason?: string;
 }
 
-export type RightPanelMode = 'config' | 'tree' | 'addons' | 'diff' | 'review' | 'tools';
+export type RightPanelMode = 'config' | 'tree' | 'addons' | 'diff' | 'review' | 'tools' | 'shell';
 
 export interface ToolsBucketEntry {
   wireName: string;
@@ -698,7 +727,7 @@ export interface StreamEvent {
     | 'operator_gate_request' | 'operator_gate_result'
     | 'ask_user_request' | 'ask_user_result'
     | 'review_user_request' | 'review_user_result'
-    | 'harness_injection' | 'goals_state' | 'todos_state' | 'tools_bucket_state' | 'steer' | 'context_tools'
+    | 'harness_injection' | 'goals_state' | 'todos_state' | 'tools_bucket_state' | 'shell_list_state' | 'steer' | 'context_tools'
     | 'context_telemetry' | 'context_live' | 'context_compaction_request'
     | 'harness_event' | 'probation_state' | 'enforcement_state'
     | 'tree_update';
@@ -706,6 +735,7 @@ export interface StreamEvent {
   disabledTools?: string[];
   seizedTools?: string[];
   restoredTools?: string[];
+  shellList?: SessionShellListConfig;
   probation?: LiveProbationState;
   enforcement?: LiveEnforcementState;
   configMeta?: HarnessConfigEventMeta;
@@ -744,6 +774,8 @@ export interface StreamEvent {
   delta?: string;
   message?: string;
   detail?: string;
+  httpStatus?: number;
+  code?: StreamErrorCode;
   model?: string;
   providerId?: string;
   finishReason?: string;
@@ -1301,7 +1333,16 @@ export type FontFamily = 'inter' | 'mono' | 'system';
 
 export type ThemeMode = 'dark' | 'light' | 'mocha' | 'system';
 
-export type Accent = 'ember' | 'sakura' | 'matcha' | 'ocean' | 'violet';
+export type PresetAccent = 'ember' | 'sakura' | 'matcha' | 'ocean' | 'violet' | 'amber' | 'crimson';
+
+export type Accent = PresetAccent | 'custom';
+
+export interface CustomAccentColor {
+  r: number;
+  g: number;
+  b: number;
+  source?: 'rgb' | 'wallpaper';
+}
 
 export type Density = 'comfy' | 'compact';
 

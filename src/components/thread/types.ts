@@ -20,6 +20,7 @@ export const FINISH_NOTES: Record<string, string> = {
   user_stop: MESSAGE_CATALOG['finish.userStop'].text,
   probation_terminated:
     'Generation was immediately terminated by the Harness (Probation Tier 5 — Terminated).',
+  harness_stream_intercept: MESSAGE_CATALOG['finish.harnessIntercept'].text,
 };
 
 export const WINDOW_INITIAL = 40;

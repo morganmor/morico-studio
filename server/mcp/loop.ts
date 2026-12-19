@@ -886,6 +886,7 @@ async function dispatchCall(
         onEvent?.({ type: 'permission_result', id, granted: decision.granted, reason: decision.reason });
       },
       sessionId,
+      toolCallId: call.id,
       onGoalsChanged: (changedSession) => {
         onEvent?.({ type: 'goals_state', sessionId: changedSession, goals: listGoals(changedSession) });
       },

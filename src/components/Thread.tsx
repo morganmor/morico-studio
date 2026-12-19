@@ -45,7 +45,7 @@ export const Thread = memo(function Thread({
   onDeleteTurn,
   onNavigationReady,
 }: ThreadProps) {
-  const { continueChat, resumeCrashedRun } = useChatController();
+  const { continueChat, cancelAutoContinue, resumeCrashedRun } = useChatController();
 
   const [fullscreenVisual, setFullscreenVisual] = useState<VisualSpec | null>(null);
 
@@ -54,6 +54,12 @@ export const Thread = memo(function Thread({
     Boolean(state.activeId && state.compactingId === state.activeId),
   );
   const crashedRun = useStore((state) => (activeId ? state.crashedRuns[activeId] : undefined));
+  const autoContinuePending = useStore((state) =>
+    activeId ? state.autoContinuePending[activeId] : undefined,
+  );
+  const handleCancelAutoContinue = useCallback(() => {
+    if (activeId) cancelAutoContinue(activeId);
+  }, [activeId, cancelAutoContinue]);
   const pendingSteers = useStore((state) =>
     activeId ? state.pendingSteers[activeId] : undefined,
   );
@@ -125,6 +131,13 @@ export const Thread = memo(function Thread({
         { syncNow: true },
       );
     }
+  }, []);
+
+  const deleteToolCall = useCallback((turnId: string, segmentId: string, toolCallId?: string) => {
+    const state = useStore.getState();
+    const conversation = state.activeConversation();
+    if (!conversation) return;
+    void state.deleteToolCall(conversation.id, turnId, segmentId, toolCallId);
   }, []);
 
   const deferredTurns = turns;
@@ -597,8 +610,11 @@ export const Thread = memo(function Thread({
                 onDeleteTurn={onDeleteTurn}
                 onClearOutput={clearOutput}
                 onClearReasoning={clearReasoning}
+                onDeleteToolCall={deleteToolCall}
                 onEditAssistantSegments={editAssistantSegments}
                 onContinue={continueChat}
+                autoContinuePending={fullIndex === effectiveLastIndex ? autoContinuePending : undefined}
+                onCancelAutoContinue={handleCancelAutoContinue}
                 onFullscreenVisual={setFullscreenVisual}
                 foldedHarnessEvents={foldedEventsByTurnId.get(turn.id)}
                 showWorkspacePeers={hasWorkspacePeers && turn.id === peerHostTurnId}

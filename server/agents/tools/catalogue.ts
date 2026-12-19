@@ -30,23 +30,37 @@ export function listAgentToolDefs(): AgentToolDef[] {
     },
     {
       wireName: 'agent__grep',
-      description: 'Regex content search ("path:line: text"; pattern or patterns[] in one walk). NO scope quotas: max_matches is honoured as given (default 500, max 10000) and matched files are never capped to 10/20 unless you pass max_files explicitly. context: 0-10 or whole_lines: true returns whole-line windows WITH edit read receipts (edit directly without read_file); every file whose lines are returned gets its read receipt — not only the first 10. Scope with subpath/subpaths and glob/globs (anchor broad keywords with \\b); directory walk covers up to 25000 files. Supports case_sensitive, sort "path"|"density" ("density" is not paginable), continue_from "g:file:line".',
+      description: 'Full computer-grade regex/literal grep across files of ANY size — NO 1 MB skip, NO 240-char line truncation, NO character budget. Unified targeting via target / targets: inside a file, inside a folder, cross-file, or cross-folder (omit for workspace root). Default displays up to 1,000 actual matches (never bare numbers alone) along with the exact total count and continue_from cursor; set max_matches freely to any positive number (no upper ceiling, no char limit) or 0 for unlimited. Supports pattern/patterns[], fixed_strings (-F), word (-w), line_regexp (-x), invert_match (-v), only_matching (-o), case_sensitive, glob/globs, exclude_glob/exclude_globs, include_ignored (-uu), max_depth, context (-C) / before_context (-B) / after_context (-A), whole_lines, expand_function, enclosing (default true), sort ("path"|"density"), mode ("matches"|"count"|"files"|"files_without_match"), max_files, and continue_from "g:file:line".',
       inputSchema: {
         type: 'object',
         properties: {
-          pattern: { type: 'string', description: 'Regex to search for.' },
-          patterns: { type: 'array', items: { type: 'string' }, description: 'Multiple patterns in one walk (overrides pattern).' },
-          glob: { type: 'string', description: 'Filename glob.' },
-          globs: { type: 'array', items: { type: 'string' }, description: 'Multiple globs (OR).' },
-          subpath: { type: 'string', description: 'File/dir scope (alias "path").' },
-          subpaths: { type: 'array', items: { type: 'string' }, description: 'Multiple scopes, merged.' },
-          caseSensitive: { type: 'boolean', description: 'Default false.' },
-          maxMatches: { type: 'number', description: 'Match cap, honoured as given (default 500, max 10000) — no scope-based budget shrinks it. Alias: max_results.' },
-          maxFiles: { type: 'number', description: 'Optional cap on matched files. Omitted = no file cap at all.' },
-          context: { type: 'number', description: 'Context lines 0-10 (receipt mode).' },
-          wholeLines: { type: 'boolean', description: 'Whole match lines (receipt mode).' },
-          sort: { type: 'string', enum: ['path', 'density'], description: '"path" (default) or "density".' },
-          continueFrom: { type: 'string', description: 'Pagination token g:file:line.' },
+          target: { type: 'string', description: 'Search target: a single file (inside file) or a single folder (inside folder). Omit to search workspace root. Legacy aliases subpath/path accepted.' },
+          targets: { type: 'array', items: { type: 'string' }, description: 'Multiple search targets: cross-file (multiple files), cross-folder (multiple folders), or mixed files & folders.' },
+          pattern: { type: 'string', description: 'Regex or literal string to search for.' },
+          patterns: { type: 'array', items: { type: 'string' }, description: 'Multiple patterns in one pass (overrides pattern).' },
+          glob: { type: 'string', description: 'Filename glob filter for folders (e.g. "**/*.{ts,rs}").' },
+          globs: { type: 'array', items: { type: 'string' }, description: 'Multiple filename globs (OR).' },
+          excludeGlob: { type: 'string', description: 'Filename glob to exclude.' },
+          excludeGlobs: { type: 'array', items: { type: 'string' }, description: 'Multiple exclude globs (OR).' },
+          caseSensitive: { type: 'boolean', description: 'Case-sensitive search (default false).' },
+          fixedStrings: { type: 'boolean', description: 'Treat pattern(s) as literal strings instead of regex (grep -F).' },
+          word: { type: 'boolean', description: 'Match whole words/identifiers only (grep -w).' },
+          lineRegexp: { type: 'boolean', description: 'Match only when the entire line matches pattern (grep -x).' },
+          invertMatch: { type: 'boolean', description: 'Return lines NOT matching pattern(s) (grep -v).' },
+          onlyMatching: { type: 'boolean', description: 'Print only the matched substring(s) per line (grep -o).' },
+          mode: { type: 'string', enum: ['matches', 'count', 'files', 'files_without_match'], description: '"matches" (default, prints up to max_matches / default 1,000 hits + exact total), "count" (exact per-file counts PLUS matched lines up to max_matches, never bare numbers), "files" (grep -l), or "files_without_match" (grep -L).' },
+          maxMatches: { type: 'number', description: 'Maximum matches to display (default 1000). Set freely to any positive integer with no upper cap and no char limit, or 0 for unlimited.' },
+          maxFiles: { type: 'number', description: 'Optional cap on matched files. Omitted = unlimited.' },
+          maxDepth: { type: 'number', description: 'Optional max folder recursion depth. Omitted = unlimited.' },
+          context: { type: 'number', description: 'Symmetric context lines around each match (grep -C, receipt mode, unlimited).' },
+          beforeContext: { type: 'number', description: 'Lines before each match (grep -B, receipt mode).' },
+          afterContext: { type: 'number', description: 'Lines after each match (grep -A, receipt mode).' },
+          wholeLines: { type: 'boolean', description: 'Render whole numbered match lines (receipt mode).' },
+          expandFunction: { type: 'boolean', description: 'Expand each hit to its full enclosing function/block (receipt mode).' },
+          enclosing: { type: 'boolean', description: 'Annotate matches with enclosing function/class/impl name (default true).' },
+          includeIgnored: { type: 'boolean', description: 'Search normally skipped build/dependency dirs (dist, build, node_modules, Rust target/, etc.).' },
+          sort: { type: 'string', enum: ['path', 'density'], description: '"path" (default) or "density" (most matches first).' },
+          continueFrom: { type: 'string', description: 'Pagination cursor "g:file:line" from previous footer.' },
         },
       },
     },
@@ -346,16 +360,6 @@ export function listAgentToolDefs(): AgentToolDef[] {
       inputSchema: { type: 'object', properties: {} },
     },
     {
-      wireName: 'agent__todo_delete',
-      description:
-        'Optional: cancel a standalone todo you created by mistake. NEVER needed for cleanup — completed todos are purged automatically when the turn ends. Calling it on an unknown or already-purged id is a safe no-op.',
-      inputSchema: {
-        type: 'object',
-        properties: { todoId: { type: 'string', description: 'Todo id.' } },
-        required: ['todoId'],
-      },
-    },
-    {
       wireName: 'agent__todo_scope_add',
       description:
         "ONLY for a todo the user has Force-locked: request extra scope files that the todo needs, so its force-lock write allowance covers those files too. Pass ANY number of files in one call via \"files\" (array, uncapped) or a single \"file\" — one Accept/Decline popup covers the whole batch. Added scope files must also be delivered to the todo via agent__todo_delivery before completing the todo. Cannot remove scope, change the locked file, or edit the todo. Pass a short reason describing why the todo needs them.",
@@ -486,7 +490,7 @@ export function listAgentToolDefs(): AgentToolDef[] {
     {
       wireName: 'agent__shell_run',
       description:
-        `Run a BLOCKING ${activeShellLabel} command and stay quiet until it exits — pipes, redirects and chaining allowed; self-destruction commands are blocked. Use agent__shell_background for dev servers or long builds.`,
+        `Run a BLOCKING ${activeShellLabel} command and stay quiet until it exits — pipes, redirects and chaining allowed; self-destruction commands are blocked. Output over 48,000 chars is truncated inline while the full raw stdout + stderr is automatically saved to a .log file in the session workspace root. Use agent__shell_background for dev servers or long builds.`,
       inputSchema: {
         type: 'object',
         properties: {
@@ -500,7 +504,7 @@ export function listAgentToolDefs(): AgentToolDef[] {
     {
       wireName: 'agent__shell_background',
       description:
-        `Fire a ${activeShellLabel} command into the BACKGROUND and return its task id immediately — keep working freely (other tools, edits, reads) while it runs; observe it anytime with agent__shell_wait. The USER stops it from the Processes panel.`,
+        `Fire a ${activeShellLabel} command into the BACKGROUND and return its task id immediately — keep working freely (other tools, edits, reads) while it runs; observe it anytime with agent__shell_wait. Output over 48,000 chars automatically streams full raw stdout + stderr to a .log file in the session workspace root. The USER stops it from the Processes panel.`,
       inputSchema: {
         type: 'object',
         properties: {
@@ -513,7 +517,7 @@ export function listAgentToolDefs(): AgentToolDef[] {
     {
       wireName: 'agent__shell_wait',
       description:
-        'Wait for a background shell (by task_id, default = your latest running shell) to exit or until timeout_ms, then return its status and output buffer. Read-only — it never kills anything.',
+        'Wait for a background shell (by task_id, default = your latest running shell) to exit or until timeout_ms, then return its status and output buffer (with the workspace .log file path appended when output exceeds 48,000 chars). Read-only — it never kills anything.',
       inputSchema: {
         type: 'object',
         properties: {

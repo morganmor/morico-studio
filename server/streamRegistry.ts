@@ -319,7 +319,7 @@ export function emitConversationHarnessEvent(
       kind === 'enforcement' ||
       kind === 'mute_output' ||
       kind === 'read_only';
-    if (!handledByDedicatedMonitor && kind !== 'system_prompt' && kind !== 'tools_bucket' && kind !== 'workflow') {
+    if (!handledByDedicatedMonitor && kind !== 'system_prompt' && kind !== 'tools_bucket' && kind !== 'shell_list' && kind !== 'workflow') {
       enqueueSessionLiveNotice(conversationId, {
         id: `live-ev-${event.id}`,
         title: `Context injection · ${event.configMeta?.title ?? event.addonId}`,

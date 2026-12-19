@@ -1,7 +1,9 @@
 import type {
   Accent,
+  AutoContinueConfig,
   ChatSettings,
   Conversation,
+  CustomAccentColor,
   Density,
   FontFamily,
   GateAutoDecisionMode,
@@ -14,6 +16,11 @@ import type {
   ViewId,
   WallpaperSettings,
 } from '../types';
+import { isAccent, normalizeCustomAccent } from './accentColor';
+import {
+  defaultAutoContinueConfig,
+  normalizeAutoContinueConfig,
+} from '../../shared/autoContinueConfig';
 
 
 export interface SidebarSections {
@@ -48,6 +55,7 @@ const DEVICE_KEYS = {
   theme: 'theme',
   
   accent: 'accent',
+  customAccent: 'customAccent',
   density: 'density',
   ambient: 'ambient',
   wallpaper: 'wallpaper',
@@ -89,6 +97,7 @@ const DEVICE_KEYS = {
   pendingSettings: 'pendingSettings',
   gateAutoDecision: 'gateAutoDecision',
   shellKind: 'shellKind',
+  autoContinue: 'autoContinue',
 } as const;
 
 
@@ -422,11 +431,14 @@ export const storage = {
   
   loadAccent: (): Accent => {
     const value = read<string>(DEVICE_KEYS.accent, 'ember');
-    return value === 'sakura' || value === 'matcha' || value === 'ocean' || value === 'violet'
-      ? value
-      : 'ember';
+    return isAccent(value) ? value : 'ember';
   },
   saveAccent: (accent: Accent): void => write(DEVICE_KEYS.accent, accent),
+
+  loadCustomAccent: (): CustomAccentColor =>
+    normalizeCustomAccent(read<unknown>(DEVICE_KEYS.customAccent, null)),
+  saveCustomAccent: (color: CustomAccentColor): void =>
+    write(DEVICE_KEYS.customAccent, normalizeCustomAccent(color)),
 
   
   loadDensity: (): Density =>
@@ -464,6 +476,11 @@ export const storage = {
     return value === 'bash' || value === 'powershell' ? value : 'powershell';
   },
   saveShellKind: (shell: ShellKind): void => writeImmediate(DEVICE_KEYS.shellKind, shell),
+
+  loadAutoContinueConfig: (): AutoContinueConfig =>
+    normalizeAutoContinueConfig(read<unknown>(DEVICE_KEYS.autoContinue, undefined), defaultAutoContinueConfig()),
+  saveAutoContinueConfig: (config: AutoContinueConfig): void =>
+    writeImmediate(DEVICE_KEYS.autoContinue, normalizeAutoContinueConfig(config)),
 
   loadSidebarCollapsed: (): boolean => read<boolean>(DEVICE_KEYS.sidebar, false),
   saveSidebarCollapsed: (collapsed: boolean): void => write(DEVICE_KEYS.sidebar, collapsed),

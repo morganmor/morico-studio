@@ -20,7 +20,7 @@ import { agentRouter } from './agents/routes.js';
 import { killTrackedProcessesSync, stopAllTrackedProcesses } from './agents/tools/bg-task.js';
 import { attachBrowserPanelWs } from './agents/browser/ws.js';
 import { beginStream, endStream } from './agents/reload.js';
-import { syncSessionContext } from './agents/read-policy.js';
+import { revokeToolCallReceipts, syncSessionContext, type LegacyToolSegmentLike } from './agents/read-policy.js';
 import { goalsRouter } from './goals/routes.js';
 import { todosRouter } from './todos/routes.js';
 import { purgeCompletedTodos } from './todos/store.js';
@@ -42,9 +42,9 @@ import { subscribeTree } from './agents/treeIndex.js';
 import {
   buildHarnessInjections,
   classifierAuthorityInjection,
-  compactionRuntimeInjection,
   modelSpecificationInjection,
   readOnlyModeInjection,
+  shellListInjection,
   muteOutputInjection,
   ladderReminderInjection,
   operatorDirectiveInjection,
@@ -57,10 +57,10 @@ import {
 import {
   buildCompactionSystemInjection,
   COMPACTION_INJECTION_ID,
-  getActiveCheckpointNumber,
   stripCompactionInjections,
 } from '../shared/compactionChain.js';
 import type { PlanCompaction } from '../shared/contextPlan.js';
+import { classifyUpstreamErrorCode } from '../shared/autoContinueConfig.js';
 import {
   buildEnforcementConfigEvent,
   buildProbationConfigEvent,
@@ -125,6 +125,7 @@ import {
   applyConversationMetaPatches,
   applyTurnPatches,
   consumeConversationPersistenceErrors,
+  deleteConversationToolCall,
   emptyTrash,
   flushConversationWrites,
   getStoredConversation,
@@ -982,10 +983,14 @@ app.post(
     let lastFinishReason: string | undefined;
     const send: StreamHandler = (event: StreamEvent) => {
       if (event.type === 'done' && event.finishReason) lastFinishReason = event.finishReason;
-      publishFrame(streamId, `data: ${JSON.stringify(event)}\n\n`);
-      turnMirror?.apply(event);
+      const outgoing: StreamEvent =
+        event.type === 'error' && !event.code
+          ? { ...event, code: classifyUpstreamErrorCode(event.httpStatus, event.message, event.detail) }
+          : event;
+      publishFrame(streamId, `data: ${JSON.stringify(outgoing)}\n\n`);
+      turnMirror?.apply(outgoing);
       if (registrySessionId) {
-        const activity = updateSessionActivityFromEvent(registrySessionId, event);
+        const activity = updateSessionActivityFromEvent(registrySessionId, outgoing);
         if (activity.changed && activity.peer) {
           scheduleWorkspacePeerBroadcast(activity.peer, activity.immediate);
         }
@@ -1053,6 +1058,7 @@ app.post(
       ? body.harness.persisted.filter(
           (entry): entry is { id: string; title: string; content: string } =>
             typeof entry?.id === 'string' &&
+            entry.id !== 'compaction-runtime' &&
             typeof entry?.title === 'string' &&
             typeof entry?.content === 'string',
         )
@@ -1062,7 +1068,6 @@ app.post(
       (storedConversation && typeof storedConversation.compaction === 'object' && storedConversation.compaction !== null
         ? (storedConversation.compaction as PlanCompaction)
         : undefined);
-    const activeCheckpointNumber = getActiveCheckpointNumber(activeCompaction);
     let harnessInjections: Awaited<ReturnType<typeof buildHarnessInjections>> = persisted;
     if (body.harness?.refresh) {
       const fresh = await buildHarnessInjections(
@@ -1081,7 +1086,7 @@ app.post(
           ? body.operatorDirective
           : undefined,
         capability,
-        { activeCheckpointNumber, providerId: body.providerId },
+        { providerId: body.providerId },
       );
       for (const injection of fresh) {
         send({
@@ -1152,26 +1157,6 @@ app.post(
           send({ type: 'harness_injection', id: stub.id, title: stub.title, content: stub.content });
           harnessInjections = harnessInjections.map((entry) => (entry.id === 'agent-tools' ? stub : entry));
         }
-        const freshCompactionRuntime = compactionRuntimeInjection(
-          settings,
-          harnessSessionId,
-          capability,
-          activeCheckpointNumber,
-        );
-        const oldCompactionRuntime = harnessInjections.find((entry) => entry.id === 'compaction-runtime');
-        if (!oldCompactionRuntime || oldCompactionRuntime.content !== freshCompactionRuntime.content) {
-          send({
-            type: 'harness_injection',
-            id: freshCompactionRuntime.id,
-            title: freshCompactionRuntime.title,
-            content: freshCompactionRuntime.content,
-          });
-          harnessInjections = oldCompactionRuntime
-            ? harnessInjections.map((entry) =>
-                entry.id === 'compaction-runtime' ? freshCompactionRuntime : entry,
-              )
-            : [...harnessInjections, freshCompactionRuntime];
-        }
         if (isSessionReadOnly(harnessSessionId)) {
           const freshReadOnly = readOnlyModeInjection();
           const oldReadOnly = harnessInjections.find((entry) => entry.id === 'read-only-mode');
@@ -1189,6 +1174,24 @@ app.post(
           ];
         } else {
           harnessInjections = harnessInjections.filter((entry) => entry.id !== 'read-only-mode');
+        }
+        const freshShellList = shellListInjection(harnessSessionId);
+        const oldShellList = harnessInjections.find((entry) => entry.id === 'shell-list');
+        if (freshShellList) {
+          if (!oldShellList || oldShellList.content !== freshShellList.content) {
+            send({
+              type: 'harness_injection',
+              id: freshShellList.id,
+              title: freshShellList.title,
+              content: freshShellList.content,
+            });
+          }
+          harnessInjections = [
+            ...harnessInjections.filter((entry) => entry.id !== 'shell-list'),
+            freshShellList,
+          ];
+        } else if (oldShellList) {
+          harnessInjections = harnessInjections.filter((entry) => entry.id !== 'shell-list');
         }
         if (!isCompactionRequest && (isSessionMuteOutput(harnessSessionId) || settings.muteOutput === true)) {
           const freshMute = muteOutputInjection();
@@ -1415,18 +1418,33 @@ app.post(
       if (controller.signal.aborted) {
       } else if (error instanceof UpstreamError) {
         failed = true;
-        const isConcurrency =
+        const errorCode = classifyUpstreamErrorCode(error.status, error.message, error.detail);
+        const isRateOrConcurrency =
+          errorCode === 'provider_concurrency_limit' ||
+          errorCode === 'provider_rate_limit' ||
           error.status === 429 ||
           /concurrency|rate.?limit|too many (request|session)s?/i.test(error.message);
-        if (isConcurrency) {
+        if (isRateOrConcurrency) {
           const providerText = error.message;
+          const label =
+            errorCode === 'provider_concurrency_limit'
+              ? `${credentials.label} reported a concurrency limit.`
+              : `${credentials.label} reported a rate limit.`;
           send({
             type: 'error',
-            message: `${credentials.label} reported a concurrency limit.\nProvider: ${providerText}`,
+            message: `${label}\nProvider: ${providerText}`,
             detail: error.detail ?? providerText,
+            httpStatus: error.status,
+            code: errorCode,
           });
         } else {
-          send({ type: 'error', message: error.message, detail: error.detail });
+          send({
+            type: 'error',
+            message: error.message,
+            detail: error.detail,
+            httpStatus: error.status,
+            code: errorCode,
+          });
         }
       } else if (isLivenessTimeout(error, 'STREAM_IDLE')) {
         failed = true;
@@ -1435,6 +1453,7 @@ app.post(
           message:
             `Stream stalled — no data received from the provider for ${STREAM_IDLE_MS / 1000}s. ` +
             'This is a transient provider issue (bursty token generation); the run can be continued.',
+          code: 'external_error',
         });
       } else if (isAbortLike(error)) {
         failed = true;
@@ -1443,12 +1462,15 @@ app.post(
           message:
             'Stream connection was interrupted by the provider or network. ' +
             'This is a transient issue; the run can be continued.',
+          code: 'external_error',
         });
       } else {
         failed = true;
+        const message = error instanceof Error ? error.message : 'Unexpected provider error.';
         send({
           type: 'error',
-          message: error instanceof Error ? error.message : 'Unexpected provider error.',
+          message,
+          code: classifyUpstreamErrorCode(undefined, message),
         });
       }
     } finally {
@@ -2888,6 +2910,101 @@ app.post(
       ok: true,
       trimmed: result.trimmed,
       conversation: latest,
+      summary: summarizeConversation(latest),
+      liveContext,
+    });
+  }),
+);
+
+app.post(
+  '/api/conversations/:id/delete-tool-call',
+  asyncRoute(async (req, res) => {
+    const conversationId = String(req.params.id ?? '').trim();
+    if (!conversationId) {
+      res.status(400).json({ error: 'conversation id is required.' });
+      return;
+    }
+    const body = (req.body ?? {}) as {
+      turnId?: unknown;
+      segmentId?: unknown;
+      toolCallId?: unknown;
+      fallbackMeta?: unknown;
+      initialConversation?: unknown;
+    };
+    const turnId = typeof body.turnId === 'string' ? body.turnId.trim() : '';
+    const segmentId = typeof body.segmentId === 'string' && body.segmentId.trim() ? body.segmentId.trim() : undefined;
+    const toolCallId = typeof body.toolCallId === 'string' && body.toolCallId.trim() ? body.toolCallId.trim() : undefined;
+    if (!turnId || (!segmentId && !toolCallId)) {
+      res.status(400).json({ error: 'turnId and either segmentId or toolCallId are required.' });
+      return;
+    }
+    const initialConversation =
+      body.initialConversation &&
+      typeof body.initialConversation === 'object' &&
+      !Array.isArray(body.initialConversation)
+        ? ({ ...(body.initialConversation as Record<string, unknown>), id: conversationId } as StoredConversation)
+        : undefined;
+    const result = deleteConversationToolCall(
+      conversationId,
+      { turnId, segmentId, toolCallId },
+      { initialConversation },
+    );
+
+    const rawFallback =
+      body.fallbackMeta && typeof body.fallbackMeta === 'object' && !Array.isArray(body.fallbackMeta)
+        ? (body.fallbackMeta as Record<string, unknown>)
+        : null;
+    const fallbackSegment: LegacyToolSegmentLike | undefined =
+      rawFallback && typeof rawFallback.toolName === 'string'
+        ? {
+            ...(typeof rawFallback.toolCallId === 'string' ? { toolCallId: rawFallback.toolCallId } : {}),
+            ...(typeof rawFallback.serverName === 'string' ? { serverName: rawFallback.serverName } : {}),
+            toolName: rawFallback.toolName,
+            ...(typeof rawFallback.args === 'string' ? { args: rawFallback.args } : {}),
+            ...(Array.isArray(rawFallback.receiptLines)
+              ? {
+                  receiptLines: rawFallback.receiptLines.filter(
+                    (line): line is string => typeof line === 'string',
+                  ),
+                }
+              : {}),
+          }
+        : undefined;
+
+    const effectiveToolCallId = toolCallId ?? result?.deletedSegment?.toolCallId ?? fallbackSegment?.toolCallId;
+    const receiptOutcome = revokeToolCallReceipts(conversationId, {
+      toolCallId: effectiveToolCallId,
+      segment: result?.deletedSegment ?? fallbackSegment,
+      remainingSegments: result?.remainingNonCompactedToolSegments ?? [],
+    });
+
+    if (!result) {
+      res.json({
+        ok: true,
+        deleted: false,
+        turnDeleted: false,
+        revokedPaths: receiptOutcome.revokedPaths,
+        updatedPaths: receiptOutcome.updatedPaths,
+        receiptMode: receiptOutcome.mode,
+      });
+      return;
+    }
+
+    const computed = await computeServerLiveContext(result.conversation);
+    const liveContext =
+      replaceStoredLiveContext(
+        conversationId,
+        computed as unknown as Record<string, unknown>,
+        true,
+      ) ?? computed;
+    const latest = getStoredConversation(conversationId) ?? result.conversation;
+    res.json({
+      ok: true,
+      deleted: result.deleted,
+      turnDeleted: result.turnDeleted,
+      revokedPaths: receiptOutcome.revokedPaths,
+      updatedPaths: receiptOutcome.updatedPaths,
+      receiptMode: receiptOutcome.mode,
       summary: summarizeConversation(latest),
       liveContext,
     });

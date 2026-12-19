@@ -5,6 +5,8 @@
   [data-accent=matcha]{--al:22 163 74;--ad:74 222 128}
   [data-accent=ocean]{--al:2 132 199;--ad:56 189 248}
   [data-accent=violet]{--al:124 58 237;--ad:167 139 250}
+  [data-accent=amber]{--al:217 119 6;--ad:251 191 36}
+  [data-accent=crimson]{--al:225 29 72;--ad:244 63 94}
 
   :root{--f-ui:"Inter",ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;--f-mono:"JetBrains Mono",ui-monospace,"Cascadia Code",Consolas,monospace;--f:var(--f-ui)}
   [data-font=system]{--f:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}

@@ -286,6 +286,8 @@ export const RSAT_CSS = `
 .rsat .sw[data-accent=matcha]{--ac:22 163 74}
 .rsat .sw[data-accent=ocean]{--ac:2 132 199}
 .rsat .sw[data-accent=violet]{--ac:124 58 237}
+.rsat .sw[data-accent=amber]{--ac:217 119 6}
+.rsat .sw[data-accent=crimson]{--ac:225 29 72}
 .rsat .seg-ctl{display:inline-flex;gap:4px}
 .rsat .seg-ctl button{height:30px;margin:2px;padding:0 12px;font:700 11px var(--f-px);color:var(--muted);background:rgb(var(--c-rsat-face));box-shadow:var(--o2),var(--up2)}
 .rsat .seg-ctl button[aria-pressed=true]{background:rgb(var(--c-accent));color:rgb(var(--c-accent-ink));box-shadow:var(--o2),var(--dn2)}

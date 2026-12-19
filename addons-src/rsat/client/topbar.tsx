@@ -3,7 +3,7 @@ import { useState } from 'react';
 import { getAppearance, navigate, setAccent as hostSetAccent, setTheme as hostSetTheme, toggleSidebar } from '@moriko/host';
 import { Ic } from './icon.tsx';
 
-const ACCENTS = ['ember', 'sakura', 'matcha', 'ocean', 'violet'] as const;
+const ACCENTS = ['ember', 'sakura', 'matcha', 'ocean', 'violet', 'amber', 'crimson'] as const;
 const THEMES = ['light', 'dark', 'mocha'] as const;
 
 

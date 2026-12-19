@@ -5,6 +5,11 @@ export type ProviderKind = 'openai' | 'gemini' | 'anthropic' | 'mistral' | '9rou
 export type GateAutoDecisionMode = 'off' | 'accept' | 'reject';
 
 export type { ShellConfigView, ShellKind, ShellOptionStatus } from '../shared/shellConfig.js';
+export type {
+  SessionShellListConfig,
+  ShellListDangerWarning,
+  ShellListEntry,
+} from '../shared/shellList.js';
 
 export type ProviderPresetId =
   | 'openai'
@@ -370,7 +375,8 @@ export interface HarnessConfigEventMetaDTO {
     | 'read_only'
     | 'mute_output'
     | 'workflow'
-    | 'classifier';
+    | 'classifier'
+    | 'shell_list';
   title: string;
   summary?: string;
   seizedTools?: string[];
@@ -528,7 +534,13 @@ export type StreamEvent =
         | { type: 'file'; file: { filename: string; file_data: string } }
       >;
     }
-  | { type: 'error'; message: string; detail?: string }
+  | {
+      type: 'error';
+      message: string;
+      detail?: string;
+      httpStatus?: number;
+      code?: import('../shared/autoContinueConfig.js').StreamErrorCode;
+    }
   | {
       
       type: 'goals_state';
@@ -564,6 +576,11 @@ export type StreamEvent =
       disabledTools: string[];
       seizedTools?: string[];
       restoredTools?: string[];
+    }
+  | {
+      type: 'shell_list_state';
+      sessionId: string;
+      shellList: import('../shared/shellList.js').SessionShellListConfig;
     }
   | {
       type: 'probation_state';

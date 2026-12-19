@@ -102,6 +102,8 @@ export const MESSAGE_CATALOG = {
   'todo.deleteFailed': { text: 'Could not delete the todo.', tone: 'error', surface: 'notice' },
   'toolsBucket.loadFailed': { text: 'Could not load Tools Bucket.', tone: 'error', surface: 'notice' },
   'toolsBucket.toggleFailed': { text: 'Could not update tool state.', tone: 'error', surface: 'notice' },
+  'shellList.loadFailed': { text: 'Could not load Shell List.', tone: 'error', surface: 'notice' },
+  'shellList.saveFailed': { text: 'Could not update Shell List.', tone: 'error', surface: 'notice' },
 
   'conversations.cleared': { text: 'All conversations cleared.', tone: 'success', surface: 'notice' },
   'conversations.restored': { text: 'Conversation restored.', tone: 'success', surface: 'notice' },
@@ -239,6 +241,8 @@ export const MESSAGE_CATALOG = {
   'settings.gateAutoDecisionFailed': { text: 'Could not update Gate Auto-Decision.', tone: 'error', surface: 'notice' },
   'settings.shellSaved': { text: 'Default shell set to {label}.', tone: 'success', surface: 'notice' },
   'settings.shellSaveFailed': { text: 'Could not update the default shell.', tone: 'error', surface: 'notice' },
+  'settings.autoContinueSaved': { text: 'Auto Continue settings saved.', tone: 'success', surface: 'notice' },
+  'settings.autoContinueSaveFailed': { text: 'Could not update Auto Continue settings.', tone: 'error', surface: 'notice' },
   'settings.classifierSaved': { text: 'Classifier settings saved.', tone: 'success', surface: 'notice' },
   'settings.classifierSaveFailed': { text: 'Could not update Classifier settings.', tone: 'error', surface: 'notice' },
 
@@ -549,17 +553,29 @@ export const MESSAGE_CATALOG = {
     tone: 'info',
     surface: 'notice',
   },
-  'provider.retryLadder': {
-    text: 'Provider error — retry {attempt}/{total} in {seconds}s (previous work is preserved).',
+  'autoContinue.scheduled': {
+    text: 'Auto Continue ({reason}) — retry {attempt}/{maxRetries} in {seconds}s.',
     tone: 'info',
     surface: 'notice',
     dedupe: false,
   },
-  'provider.retryGaveUp': {
-    text: 'The provider rejected this request twice — stopping retries. Try compacting the conversation or starting a new chat.',
+  'autoContinue.exhausted': {
+    text: 'Auto Continue stopped after {maxRetries} retries ({reason}). Press Continue to retry manually.',
     tone: 'warn',
     surface: 'notice',
     ttl: 7000,
+  },
+  'autoContinue.cancelled': {
+    text: 'Auto Continue cancelled.',
+    tone: 'info',
+    surface: 'notice',
+    ttl: 3000,
+  },
+
+  'finish.harnessIntercept': {
+    text: 'Run intercepted by the harness watchdog (shortcut rationalization detected).',
+    tone: 'warn',
+    surface: 'thread-card',
   },
 
   'finish.contextBudget': {

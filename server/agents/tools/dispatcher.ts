@@ -1,6 +1,7 @@
 
 import type { HarnessToolResult, AgentToolContext } from './shared.js';
 import { runPipeline, type PipelineCall } from '../pipeline.js';
+import { withToolCallReceiptContext } from '../read-policy.js';
 import { getAddonToolHandler } from '../../addons/registry.js';
 import {
   checkLiveEnforcementToolAccess,
@@ -23,7 +24,7 @@ import { writeTool } from './write.js';
 import { overwriteTool } from './overwrite.js';
 import { renameTool, moveTool, copyTool, deleteTool } from './transfer.js';
 import { goalCreateTool, goalUpdateTool, goalListTool } from './goals.js';
-import { todoCreateTool, todoUpdateTool, todoListTool, todoDeleteTool, todoScopeAddTool, todoDeliveryTool } from './todos.js';
+import { todoCreateTool, todoUpdateTool, todoListTool, todoScopeAddTool, todoDeliveryTool } from './todos.js';
 import { enterPlanModeTool, exitPlanModeTool, planStatusTool } from './plan.js';
 import { fetchTool, downloadTool } from './net.js';
 import { vaultListTool, vaultRestoreTool, vaultDiffTool } from './vault.js';
@@ -194,8 +195,6 @@ export async function callAgentTool(
         return await todoDeliveryTool(callArgs, callCtx);
       case 'todo_list':
         return await todoListTool(callArgs, callCtx);
-      case 'todo_delete':
-        return await todoDeleteTool(callArgs, callCtx);
       case 'enter_plan_mode':
         return await enterPlanModeTool(callArgs, callCtx);
       case 'exit_plan_mode':
@@ -408,7 +407,7 @@ export async function callAgentTool(
           text:
             `Unknown agent tool "${call.wireName}". Available: agent__list, agent__grep, agent__read_file, agent__read_full, agent__read_all, agent__edit_file, agent__write, agent__multi_edit, agent__edit_lines, agent__edit_between, agent__insert_at_line, ` +
             'agent__rename, agent__move, agent__copy, agent__delete, agent__goal_create, agent__goal_update, agent__goal_list, ' +
-            'agent__todo_create, agent__todo_update, agent__todo_scope_add, agent__todo_delivery, agent__todo_list, agent__todo_delete, ' +
+            'agent__todo_create, agent__todo_update, agent__todo_scope_add, agent__todo_delivery, agent__todo_list, ' +
             'agent__enter_plan_mode, agent__exit_plan_mode, agent__plan_status, ' +
             'agent__fetch, agent__download, agent__vault_list, agent__vault_restore, agent__shell_run, agent__shell_background, agent__shell_wait, ' +
             'agent__vision, agent__vision_status, ' +
@@ -435,7 +434,9 @@ export async function callAgentTool(
     }
   };
   try {
-    return await runPipeline(execute, { wireName, name, args, ctx });
+    return await withToolCallReceiptContext(ctx.toolCallId, () =>
+      runPipeline(execute, { wireName, name, args, ctx }),
+    );
   } catch (error) {
     // The pipeline converts errors to data; this only catches bugs in the
     return {

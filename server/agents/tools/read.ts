@@ -13,7 +13,8 @@ import {
 import { foldContent, FOLD_BLOCK_CAP, type FoldBlock } from '../fold.js';
 import {
   getReadEntry, getRenderedScope, hasCurrentRead, hasStructuralRead,
-  markRenderedScope, markStructuralRead, recordRead,
+  markRenderedScope, markStructuralRead, recordImageRead, recordRead,
+  withBatchedReadPersistence,
 } from '../read-policy.js';
 import { sha256 } from '../edit-diagnostics.js';
 import { fuzzyHint } from '../fuzzy.js';
@@ -376,6 +377,7 @@ export async function readFileTool(args: Record<string, unknown>, ctx: AgentTool
         };
       }
       noteImageRead(ctx.sessionId, absolute);
+      recordImageRead(ctx.sessionId, absolute);
       const sizeKb = (imageBuffer.length / 1024).toFixed(1);
       return {
         ok: true,
@@ -474,7 +476,7 @@ export async function readFileTool(args: Record<string, unknown>, ctx: AgentTool
     if (contentHash.startsWith(lastHash)) {
       const existing = getReadEntry(ctx.sessionId, absolute);
       const refreshed = existing
-        ? recordRead(ctx.sessionId, absolute, content, stats.mtimeMs, existing.fromLine, existing.toLine)
+        ? recordRead(ctx.sessionId, absolute, content, stats.mtimeMs, existing.fromLine, existing.toLine, { refreshOnly: true })
         : undefined;
       markScope();
       return {
@@ -627,29 +629,31 @@ export async function readFileTool(args: Record<string, unknown>, ctx: AgentTool
     let budgetLeft = READ_BUDGET_CHARS - header.length - 300;
     const recordedRanges: Array<{ from: number; to: number }> = [];
     let lastRev = 1;
-    for (const range of parsed) {
-      const label = `── lines ${range.from}–${range.to}`;
-      slices.push(label);
-      budgetLeft -= label.length + 1;
-      let actualRangeEnd = range.from - 1;
-      for (let n = range.from; n <= range.to; n += 1) {
-        const row = `${String(n).padStart(5)}| ${view[n - 1]}${showWhitespace ? whitespaceAnnotation(view[n - 1]) : ''}`;
-        if (row.length + 1 > budgetLeft) {
-          slices.push('   …(stopped at the output budget — narrow the ranges or continue with offsetLine)');
-          budgetLeft = -1;
-          break;
+    withBatchedReadPersistence(ctx.sessionId, () => {
+      for (const range of parsed) {
+        const label = `── lines ${range.from}–${range.to}`;
+        slices.push(label);
+        budgetLeft -= label.length + 1;
+        let actualRangeEnd = range.from - 1;
+        for (let n = range.from; n <= range.to; n += 1) {
+          const row = `${String(n).padStart(5)}| ${view[n - 1]}${showWhitespace ? whitespaceAnnotation(view[n - 1]) : ''}`;
+          if (row.length + 1 > budgetLeft) {
+            slices.push('   …(stopped at the output budget — narrow the ranges or continue with offsetLine)');
+            budgetLeft = -1;
+            break;
+          }
+          slices.push(row);
+          budgetLeft -= row.length + 1;
+          actualRangeEnd = n;
         }
-        slices.push(row);
-        budgetLeft -= row.length + 1;
-        actualRangeEnd = n;
+        if (actualRangeEnd >= range.from) {
+          const receipt = recordRead(ctx.sessionId, absolute, content, stats.mtimeMs, range.from, actualRangeEnd);
+          recordedRanges.push({ from: range.from, to: actualRangeEnd });
+          lastRev = receipt?.rev ?? lastRev;
+        }
+        if (budgetLeft < 0) break;
       }
-      if (actualRangeEnd >= range.from) {
-        const receipt = recordRead(ctx.sessionId, absolute, content, stats.mtimeMs, range.from, actualRangeEnd);
-        recordedRanges.push({ from: range.from, to: actualRangeEnd });
-        lastRev = receipt?.rev ?? lastRev;
-      }
-      if (budgetLeft < 0) break;
-    }
+    });
     const rangesLabel = recordedRanges.length > 0
       ? recordedRanges.map((r) => `${r.from}–${r.to}`).join(', ')
       : 'none rendered';

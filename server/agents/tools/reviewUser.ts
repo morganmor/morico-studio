@@ -4,10 +4,8 @@ import type { GateAutoDecisionMode } from '../../contracts.js';
 import { listGoals, renderGoalsForContext } from '../../goals/store.js';
 import { listTodos, renderTodosForContext } from '../../todos/store.js';
 import {
-  getSessionGateAutoDecision,
-  isAutoDecisionPanelEnabled,
+  getAutoDecisionPanelMode,
   onAutoDecisionBucketChange,
-  onSessionGateAutoDecisionChange,
 } from '../harness-state.js';
 import { GATE_AUTO_DECISION_TIMEOUT_MS } from '../operatorGates.js';
 import type { AgentToolContext, HarnessToolResult } from './shared.js';
@@ -199,12 +197,8 @@ export async function reviewUserTool(
     typeof rawTimeout === 'number' && Number.isFinite(rawTimeout) && rawTimeout > 0
       ? rawTimeout
       : GATE_AUTO_DECISION_TIMEOUT_MS;
-  const resolveEffectiveMode = (rawMode: GateAutoDecisionMode): GateAutoDecisionMode => {
-    if (rawMode === 'off') return 'off';
-    return isAutoDecisionPanelEnabled('review_user') ? rawMode : 'off';
-  };
-  let currentRawMode: GateAutoDecisionMode = getSessionGateAutoDecision(ctx.sessionId);
-  const initialMode = resolveEffectiveMode(currentRawMode);
+  const resolveEffectiveMode = (): GateAutoDecisionMode => getAutoDecisionPanelMode('review_user');
+  const initialMode = resolveEffectiveMode();
   const request: ReviewUserRequest = {
     id,
     sessionId: ctx.sessionId,
@@ -221,8 +215,8 @@ export async function reviewUserTool(
 
   let settled = false;
   let autoTimer: ReturnType<typeof setTimeout> | null = null;
-  let unsubscribeAuto: (() => void) | null = null;
   let unsubscribeBucket: (() => void) | null = null;
+  let activeMode: GateAutoDecisionMode = initialMode;
   const entry: PendingReview = {
     request,
     promise: reviewPromise,
@@ -240,8 +234,6 @@ export async function reviewUserTool(
     if (settled) return;
     settled = true;
     clearAutoTimer();
-    unsubscribeAuto?.();
-    unsubscribeAuto = null;
     unsubscribeBucket?.();
     unsubscribeBucket = null;
     if (entry.onAbort && ctx.signal) {
@@ -291,12 +283,13 @@ export async function reviewUserTool(
     if (initialMode !== 'off') {
       armAutoTimer(initialMode);
     }
-    unsubscribeAuto = onSessionGateAutoDecisionChange(ctx.sessionId, (nextMode) => {
-      currentRawMode = nextMode;
-      if (!settled) armAutoTimer(resolveEffectiveMode(currentRawMode));
-    });
     unsubscribeBucket = onAutoDecisionBucketChange(() => {
-      if (!settled) armAutoTimer(resolveEffectiveMode(currentRawMode));
+      if (settled) return;
+      const nextMode = resolveEffectiveMode();
+      if (nextMode !== activeMode) {
+        activeMode = nextMode;
+        armAutoTimer(nextMode);
+      }
     });
     ctx.onReviewUserRequest?.(request);
   }

@@ -199,6 +199,7 @@ function collectSystemAndToolWeights(
   const seenInjectionIds = new Set<string>();
   const addInjections = (list: Turn['injections'] | undefined) => {
     for (const inj of list ?? []) {
+      if (inj.id === 'compaction-runtime') continue;
       if (inj.id && seenInjectionIds.has(inj.id)) continue;
       if (inj.id) seenInjectionIds.add(inj.id);
       systemWeight += FRAME_CHAR_WEIGHT + (inj.title?.length ?? 0) + (inj.content?.length ?? 0);

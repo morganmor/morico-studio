@@ -1,9 +1,11 @@
-import type { Accent, Density, FontFamily, ThemeMode } from '../types';
+import type { Accent, CustomAccentColor, Density, FontFamily, ThemeMode } from '../types';
+import { computeAccentInk, normalizeCustomAccent, rgbToCssChannels } from './accentColor';
 
 
 export interface AppearanceState {
   theme: ThemeMode;
   accent: Accent;
+  customAccent?: CustomAccentColor;
   density: Density;
   ambient: boolean;
   fontFamily: FontFamily;
@@ -33,6 +35,17 @@ export function applyAppearance(state: AppearanceState): void {
   root.classList.toggle('mocha', resolved === 'mocha');
   root.style.colorScheme = resolved === 'light' ? 'light' : 'dark';
   root.dataset.accent = state.accent;
+  const customColor = state.customAccent ? normalizeCustomAccent(state.customAccent) : null;
+  if (state.accent === 'custom' && customColor) {
+    const channels = rgbToCssChannels(customColor);
+    root.style.setProperty('--al', channels);
+    root.style.setProperty('--ad', channels);
+    root.style.setProperty('--c-accent-ink', computeAccentInk(customColor.r, customColor.g, customColor.b));
+  } else {
+    root.style.removeProperty('--al');
+    root.style.removeProperty('--ad');
+    root.style.removeProperty('--c-accent-ink');
+  }
   root.dataset.density = state.density;
   root.dataset.font = state.fontFamily;
   root.classList.toggle('no-amb', !state.ambient);
@@ -43,6 +56,7 @@ export function applyAppearance(state: AppearanceState): void {
       JSON.stringify({
         theme: state.theme,
         accent: state.accent,
+        ...(customColor ? { customAccent: customColor } : {}),
         density: state.density,
         fontFamily: state.fontFamily,
       }),

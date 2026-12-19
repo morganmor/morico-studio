@@ -298,6 +298,10 @@
 .tc-panel{margin-top:2px}
 .tc-row .tc-chev{opacity:0;transition:opacity .2s,transform .2s}
 .tc-row:hover .tc-chev,.tc-row .tc-chev:focus-visible{opacity:1}
+.tc-del-wrap{flex:none;opacity:0;pointer-events:none;transition:opacity .15s ease}
+.tc-block:hover .tc-del-wrap,.tc-del-wrap:has(:focus-visible){opacity:1;pointer-events:auto}
+.tc-del{color:var(--faint)}
+.tc-del:hover{color:rgb(var(--c-danger));background:rgb(var(--c-danger) / .12)}
 .freeze-d[open] .chev{transform:rotate(180deg)}
 
 @media (min-width:768px){.mp-grid{grid-template-columns:220px minmax(0,1fr)}}

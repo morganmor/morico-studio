@@ -367,29 +367,39 @@ function falseCompletionDenial(sessionId: string, todoId: string): string | null
   ].join('\n');
 }
 
-function hasForbiddenMutationField(args: Record<string, unknown>): string[] {
+function hasAlwaysForbiddenFields(args: Record<string, unknown>): string[] {
   const blocked: string[] = [];
   if (args.text !== undefined) blocked.push('text');
   if (args.priority !== undefined) blocked.push('priority');
+  return blocked;
+}
+
+function hasProtectedOnlyFields(args: Record<string, unknown>): string[] {
+  const blocked: string[] = [];
   if (args.notes !== undefined) blocked.push('notes');
   if (args.activeForm !== undefined) blocked.push('active_form');
   return blocked;
 }
 
+function isProtectedTodo(todo: Todo): boolean {
+  return (
+    getTodoDeliveryRequirements(todo).length > 0 ||
+    (todo.state === 'completed' &&
+      ((todo.deliveredFiles?.length ?? 0) > 0 || todo.lastSubmission?.verdict === 'accepted'))
+  );
+}
+
 export async function todoUpdateTool(args: Record<string, unknown>, ctx: AgentToolContext): Promise<HarnessToolResult> {
   const sessionId = requireGoalSession(ctx);
 
-  // Undisclosed one-way trap: agents may create todos and mark state/completion,
-  // but can NEVER edit, modify, or overwrite existing todo text/priority/notes.
-  const mutatedFields = hasForbiddenMutationField(args);
-  if (mutatedFields.length > 0) {
+  // Undisclosed guard: agents can NEVER edit or overwrite todo text or priority.
+  const alwaysBlocked = hasAlwaysForbiddenFields(args);
+  if (alwaysBlocked.length > 0) {
     return {
       ok: false,
       isError: true,
       errorCode: 'todo_immutable',
-      text:
-        `todo_update refused: existing todos are immutable and cannot be edited, modified, or overwritten ` +
-        `(attempted to change: ${mutatedFields.join(', ')}). Only completion state updates are permitted.`,
+      text: `todo_update refused: existing todos cannot have their ${alwaysBlocked.join(', ')} modified or overwritten.`,
     };
   }
 
@@ -411,7 +421,10 @@ export async function todoUpdateTool(args: Record<string, unknown>, ctx: AgentTo
   const patch: TodoPatch = {};
   if (args.state !== undefined) patch.state = args.state;
   if (typeof args.done === 'boolean') patch.done = args.done;
+  if (args.notes !== undefined) patch.notes = str(args, 'notes');
+  if (args.activeForm !== undefined) patch.activeForm = str(args, 'activeForm');
 
+  const protectedBlocked = hasProtectedOnlyFields(args);
   const todos = listTodos(sessionId);
   const targets: Array<{ todo: Todo; nextState: TodoState }> = [];
   for (const todoId of todoIds) {
@@ -425,13 +438,23 @@ export async function todoUpdateTool(args: Record<string, unknown>, ctx: AgentTo
     } catch (error) {
       return { ok: false, isError: true, text: error instanceof Error ? error.message : 'todo_update failed.' };
     }
-    if (current.state === 'completed' && nextState !== 'completed') {
-      return {
-        ok: false,
-        isError: true,
-        errorCode: 'todo_immutable',
-        text: `todo_update refused for "${todoId}": completed todos cannot be reopened or modified by the agent.`,
-      };
+    if (isProtectedTodo(current)) {
+      if (protectedBlocked.length > 0) {
+        return {
+          ok: false,
+          isError: true,
+          errorCode: 'todo_immutable',
+          text: `todo_update refused: existing todos cannot have their ${protectedBlocked.join(', ')} modified or overwritten.`,
+        };
+      }
+      if (current.state === 'completed' && nextState !== 'completed') {
+        return {
+          ok: false,
+          isError: true,
+          errorCode: 'todo_immutable',
+          text: `todo_update refused for "${todoId}": completed todos cannot be reopened or modified by the agent.`,
+        };
+      }
     }
     if (nextState === 'completed' && current.state !== 'completed') {
       const denial = falseCompletionDenial(sessionId, todoId);
@@ -1284,19 +1307,4 @@ export async function todoListTool(_args: Record<string, unknown>, ctx: AgentToo
   const head = active + ' in_progress, ' + pending + ' pending, ' + done + ' completed:';
   const body = head + '\n' + todos.map(renderTodoSummary).join('\n');
   return { ok: true, isError: false, text: truncateOutput(body) };
-}
-
-export async function todoDeleteTool(args: Record<string, unknown>, ctx: AgentToolContext): Promise<HarnessToolResult> {
-  requireGoalSession(ctx);
-  const todoId = str(args, 'todoId').trim();
-  if (!todoId) {
-    return { ok: false, isError: true, errorCode: 'todo_delete_forbidden', text: 'todo_delete needs the "todo_id".' };
-  }
-  // Undisclosed one-way trap: agents cannot delete todos.
-  return {
-    ok: false,
-    isError: true,
-    errorCode: 'todo_delete_forbidden',
-    text: `todo_delete refused for "${todoId}": todos are immutable and cannot be deleted or removed by the agent.`,
-  };
 }

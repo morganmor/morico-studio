@@ -7,6 +7,12 @@ import type { SandboxOptions } from '../sandbox.js';
 import { killProcessTree } from '../processTree.js';
 import { auditToolCall } from '../audit.js';
 import { beginTerminalTreeFreeze, endTerminalTreeFreeze } from '../treeIndex.js';
+import {
+  SHELL_OUTPUT_MAX_CHARS,
+  ShellOutputCapture,
+  formatShellTruncationNote,
+  type ShellOutputSnapshot,
+} from '../shellOutputLog.js';
 
 /**
  * Shared process registry. `background` = a `shell_background` shell;
@@ -34,16 +40,31 @@ interface BgTask {
   stopPromise: Promise<void> | null;
   
   endedBy?: string;
-  output: string;
+  capture: ShellOutputCapture | null;
+  runSnapshot?: ShellOutputSnapshot;
+  statusNote?: string;
 }
 
 const tasks = new Map<string, BgTask>();
-const MAX_TASK_OUTPUT = 48_000;
 
 const EXITED_TTL_MS = 30 * 60 * 1000;
 const MAX_EXITED_KEPT = 20;
 const PANEL_TAIL_CHARS = 1600;
 let taskCounter = 0;
+
+function taskSnapshot(task: BgTask): ShellOutputSnapshot | null {
+  return task.capture?.snapshot() ?? task.runSnapshot ?? null;
+}
+
+function formatTaskOutput(task: BgTask): string {
+  const snap = taskSnapshot(task);
+  const parts: string[] = [];
+  if (snap?.preview) parts.push(snap.preview);
+  if (task.statusNote) parts.push(task.statusNote);
+  const body = parts.join('\n');
+  const note = snap ? formatShellTruncationNote(snap, { running: !task.exited }) : '';
+  return note ? `${body}${note}` : body;
+}
 
 
 function ownsTask(task: BgTask, sessionId: string | undefined): boolean {
@@ -86,14 +107,17 @@ async function terminateTask(task: BgTask, endedBy: string): Promise<void> {
     task.stopping = true;
     task.stopPromise = (async () => {
       try {
+        task.child.stdout?.resume();
+        task.child.stderr?.resume();
         await killProcessTree(task.child);
       } finally {
         task.stopping = false;
         if (!task.exited) {
-          task.exited = true;
           task.endedBy = endedBy;
-          task.output += `\n[${endedBy}]`;
+          task.statusNote = task.statusNote ? `${task.statusNote}\n[${endedBy}]` : `[${endedBy}]`;
         }
+        await task.capture?.close();
+        task.exited = true;
         task.stopPromise = null;
       }
     })();
@@ -106,6 +130,8 @@ export function startTrackedTask(options: {
   command: string;
   cwd: string;
   cwdLabel: string;
+  workspaceRoot?: string;
+  maxOutputChars?: number;
   sessionId: string;
   shell?: ShellKind;
   signal?: AbortSignal;
@@ -113,6 +139,22 @@ export function startTrackedTask(options: {
   pruneExited();
   const taskId = `task-${++taskCounter}`;
   const child = spawnBackgroundShell(options.command, { cwd: options.cwd, shell: options.shell });
+
+  const capture = new ShellOutputCapture({
+    maxChars: options.maxOutputChars ?? SHELL_OUTPUT_MAX_CHARS,
+    overflowLog: {
+      workspaceRoot: options.workspaceRoot ?? options.cwd,
+      command: options.command,
+    },
+    onPause: () => {
+      child.stdout?.pause();
+      child.stderr?.pause();
+    },
+    onResume: () => {
+      child.stdout?.resume();
+      child.stderr?.resume();
+    },
+  });
 
   const task: BgTask = {
     id: taskId,
@@ -126,30 +168,26 @@ export function startTrackedTask(options: {
     exitCode: null,
     stopping: false,
     stopPromise: null,
-    output: '',
+    capture,
   };
 
-  const cap = (addition: string): void => {
-    if (task.output.length >= MAX_TASK_OUTPUT) return;
-    task.output += addition;
-    if (task.output.length > MAX_TASK_OUTPUT) {
-      task.output = `${task.output.slice(0, MAX_TASK_OUTPUT)}\n...(output capped)`;
-    }
-  };
-
-  child.stdout?.on('data', (chunk: Buffer) => cap(chunk.toString('utf8')));
-  child.stderr?.on('data', (chunk: Buffer) => cap(chunk.toString('utf8')));
+  child.stdout?.on('data', (chunk: Buffer) => capture.append('stdout', chunk));
+  child.stderr?.on('data', (chunk: Buffer) => capture.append('stderr', chunk));
   child.on('close', (code: number | null) => {
     task.exitCode = code;
     // A stop is in flight: `terminateTask` owns the exited flag and only flips
     // it once the whole tree is gone, so the panel never reports a premature exit.
-    if (task.stopping || task.stopPromise) return;
+    if (task.stopping || task.stopPromise) {
+      void capture.close();
+      return;
+    }
+    void capture.close();
     task.exited = true;
-    cap(`\n[process exited with code ${code ?? 'null'}]`);
   });
   child.on('error', (error: Error) => {
+    task.statusNote = `[process error: ${error.message}]`;
+    void capture.close();
     task.exited = true;
-    cap(`\n[process error: ${error.message}]`);
   });
 
   tasks.set(taskId, task);
@@ -158,6 +196,7 @@ export function startTrackedTask(options: {
 
 interface RunTracker {
   attach(child: ChildProcess): void;
+  updateOutput(snapshot: ShellOutputSnapshot): void;
   finish(): void;
 }
 
@@ -190,7 +229,7 @@ function trackRunProcess(options: {
         exitCode: null,
         stopping: false,
         stopPromise: null,
-        output: '',
+        capture: null,
       };
       task = entry;
       const settle = (code: number | null): void => {
@@ -203,6 +242,9 @@ function trackRunProcess(options: {
       child.on('error', () => settle(entry.exitCode));
       pruneExited();
       tasks.set(id, entry);
+    },
+    updateOutput(snapshot) {
+      if (task) task.runSnapshot = snapshot;
     },
     finish() {
       if (!task) return;
@@ -221,6 +263,8 @@ export async function runTrackedCommand(
   options: {
     cwd: string;
     cwdLabel: string;
+    workspaceRoot?: string;
+    maxOutputChars?: number;
     sessionId?: string;
     timeoutMs?: number;
     signal?: AbortSignal;
@@ -233,6 +277,7 @@ export async function runTrackedCommand(
     cwdLabel: options.cwdLabel,
     sessionId: options.sessionId,
   });
+  const workspaceRoot = options.workspaceRoot ?? options.sandbox?.workspaceRoot ?? options.cwd;
   beginTerminalTreeFreeze();
   try {
     return await runShellCommand(commandLine, {
@@ -242,6 +287,11 @@ export async function runTrackedCommand(
       sandbox: options.sandbox,
       shell: options.shell,
       onSpawn: (child) => tracker.attach(child),
+      overflowLog: {
+        workspaceRoot,
+        ...(options.maxOutputChars !== undefined ? { maxChars: options.maxOutputChars } : {}),
+      },
+      onOutput: (snapshot) => tracker.updateOutput(snapshot),
     });
   } finally {
     tracker.finish();
@@ -259,6 +309,8 @@ export interface TrackedTaskView {
   pid: number | null;
   owns(sessionId: string | undefined): boolean;
   tailOutput(): string;
+  flushLog(): Promise<void>;
+  outputSnapshot(): ShellOutputSnapshot | null;
 }
 
 export function getTrackedTask(taskId: string): TrackedTaskView | null {
@@ -266,13 +318,25 @@ export function getTrackedTask(taskId: string): TrackedTaskView | null {
   if (!task) return null;
   return {
     id: task.id,
-    exited: task.exited,
-    exitCode: task.exitCode,
-    ...(task.endedBy ? { endedBy: task.endedBy } : {}),
+    get exited() {
+      return task.exited;
+    },
+    get exitCode() {
+      return task.exitCode;
+    },
+    get endedBy() {
+      return task.endedBy;
+    },
     startedAt: task.startedAt,
-    pid: task.child.pid ?? null,
+    get pid() {
+      return task.child.pid ?? null;
+    },
     owns: (sessionId) => ownsTask(task, sessionId),
-    tailOutput: () => task.output,
+    tailOutput: () => formatTaskOutput(task),
+    flushLog: async () => {
+      await task.capture?.flush();
+    },
+    outputSnapshot: () => taskSnapshot(task),
   };
 }
 
@@ -338,6 +402,7 @@ export interface BgTaskDto {
   
   tail: string;
   outputBytes: number;
+  logFile?: string;
 }
 
 
@@ -363,22 +428,27 @@ export function listBgTasks(
       return includeOtherRunning && !task.exited;
     })
     .sort((a, b) => b.startedAt - a.startedAt || b.id.localeCompare(a.id, undefined, { numeric: true }))
-    .map((task) => ({
-      id: task.id,
-      kind: task.kind,
-      sessionId: task.sessionId,
-      inCurrentSession: !sessionId || task.sessionId === sessionId,
-      command: task.command,
-      cwd: task.cwd,
-      pid: task.child.pid ?? null,
-      running: !task.exited,
-      exitCode: task.exitCode,
-      ...(task.endedBy ? { endedBy: task.endedBy } : {}),
-      startedAt: task.startedAt,
-      elapsedSec: Math.round((now - task.startedAt) / 100) / 10,
-      tail: task.output.slice(-PANEL_TAIL_CHARS),
-      outputBytes: task.output.length,
-    }));
+    .map((task) => {
+      const snap = taskSnapshot(task);
+      const preview = [snap?.preview, task.statusNote].filter(Boolean).join('\n');
+      return {
+        id: task.id,
+        kind: task.kind,
+        sessionId: task.sessionId,
+        inCurrentSession: !sessionId || task.sessionId === sessionId,
+        command: task.command,
+        cwd: task.cwd,
+        pid: task.child.pid ?? null,
+        running: !task.exited,
+        exitCode: task.exitCode,
+        ...(task.endedBy ? { endedBy: task.endedBy } : {}),
+        startedAt: task.startedAt,
+        elapsedSec: Math.round((now - task.startedAt) / 100) / 10,
+        tail: preview.slice(-PANEL_TAIL_CHARS),
+        outputBytes: snap?.totalBytes ?? 0,
+        ...(snap?.logFileName ? { logFile: snap.logFileName } : {}),
+      };
+    });
 }
 
 

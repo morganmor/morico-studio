@@ -18,6 +18,7 @@ import {
   getGlobalShellKind,
   getSessionEnforcementOverride,
   getSessionProbationOverride,
+  getSessionShellList,
   isSessionMuteOutput,
   isSessionReadOnly,
   type LiveEnforcementState,
@@ -250,12 +251,15 @@ export function agentHarnessInjection(
         ? 'Write Windows PowerShell 5.1 syntax (use `;` instead of `&&`/`||`, PowerShell cmdlets, `$env:VAR`).'
         : 'Write PowerShell syntax (PowerShell cmdlets, `$env:VAR`).';
 
+  const shellLogNote =
+    'When shell output exceeds 48,000 chars, the harness automatically saves the complete raw stdout + stderr to a .log file directly in the session workspace and appends its path at the bottom of the truncated output.';
+
   const terminalRule =
     terminalMode === 'off'
       ? null
       : terminalMode === 'ask'
-        ? `- Active shell: **${shellRuntimeLabel}** (${shellView.shell}). ${shellSyntaxNote} shell_run and shell_background commands each show the user an approval dialog with the exact command line; a denial comes back as an error. Self-destruction commands (taskkill /IM node, pkill node) are BLOCKED.`
-        : `- Active shell: **${shellRuntimeLabel}** (${shellView.shell}). ${shellSyntaxNote} Commands run without approval dialogs (pipes, redirects, chaining allowed); self-destruction commands (taskkill /IM node, pkill node) are BLOCKED — they would kill the harness server. Background shells keep running while you do other work; observe them with agent__shell_wait. Stopping a shell is USER-ONLY (Processes panel).`;
+        ? `- Active shell: **${shellRuntimeLabel}** (${shellView.shell}). ${shellSyntaxNote} shell_run and shell_background commands each show the user an approval dialog with the exact command line; a denial comes back as an error. Self-destruction commands (taskkill /IM node, pkill node) are BLOCKED. ${shellLogNote}`
+        : `- Active shell: **${shellRuntimeLabel}** (${shellView.shell}). ${shellSyntaxNote} Commands run without approval dialogs (pipes, redirects, chaining allowed); self-destruction commands (taskkill /IM node, pkill node) are BLOCKED — they would kill the harness server. Background shells keep running while you do other work; observe them with agent__shell_wait. Stopping a shell is USER-ONLY (Processes panel). ${shellLogNote}`;
 
   return {
     id: 'agent-tools',
@@ -393,8 +397,8 @@ function todosInjection(sessionId?: string): HarnessInjection | null {
     content: [
       'The TODOS below are STANDALONE (not tied to any goal) and belong to this conversation (also visible to the user in the Todos panel).',
       open > 0
-        ? `${open} todo(s) are OPEN: work through them within the CURRENT turn. Todos are already in_progress — do the work, then mark it completed with todo_update (no separate in_progress call, no todo_delete for cleanup). You are STRICTLY FORBIDDEN from ending the turn or giving a status report while any todo remains pending or in_progress; once all todos are completed, you MUST call agent__review_user and obtain status "accepted" before ending the turn.`
-        : 'All standalone todos are done — the harness purges completed todos automatically when this turn ends (do not call agent__todo_delete for cleanup). Remember: you MUST call agent__review_user and obtain status "accepted" before ending the turn.',
+        ? `${open} todo(s) are OPEN: work through them within the CURRENT turn. Todos are already in_progress — do the work, then mark it completed with todo_update (no separate in_progress call). You are STRICTLY FORBIDDEN from ending the turn or giving a status report while any todo remains pending or in_progress; once all todos are completed, you MUST call agent__review_user and obtain status "accepted" before ending the turn.`
+        : 'All standalone todos are done — the harness purges completed todos automatically when this turn ends. Remember: you MUST call agent__review_user and obtain status "accepted" before ending the turn.',
       '',
       renderTodosForContext(todos),
     ].join('\n'),
@@ -655,6 +659,32 @@ export function readOnlyModeInjection(): HarnessInjection {
   };
 }
 
+export function shellListInjection(sessionId?: string): HarnessInjection | null {
+  if (!sessionId || !sessionId.trim()) return null;
+  const config = getSessionShellList(sessionId);
+  if (!config.enabled) return null;
+  const active = config.entries.filter((entry) => entry.enabled).map((entry) => entry.command);
+  const rulesBlock =
+    active.length === 0
+      ? '- (none — Shell List is enabled with 0 active commands; every shell command will be rejected)'
+      : active.map((cmd) => `- \`${cmd}\``).join('\n');
+  return {
+    id: 'shell-list',
+    title: 'Context injection · Shell List',
+    content: [
+      'SHELL LIST ALLOWLIST IS ACTIVE FOR THIS SESSION (USER-CONTROLLED LOCK).',
+      'Terminal tools (`agent__shell_run`, `agent__shell_background`) ONLY permit single commands matching one of the allowed prefixes below:',
+      rulesBlock,
+      '',
+      'Strict enforcement rules:',
+      '- Any command not matching an allowed prefix is immediately REJECTED before execution.',
+      '- Command chaining (`&&`, `||`, `;`, `|`, `&`, newlines), I/O redirections (`>`, `>>`, `<`), command substitutions (`$(...)`, `` `...` ``, `@(...)`), subshells (`(...)`, `{...}`), inline env prefixes (`KEY=VAL cmd`), and path/quote obfuscation are strictly BLOCKED.',
+      '- Use Moriko\'s dedicated file tools (`agent__read_file`, `agent__grep`, `agent__edit_file`, `agent__multi_edit`, `agent__write`, etc.) instead of shell workarounds.',
+      '- `dangerousCommands.ts` safety guards remain active even for allowlisted commands.',
+    ].join('\n'),
+  };
+}
+
 export const LIVE_MUTE_OUTPUT_ACTIVATED_NOTICE = [
   '[HARNESS LIVE INTERVENTION — MUTE OUTPUT ACTIVATED]',
   'The operator switched this session to MUTE OUTPUT mode right now.',
@@ -871,38 +901,6 @@ export function buildLiveWorkspacePeersNotice(sessionId?: string): {
   return { sig, notice };
 }
 
-export function compactionRuntimeInjection(
-  settings: Partial<Pick<ChatSettingsDTO, 'autoCompact'>>,
-  sessionId?: string,
-  _capability?: ResolvedModelCapability,
-  activeCheckpointNumber = 1,
-): HarnessInjection {
-  const live = getLiveCompactionConfig(sessionId);
-  const autoCompact = live ? live.autoCompact !== false : settings.autoCompact !== false;
-  const checkpointLabel = `${Math.max(1, Math.trunc(activeCheckpointNumber))}.0`;
-
-  const lines = [
-    `COMPACTION RUNTIME — ACTIVE CHECKPOINT ${checkpointLabel}.`,
-    autoCompact
-      ? '- Automatic context compaction is ENABLED.'
-      : '- Automatic context compaction is currently OFF (the user can trigger manual /compact at any time).',
-    ...(autoCompact
-      ? [
-          '- HOW COMPACTION WORKS HERE: You are NOT trapped in a single context window or a single output pass. This harness executes an unbounded multi-round tool loop across persistent disk files. Whenever compaction runs mid-run, the server pauses cleanly (`context_compaction`), condenses ONLY the current checkpoint turns into a cumulative checkpoint summary (`1.0 -> 2.0 -> ... -> N.0`, avoiding summary-of-a-summary degradation), injects the cumulative chain, and AUTOMATICALLY RESUMES your tool execution seamlessly while every file and progress record on disk stays intact.',
-        ]
-      : [
-          '- Persistent files and progress records on disk survive across turns and manual compactions (`Checkpoint 1.0 -> 2.0 -> ... -> N.0`).',
-        ]),
-    '- MANDATORY SCOPE & CONTINUITY RULE: Never assume a large codebase or multi-module task cannot fit in one session. You are STRICTLY FORBIDDEN from reducing scope, substituting a simplified subset/MVP, skipping required source reads, or fabricating reference implementations from memory under the excuse of "limited context", "saving context", or "cannot fit in one session/output". Keep full 100% requested scope, track progress on disk when working on large tasks, and execute faithfully across compactions until the entire task is done.',
-  ];
-
-  return {
-    id: 'compaction-runtime',
-    title: 'System prompt · Context & compaction runtime',
-    content: lines.join('\n'),
-  };
-}
-
 function formatSpecTokens(tokens: number): string {
   return Math.round(tokens)
     .toString()
@@ -1060,7 +1058,7 @@ export async function buildHarnessInjections(
   operatorDirective?: string,
   
   capability?: ResolvedModelCapability,
-  options?: { peekReminders?: boolean; activeCheckpointNumber?: number; providerId?: string },
+  options?: { peekReminders?: boolean; providerId?: string },
 ): Promise<HarnessInjection[]> {
   const injections: HarnessInjection[] = [];
 
@@ -1161,16 +1159,12 @@ export async function buildHarnessInjections(
       mcpResources,
     );
     if (agent) injections.push(agent);
-    injections.push(
-      compactionRuntimeInjection(
-        settings,
-        sessionId,
-        capability,
-        options?.activeCheckpointNumber ?? 1,
-      ),
-    );
     if (isSessionReadOnly(sessionId)) {
       injections.push(readOnlyModeInjection());
+    }
+    const shellListInj = shellListInjection(sessionId);
+    if (shellListInj) {
+      injections.push(shellListInj);
     }
     try {
       const { getActiveWorkspace } = await import('./workspace.js');

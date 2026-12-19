@@ -82,6 +82,7 @@ function ReviewInteractiveBody({
   compact?: boolean;
 }) {
   const pendingReviews = useStore((state) => state.pendingReviews);
+  const setPendingReviews = useStore((state) => state.setPendingReviews);
   const reviewHistory = useStore((state) => state.reviewHistory);
   const activeId = useStore((state) => state.activeId);
   const conversations = useStore((state) => state.conversations);
@@ -124,6 +125,42 @@ function ReviewInteractiveBody({
     () => orderedPending.find((entry) => entry.id === selectedId) ?? orderedPending[0] ?? null,
     [orderedPending, selectedId],
   );
+
+  const currentId = current?.id;
+  const effectiveAutoMode = current?.autoDecision ?? 'off';
+  const autoDeadlineAt =
+    effectiveAutoMode !== 'off' && typeof current?.autoDecisionAt === 'number'
+      ? current.autoDecisionAt
+      : null;
+  const [countdownNow, setCountdownNow] = useState(() => Date.now());
+  const resyncedExpiredReviewRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    resyncedExpiredReviewRef.current = null;
+    setCountdownNow(Date.now());
+  }, [currentId, autoDeadlineAt]);
+
+  useEffect(() => {
+    if (!current || !currentId || effectiveAutoMode === 'off' || autoDeadlineAt === null) return;
+    const tick = () => {
+      const now = Date.now();
+      setCountdownNow(now);
+      if (now >= autoDeadlineAt + 1_500 && resyncedExpiredReviewRef.current !== currentId) {
+        resyncedExpiredReviewRef.current = currentId;
+        void fetchPendingReviews()
+          .then((fetched) => {
+            setPendingReviews(fetched);
+          })
+          .catch(() => undefined);
+      }
+    };
+    tick();
+    const timer = window.setInterval(tick, 250);
+    return () => window.clearInterval(timer);
+  }, [current, currentId, effectiveAutoMode, autoDeadlineAt, setPendingReviews]);
+
+  const remainingAutoSec =
+    autoDeadlineAt !== null ? Math.max(0, Math.ceil((autoDeadlineAt - countdownNow) / 1000)) : null;
 
   const draft = useReviewDrafts((state) => (current ? state.drafts[current.id] ?? '' : ''));
   const setDraft = useReviewDrafts((state) => state.setDraft);
@@ -515,8 +552,23 @@ function ReviewInteractiveBody({
           />
 
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-            <span style={{ fontSize: 10.5, color: 'var(--faint)', lineHeight: 1.25 }}>
-              No timeout · stream active
+            <span
+              style={{
+                fontSize: 10.5,
+                lineHeight: 1.25,
+                color:
+                  effectiveAutoMode === 'accept'
+                    ? 'rgb(var(--c-ok))'
+                    : effectiveAutoMode === 'reject'
+                      ? 'rgb(var(--c-warn))'
+                      : 'var(--faint)',
+              }}
+            >
+              {effectiveAutoMode === 'accept'
+                ? `Auto-Accept in ${remainingAutoSec ?? 60}s`
+                : effectiveAutoMode === 'reject'
+                  ? `Auto-Decline in ${remainingAutoSec ?? 60}s`
+                  : 'No timeout · stream active'}
             </span>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
               <button

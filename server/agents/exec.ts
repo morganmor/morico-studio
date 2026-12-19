@@ -1,6 +1,7 @@
 import { accessSync, constants as fsConstants, lstatSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { spawn, type ChildProcess } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
 import {
   defaultShellKindForPlatform,
   SHELL_LABELS,
@@ -11,12 +12,18 @@ import {
 import { getGlobalShellKind } from './harness-state.js';
 import { killProcessTree, markProcessTreeRoot } from './processTree.js';
 import { scrubSecrets, resolveSandboxCwd, type SandboxOptions } from './sandbox.js';
+import {
+  SHELL_OUTPUT_MAX_CHARS,
+  ShellOutputCapture,
+  formatShellTruncationNote,
+  type ShellOutputSnapshot,
+} from './shellOutputLog.js';
 
 
 
 const RUN_TIMEOUT_MS = 120_000;
 const RUN_MAX_TIMEOUT_MS = 600_000;
-const RUN_OUTPUT_CHARS = 48_000;
+const RUN_OUTPUT_CHARS = SHELL_OUTPUT_MAX_CHARS;
 
 
 const SELF_KILL_PATTERNS: ReadonlyArray<{ regex: RegExp; reason: string }> = [
@@ -262,11 +269,11 @@ export function resolveShellInvocation(
     const installHint =
       kind === 'bash'
         ? platform === 'win32'
-          ? 'Install Git for Windows (Git Bash) or switch Shell to PowerShell in Settings → Tools Configuration.'
-          : 'Install bash or switch Shell to PowerShell in Settings → Tools Configuration.'
+          ? 'Install Git for Windows (Git Bash) or switch Shell to PowerShell in Settings → Settings.'
+          : 'Install bash or switch Shell to PowerShell in Settings → Settings.'
         : platform === 'win32'
-          ? 'Install PowerShell (pwsh / Windows PowerShell) or switch Shell to Bash in Settings → Tools Configuration.'
-          : 'Install PowerShell (pwsh) or switch Shell to Bash in Settings → Tools Configuration.';
+          ? 'Install PowerShell (pwsh / Windows PowerShell) or switch Shell to Bash in Settings → Settings.'
+          : 'Install PowerShell (pwsh) or switch Shell to Bash in Settings → Settings.';
     return {
       ok: false,
       kind,
@@ -305,6 +312,11 @@ export interface RunOutcome {
   durationMs: number;
   
   output: string;
+  truncated?: boolean;
+  totalChars?: number;
+  totalBytes?: number;
+  logFileName?: string;
+  logFilePath?: string;
 }
 
 
@@ -404,6 +416,12 @@ export function runProcess(
 }
 
 
+function appendBounded(existing: string, addition: string, maxChars: number): string {
+  if (!addition || existing.length >= maxChars) return existing;
+  const remaining = maxChars - existing.length;
+  return existing + (addition.length <= remaining ? addition : addition.slice(0, remaining));
+}
+
 export function runShellCommand(
   commandLine: string,
   options: {
@@ -413,6 +431,8 @@ export function runShellCommand(
     sandbox?: SandboxOptions;
     shell?: ShellKind;
     onSpawn?: (child: ChildProcess) => void;
+    overflowLog?: { workspaceRoot: string; maxChars?: number };
+    onOutput?: (snapshot: ShellOutputSnapshot) => void;
   },
 ): Promise<RunOutcome> {
   const blocked = checkSelfDestruct(commandLine);
@@ -439,12 +459,12 @@ export function runShellCommand(
   }
   const { sandbox } = options;
   const timeoutMs = Math.min(Math.max(options.timeoutMs ?? RUN_TIMEOUT_MS, 1_000), RUN_MAX_TIMEOUT_MS);
+  const maxChars = options.overflowLog?.maxChars ?? RUN_OUTPUT_CHARS;
   const started = Date.now();
 
   return new Promise<RunOutcome>((resolve) => {
-    let child;
     let timedOut = false;
-    child = spawn(resolvedShell.executable, resolvedShell.args, {
+    const child = spawn(resolvedShell.executable, resolvedShell.args, {
       cwd: sandbox ? resolveSandboxCwd(options.cwd, sandbox) : options.cwd,
       shell: false,
       windowsHide: true,
@@ -455,45 +475,62 @@ export function runShellCommand(
     // the moment it exists, so it can be killed while it runs.
     options.onSpawn?.(child);
 
+    const capture = new ShellOutputCapture({
+      maxChars,
+      overflowLog: options.overflowLog
+        ? { workspaceRoot: options.overflowLog.workspaceRoot, command: commandLine }
+        : undefined,
+      onPause: () => {
+        child.stdout?.pause();
+        child.stderr?.pause();
+      },
+      onResume: () => {
+        child.stdout?.resume();
+        child.stderr?.resume();
+      },
+    });
+    const stdoutDecoder = new StringDecoder('utf8');
+    const stderrDecoder = new StringDecoder('utf8');
     let stdout = '';
     let stderr = '';
-    let capped = false;
-    const cap = (existing: string, addition: string): string => {
-      if (capped) return existing;
-      const merged = existing + addition;
-      if (merged.length > RUN_OUTPUT_CHARS) {
-        capped = true;
-        return merged.slice(0, RUN_OUTPUT_CHARS);
-      }
-      return merged;
-    };
+
     child.stdout?.on('data', (chunk: Buffer) => {
-      stdout = cap(stdout, chunk.toString('utf8'));
-      if (capped) child.stdout?.destroy();
+      capture.append('stdout', chunk);
+      stdout = appendBounded(stdout, stdoutDecoder.write(chunk), maxChars);
+      options.onOutput?.(capture.snapshot());
     });
     child.stderr?.on('data', (chunk: Buffer) => {
-      stderr = cap(stderr, chunk.toString('utf8'));
-      if (capped) child.stderr?.destroy();
+      capture.append('stderr', chunk);
+      stderr = appendBounded(stderr, stderrDecoder.write(chunk), maxChars);
+      options.onOutput?.(capture.snapshot());
     });
 
-    const timer = setTimeout(() => {
+    const abortRun = (): void => {
       timedOut = true;
-      void killProcessTree(child);
-    }, timeoutMs);
-
-    const onAbort = (): void => {
-      timedOut = true;
+      child.stdout?.resume();
+      child.stderr?.resume();
       void killProcessTree(child);
     };
+
+    const timer = setTimeout(abortRun, timeoutMs);
     if (options.signal) {
-      if (options.signal.aborted) onAbort();
-      else options.signal.addEventListener('abort', onAbort, { once: true });
+      if (options.signal.aborted) abortRun();
+      else options.signal.addEventListener('abort', abortRun, { once: true });
     }
 
-    const finish = (code: number | null): void => {
+    let finished = false;
+    const finish = async (code: number | null): Promise<void> => {
+      if (finished) return;
+      finished = true;
       clearTimeout(timer);
-      options.signal?.removeEventListener('abort', onAbort);
-      const tail = capped ? `\n…(output truncated at ${RUN_OUTPUT_CHARS} chars)` : '';
+      options.signal?.removeEventListener('abort', abortRun);
+      stdout = appendBounded(stdout, stdoutDecoder.end(), maxChars);
+      stderr = appendBounded(stderr, stderrDecoder.end(), maxChars);
+      await capture.close();
+      const snap = capture.snapshot();
+      options.onOutput?.(snap);
+      const tail = formatShellTruncationNote(snap, { running: false });
+      const body = snap.preview || '(no output)';
       resolve({
         exitCode: code,
         stdout,
@@ -502,15 +539,24 @@ export function runShellCommand(
         durationMs: Date.now() - started,
         output:
           (timedOut ? `[process killed after ${Math.round(timeoutMs / 1000)}s timeout]\n` : '') +
-          `${stdout || stderr || '(no output)'}${tail}`,
+          `${body}${tail}`,
+        truncated: snap.truncated,
+        totalChars: snap.totalChars,
+        totalBytes: snap.totalBytes,
+        ...(snap.logFileName ? { logFileName: snap.logFileName } : {}),
+        ...(snap.logFilePath ? { logFilePath: snap.logFilePath } : {}),
       });
     };
 
     child.on('error', (error: NodeJS.ErrnoException) => {
-      stderr = cap(stderr, `${error.message}\n`);
-      finish(null);
+      const msg = `${error.message}\n`;
+      capture.append('stderr', msg);
+      stderr = appendBounded(stderr, msg, maxChars);
+      void finish(null);
     });
-    child.on('close', (code) => finish(code));
+    child.on('close', (code) => {
+      void finish(code);
+    });
   });
 }
 

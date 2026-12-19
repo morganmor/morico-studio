@@ -1407,6 +1407,159 @@ export function trimConversationReasoning(
   return { conversation: next, trimmed };
 }
 
+export interface StoredToolSegmentSnapshot {
+  id?: string;
+  toolCallId?: string;
+  serverName?: string;
+  toolName: string;
+  args?: string;
+  summary?: string;
+}
+
+export interface DeleteConversationToolCallResult {
+  conversation: StoredConversation;
+  deleted: boolean;
+  turnDeleted: boolean;
+  deletedSegment?: StoredToolSegmentSnapshot;
+  remainingNonCompactedToolSegments: StoredToolSegmentSnapshot[];
+}
+
+function isTurnEmptyAfterToolDelete(turn: Record<string, unknown>, keptSegments: unknown[]): boolean {
+  if (keptSegments.length > 0) return false;
+  if (typeof turn.content === 'string' && turn.content.trim().length > 0) return false;
+  if (typeof turn.reasoning === 'string' && turn.reasoning.trim().length > 0) return false;
+  if (typeof turn.error === 'string' && turn.error.trim().length > 0) return false;
+  if (Array.isArray(turn.steers) && turn.steers.length > 0) return false;
+  if (Array.isArray(turn.harnessEvents) && turn.harnessEvents.length > 0) return false;
+  if (Array.isArray(turn.injections) && turn.injections.length > 0) return false;
+  if (turn.mutedMeta || turn.outputFrozenMeta) return false;
+  return true;
+}
+
+function collectNonCompactedToolSegments(
+  turns: unknown[],
+  compaction: PlanCompaction | undefined,
+): StoredToolSegmentSnapshot[] {
+  const covered = new Set(allCoveredTurnIds(compaction));
+  const out: StoredToolSegmentSnapshot[] = [];
+  for (const rawTurn of turns) {
+    if (!rawTurn || typeof rawTurn !== 'object') continue;
+    const turn = rawTurn as Record<string, unknown>;
+    const turnId = typeof turn.id === 'string' ? turn.id : '';
+    if (turnId && covered.has(turnId)) continue;
+    if (!Array.isArray(turn.segments)) continue;
+    for (const rawSeg of turn.segments) {
+      if (!rawSeg || typeof rawSeg !== 'object') continue;
+      const seg = rawSeg as Record<string, unknown>;
+      if (seg.type !== 'tool' || typeof seg.toolName !== 'string') continue;
+      out.push({
+        ...(typeof seg.id === 'string' ? { id: seg.id } : {}),
+        ...(typeof seg.toolCallId === 'string' ? { toolCallId: seg.toolCallId } : {}),
+        ...(typeof seg.serverName === 'string' ? { serverName: seg.serverName } : {}),
+        toolName: seg.toolName,
+        ...(typeof seg.args === 'string' ? { args: seg.args } : {}),
+        ...(typeof seg.summary === 'string' ? { summary: seg.summary } : {}),
+      });
+    }
+  }
+  return out;
+}
+
+export function deleteConversationToolCall(
+  id: string,
+  target: { turnId: string; segmentId?: string; toolCallId?: string },
+  options?: { initialConversation?: StoredConversation },
+): DeleteConversationToolCallResult | null {
+  if (!id || id.length > 96) return null;
+  ensureInitialized();
+  let existing = getOrLoadConversation(id);
+  if (!existing) {
+    if (!options?.initialConversation || !Array.isArray(options.initialConversation.turns)) {
+      return null;
+    }
+    const base = { ...options.initialConversation, id } as StoredConversation;
+    delete base.goals;
+    delete base.todos;
+    stripAttachmentDataUrls(base);
+    putInCache(id, base);
+    existing = base;
+  }
+
+  const turns = Array.isArray(existing.turns) ? [...existing.turns] : [];
+  const compaction =
+    typeof existing.compaction === 'object' && existing.compaction !== null
+      ? (existing.compaction as PlanCompaction)
+      : undefined;
+
+  const turnIndex = turns.findIndex(
+    (entry) => Boolean(entry && typeof entry === 'object' && (entry as Record<string, unknown>).id === target.turnId),
+  );
+  if (turnIndex < 0) {
+    return {
+      conversation: existing,
+      deleted: false,
+      turnDeleted: false,
+      remainingNonCompactedToolSegments: collectNonCompactedToolSegments(turns, compaction),
+    };
+  }
+
+  const turn = turns[turnIndex] as Record<string, unknown>;
+  const segments = Array.isArray(turn.segments) ? turn.segments : [];
+  const segIndex = segments.findIndex((rawSeg) => {
+    if (!rawSeg || typeof rawSeg !== 'object') return false;
+    const seg = rawSeg as Record<string, unknown>;
+    if (seg.type !== 'tool') return false;
+    if (target.segmentId && seg.id === target.segmentId) return true;
+    if (target.toolCallId && seg.toolCallId === target.toolCallId) return true;
+    return false;
+  });
+
+  if (segIndex < 0) {
+    return {
+      conversation: existing,
+      deleted: false,
+      turnDeleted: false,
+      remainingNonCompactedToolSegments: collectNonCompactedToolSegments(turns, compaction),
+    };
+  }
+
+  const rawDeleted = segments[segIndex] as Record<string, unknown>;
+  const deletedSegment: StoredToolSegmentSnapshot = {
+    ...(typeof rawDeleted.id === 'string' ? { id: rawDeleted.id } : {}),
+    ...(typeof rawDeleted.toolCallId === 'string' ? { toolCallId: rawDeleted.toolCallId } : {}),
+    ...(typeof rawDeleted.serverName === 'string' ? { serverName: rawDeleted.serverName } : {}),
+    toolName: typeof rawDeleted.toolName === 'string' ? rawDeleted.toolName : '',
+    ...(typeof rawDeleted.args === 'string' ? { args: rawDeleted.args } : {}),
+    ...(typeof rawDeleted.summary === 'string' ? { summary: rawDeleted.summary } : {}),
+  };
+
+  const keptSegments = segments.filter((_, idx) => idx !== segIndex);
+  const turnDeleted = isTurnEmptyAfterToolDelete(turn, keptSegments);
+  if (turnDeleted) {
+    turns.splice(turnIndex, 1);
+  } else {
+    turns[turnIndex] = { ...turn, segments: keptSegments };
+  }
+
+  const prevRev = typeof existing.rev === 'number' && Number.isFinite(existing.rev) ? existing.rev : 0;
+  const prevAt = typeof existing.updatedAt === 'number' && Number.isFinite(existing.updatedAt) ? existing.updatedAt : 0;
+  const next: StoredConversation = {
+    ...existing,
+    turns,
+    rev: prevRev + 1,
+    updatedAt: Math.max(Date.now(), prevAt + 1),
+  };
+  putInCache(id, next);
+  scheduleFlush(new Set([id]), []);
+  return {
+    conversation: next,
+    deleted: true,
+    turnDeleted,
+    deletedSegment,
+    remainingNonCompactedToolSegments: collectNonCompactedToolSegments(turns, compaction),
+  };
+}
+
 export function listStoredConversations(): StoredConversation[] {
   ensureInitialized();
   const results: StoredConversation[] = [];

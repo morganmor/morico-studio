@@ -246,11 +246,16 @@
 /* Individual foreground UI cards float freely over the open wallpaper. */
 .work.has-wallpaper .ub {
   background: rgb(var(--c-bubble) / var(--wp-card-alpha));
+  --ub-veil-bg: rgb(var(--c-bubble) / var(--wp-card-alpha));
   border-color: rgb(var(--c-ink) / var(--wp-card-border-alpha));
   box-shadow: 0 6px 20px -10px rgb(var(--c-shadow) / 0.48);
   transition:
     background-color 480ms cubic-bezier(0.22, 1, 0.36, 1),
     border-color 480ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.work.has-wallpaper .ub.is-collapsible:hover {
+  border-color: rgb(var(--c-ink) / 0.24);
 }
 
 .work.has-wallpaper .composer {

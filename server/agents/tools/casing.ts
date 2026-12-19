@@ -9,9 +9,7 @@ export {
   toWireSchema,
   camelizeSchemaNode,
   repairAndOrderToolJson,
-  sanitizeToolArgsForModelHistory,
-  sanitizeToolArgsObjectForModelHistory,
-  extractPrimaryToolError,
+  parseOrderedToolArgs,
   formatToolDisplayName,
   formatToolArgsForDisplay,
 } from '../../../shared/toolWire.js';

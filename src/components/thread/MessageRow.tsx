@@ -1,4 +1,4 @@
-import { memo, useMemo, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -9,6 +9,7 @@ import {
   Info,
   Lock,
   Pencil,
+  RefreshCw,
   RotateCcw,
   Target,
   Trash2,
@@ -16,7 +17,7 @@ import {
   X,
   Zap,
 } from '../icons';
-import type { Turn, TurnHarnessEvent, TurnSegment } from '../../types';
+import type { AutoContinuePendingState, Turn, TurnHarnessEvent, TurnSegment } from '../../types';
 import { attachmentRefUrl } from '../../lib/api';
 import { brandLoadingSvgUrl } from '../../lib/brandAssets';
 import { unemittedTurnSteers } from '../../lib/compaction';
@@ -31,6 +32,7 @@ import { ReasoningBlock } from './ReasoningBlock';
 import { RunPill } from './RunPill';
 import {
   CollapsePanel,
+  CollapsibleUserBubble,
   CopyButton,
   GeneratedImageStrip,
   LiveProcessingTimer,
@@ -313,6 +315,61 @@ function ProbationNoticeRow({ turn }: { turn: Turn }) {
   );
 }
 
+function AutoContinueCountdownBar({
+  pending,
+  onCancel,
+}: {
+  pending: AutoContinuePendingState;
+  onCancel?: () => void;
+}) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    setNow(Date.now());
+    const id = window.setInterval(() => setNow(Date.now()), 250);
+    return () => window.clearInterval(id);
+  }, [pending.nextRetryAt]);
+
+  const remainingSec = Math.max(0, Math.ceil((pending.nextRetryAt - now) / 1000));
+  return (
+    <div
+      style={{
+        marginTop: 8,
+        paddingTop: 8,
+        borderTop: '1px solid rgb(var(--c-line) / 0.7)',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: 10,
+        flexWrap: 'wrap',
+        fontSize: 12,
+        color: 'var(--muted)',
+      }}
+      role="status"
+      aria-live="polite"
+    >
+      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontVariantNumeric: 'tabular-nums' }}>
+        <RefreshCw className="ic spin" style={{ width: 13, height: 13, color: 'rgb(var(--c-accent))' }} aria-hidden="true" />
+        <span>
+          Auto Continue ({pending.reason}) in{' '}
+          <b style={{ color: 'rgb(var(--c-ink))' }}>{remainingSec}s</b> · Retry {pending.attempt}/{pending.maxRetries}
+        </span>
+      </span>
+      {onCancel ? (
+        <button
+          type="button"
+          onClick={onCancel}
+          className="btn ghost xs"
+          style={{ flexShrink: 0, fontSize: 11.5 }}
+          aria-label="Cancel Auto Continue"
+        >
+          <X className="ic" style={{ width: 12, height: 12 }} aria-hidden="true" />
+          Cancel
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
 export const MessageRow = memo(function MessageRow({
   turn,
   isLast,
@@ -326,7 +383,10 @@ export const MessageRow = memo(function MessageRow({
   onDeleteTurn,
   onClearOutput,
   onClearReasoning,
+  onDeleteToolCall,
   onContinue,
+  autoContinuePending,
+  onCancelAutoContinue,
   onFullscreenVisual,
   onEditAssistantSegments,
   foldedHarnessEvents,
@@ -344,7 +404,10 @@ export const MessageRow = memo(function MessageRow({
   onDeleteTurn: (turnId: string) => void;
   onClearOutput: (turnId: string) => void;
   onClearReasoning: (turnId: string) => void;
+  onDeleteToolCall: (turnId: string, segmentId: string, toolCallId?: string) => void;
   onContinue: () => void;
+  autoContinuePending?: AutoContinuePendingState;
+  onCancelAutoContinue?: () => void;
   onFullscreenVisual: (visual: VisualSpec) => void;
   onEditAssistantSegments: (turnId: string, content: string, segments?: TurnSegment[]) => void;
   foldedHarnessEvents?: TurnHarnessEvent[];
@@ -366,6 +429,15 @@ export const MessageRow = memo(function MessageRow({
   const runActive = streaming && isLast;
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState('');
+  const compactionCheckpointIndex = turn.compactionMeta?.checkpointIndex;
+  const handleDeleteCompaction = useCallback(() => {
+    const activeConversationId = useStore.getState().activeId;
+    if (!activeConversationId) return;
+    void useStore.getState().deleteCompactionCheckpoint(activeConversationId, {
+      turnId: turn.id,
+      checkpointIndex: compactionCheckpointIndex,
+    });
+  }, [turn.id, compactionCheckpointIndex]);
 
   if (turn.kind === 'compaction') {
     return (
@@ -373,14 +445,7 @@ export const MessageRow = memo(function MessageRow({
         <CompactionCard
           turn={turn}
           live={compactingLive && !turn.compactionMeta}
-          onDelete={() => {
-            const activeConversationId = useStore.getState().activeId;
-            if (!activeConversationId) return;
-            void useStore.getState().deleteCompactionCheckpoint(activeConversationId, {
-              turnId: turn.id,
-              checkpointIndex: turn.compactionMeta?.checkpointIndex,
-            });
-          }}
+          onDelete={handleDeleteCompaction}
         />
       </div>
     );
@@ -585,7 +650,11 @@ export const MessageRow = memo(function MessageRow({
             )}
           </div>
         ) : null}
-        <div className="ub" style={editing ? { width: '85%' } : undefined}>
+        <CollapsibleUserBubble
+          disabled={editing}
+          measureKey={turn.content}
+          style={editing ? { width: '85%' } : undefined}
+        >
           {editing ? (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
               <textarea
@@ -629,7 +698,7 @@ export const MessageRow = memo(function MessageRow({
               (empty message)
             </p>
           ) : null}
-        </div>
+        </CollapsibleUserBubble>
         {!editing && !(streaming && isLast) ? (
           <div
             className="m-acts"
@@ -919,6 +988,7 @@ export const MessageRow = memo(function MessageRow({
                 stopped={turn.finishReason === 'user_stop' || turn.finishReason === 'aborted'}
                 waitingPermission={waitingPermission}
                 onClearReasoning={onClearReasoning}
+                onDeleteToolCall={onDeleteToolCall}
                 onFullscreenVisual={onFullscreenVisual}
                 suppressVisual={pillLayout.hoistedVisualSegment}
                 supersededVisualSegments={pillLayout.supersededVisualSegments}
@@ -978,6 +1048,11 @@ export const MessageRow = memo(function MessageRow({
                   <ToolCallCard
                     call={segment}
                     running={isLast && streaming && segment.summary === undefined}
+                    onDelete={
+                      !turnRunning
+                        ? () => onDeleteToolCall(turn.id, segment.id, segment.toolCallId)
+                        : undefined
+                    }
                   />
                   {segment.visual && !isSupersededVisual(segment, lastVisualSegmentById) ? (
                     <VisualCard visual={segment.visual} onFullscreen={onFullscreenVisual} />
@@ -1023,7 +1098,7 @@ export const MessageRow = memo(function MessageRow({
                 style={{ marginTop: 2, color: 'rgb(var(--c-warn))' }}
                 aria-hidden="true"
               />
-              <p style={{ margin: 0, fontSize: 13, lineHeight: 1.375, color: 'var(--muted)' }}>
+              <p style={{ margin: 0, flex: 1, minWidth: 0, fontSize: 13, lineHeight: 1.375, color: 'var(--muted)' }}>
                 {FINISH_NOTES[turn.finishReason]}
               </p>
               {!turn.error && isEffectivelyLast && !streaming ? (
@@ -1039,6 +1114,12 @@ export const MessageRow = memo(function MessageRow({
                 </button>
               ) : null}
             </div>
+            {!turn.error && isEffectivelyLast && !streaming && autoContinuePending ? (
+              <AutoContinueCountdownBar
+                pending={autoContinuePending}
+                onCancel={onCancelAutoContinue}
+              />
+            ) : null}
           </div>
         ) : null}
 
@@ -1096,6 +1177,12 @@ export const MessageRow = memo(function MessageRow({
                 </button>
               ) : null}
             </div>
+            {isEffectivelyLast && !streaming && autoContinuePending ? (
+              <AutoContinueCountdownBar
+                pending={autoContinuePending}
+                onCancel={onCancelAutoContinue}
+              />
+            ) : null}
           </div>
         ) : null}
 

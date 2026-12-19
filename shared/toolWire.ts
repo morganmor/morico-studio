@@ -4,10 +4,7 @@
  *    heavy payloads (`content`, `old_string`, `new_string`, `patch`, ...) ALWAYS last.
  * 2. Natural JSON Schema pass-through — schemas go out exactly as the harness authors them,
  *    so each provider handles them with its own native rules.
- * 3. Failed tool-call sanitization for model conversation history (`convo` / `wireMessages`)
- *    so malformed JSON or wrong code payloads never pollute transformer attention while keeping
- *    protocol envelopes (`tool_call_id`, valid JSON `{}`) intact for providers.
- * 4. Casing translators (`snake_case` for Agent wire/prompts, `camelCase` for User UI).
+ * 3. Casing translators (`snake_case` for Agent wire/prompts, `camelCase` for User UI).
  */
 
 export function snakeToCamel(key: string): string {
@@ -71,12 +68,15 @@ const TOP_LOCATOR_KEYS: readonly string[] = [
   'item_selector',
   'next_selector',
   'target',
+  'targets',
   'reference',
   'query',
   'pattern',
   'patterns',
   'glob',
   'globs',
+  'exclude_glob',
+  'exclude_globs',
 ];
 
 /**
@@ -122,6 +122,7 @@ const SCALAR_CONTROL_KEYS: readonly string[] = [
   'max_entries',
   'max_matches',
   'max_files',
+  'max_chars',
   'max_results',
   'max_depth',
   'max_elements',
@@ -143,6 +144,8 @@ const SCALAR_CONTROL_KEYS: readonly string[] = [
   'max_width',
   'concurrency',
   'context',
+  'before_context',
+  'after_context',
   'context_chars',
   'context_lines',
   'timeout_sec',
@@ -163,6 +166,14 @@ const SCALAR_CONTROL_KEYS: readonly string[] = [
   'show_whitespace',
   'whole_lines',
   'case_sensitive',
+  'fixed_strings',
+  'word',
+  'line_regexp',
+  'invert_match',
+  'only_matching',
+  'expand_function',
+  'enclosing',
+  'include_ignored',
   'is_regex',
   'pretty',
   'full',
@@ -507,118 +518,17 @@ export function repairAndOrderToolJson(raw: string): string {
 }
 
 /**
- * Sanitizes tool-call arguments before recording them into the model's conversation history
- * (`convo` in adapters and `wireMessages` in `shared/contextPlan.ts`).
- *
- * - Successful calls (`ok !== false`): returns valid JSON with mandatory `path`-first / `content`-last
- *   ordering so history never teaches `content`-before-`path`.
- * - Failed calls (`ok === false`): strips malformed JSON and wrong/heavy code payloads (`content`,
- *   `old_string`, `new_string`, `patch`, etc.) so transformer attention never treats failed calls as
- *   few-shot truth, while still returning a valid JSON object string (`"{}"` or `{"path":"..."}`)
- *   so providers receive a protocol-valid `arguments` envelope alongside `tool_call_id`.
+ * Parses a JSON tool argument string into an ordered plain object for providers
+ * whose wire format takes an object (`input` / `args`) instead of a JSON string.
  */
-export function sanitizeToolArgsForModelHistory(
-  rawArgs: string | undefined,
-  ok: boolean | undefined,
-  errorCode?: string,
-): string {
-  const raw = rawArgs ?? '{}';
-  if (ok !== false) {
-    return repairAndOrderToolJson(raw);
-  }
-  if (errorCode === 'schema_error' || errorCode === 'not_in_catalogue') {
-    return '{}';
-  }
-  const trimmed = raw.trim();
-  if (!trimmed.startsWith('{')) return '{}';
-  try {
-    const parsed = JSON.parse(trimmed) as unknown;
-    if (!isPlainObject(parsed)) return '{}';
-    const stub: Record<string, unknown> = {};
-    for (const locatorKey of ['path', 'file_path', 'url', 'id'] as const) {
-      const val = parsed[locatorKey];
-      if (typeof val === 'string' && val.trim().length > 0 && val.length <= 200 && !val.includes('\n')) {
-        stub[locatorKey] = val.trim();
-        break;
-      }
-    }
-    return JSON.stringify(stub);
-  } catch {
-    return '{}';
-  }
-}
-
-/**
- * Object-valued counterpart of `sanitizeToolArgsForModelHistory` for Anthropic (`input`)
- * and Gemini (`functionCall.args`).
- */
-export function sanitizeToolArgsObjectForModelHistory(
-  rawArgs: string | undefined,
-  ok: boolean | undefined,
-  errorCode?: string,
-): Record<string, unknown> {
-  const serialized = sanitizeToolArgsForModelHistory(rawArgs, ok, errorCode);
+export function parseOrderedToolArgs(rawArgs: string | undefined): Record<string, unknown> {
+  const serialized = repairAndOrderToolJson(rawArgs ?? '{}');
   try {
     const parsed = JSON.parse(serialized) as unknown;
     return isPlainObject(parsed) ? parsed : {};
   } catch {
     return {};
   }
-}
-
-const MAX_MODEL_ERROR_CHARS = 520;
-
-/**
- * Extracts ONLY the primary root-cause error message for the model when a tool call fails,
- * stripping echoed code blocks, supervisory queues, and multi-KB stack traces while leaving
- * the full diagnostic output intact in User UI & Harness logs.
- */
-export function extractPrimaryToolError(rawText: string, errorCode?: string): string {
-  const trimmed = (rawText ?? '').trim();
-  if (!trimmed) {
-    return errorCode ? `Tool call failed (${errorCode}).` : 'Tool call failed.';
-  }
-
-  // Strip supervisory advisory / work queue tails and fenced code echoes.
-  let cleaned = trimmed
-    .split(/\n──\s+HARNESS\s+/)[0]
-    .replace(/```[\s\S]*?```/g, '[code omitted]')
-    .trim();
-
-  if (
-    errorCode === 'schema_error' ||
-    /Missing required argument|must be of type|must be an integer|Expected shape:/i.test(cleaned)
-  ) {
-    const firstParagraph = cleaned.split(/\r?\n\r?\n/)[0]?.replace(/\s+/g, ' ').trim() ?? cleaned;
-    const hint = /\bpath\b/i.test(firstParagraph)
-      ? ' Put "path" as the FIRST key in JSON before any long "content" field.'
-      : '';
-    const concise = `${firstParagraph}${hint}`;
-    return concise.length > MAX_MODEL_ERROR_CHARS
-      ? `${concise.slice(0, MAX_MODEL_ERROR_CHARS)}…`
-      : concise;
-  }
-
-  const lines = cleaned
-    .split(/\r?\n/)
-    .map((line) => line.trimEnd())
-    .filter((line, idx, arr) => !(line === '' && arr[idx - 1] === ''));
-
-  const kept: string[] = [];
-  let stackFrames = 0;
-  for (const line of lines) {
-    if (/^\s*at\s+\S+/.test(line)) {
-      stackFrames += 1;
-      if (stackFrames > 2) continue;
-    }
-    kept.push(line);
-    if (kept.join('\n').length >= MAX_MODEL_ERROR_CHARS) break;
-  }
-
-  const joined = kept.join('\n').trim() || trimmed;
-  return joined.length > MAX_MODEL_ERROR_CHARS
-    ? `${joined.slice(0, MAX_MODEL_ERROR_CHARS)}…`
-    : joined;
 }
 
 /**

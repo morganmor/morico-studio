@@ -26,3 +26,15 @@ export function noteVisionCall(session: string | undefined): void {
   entry.visionCalls += 1;
   visionPolicy.set(session, entry);
 }
+
+export function revokeImageRead(session: string | undefined, absolute: string): void {
+  if (!session) return;
+  const entry = visionPolicy.get(session);
+  if (!entry) return;
+  entry.readImages.delete(absolute);
+}
+
+export function clearVisionPolicy(session: string | undefined): void {
+  if (!session) return;
+  visionPolicy.delete(session);
+}

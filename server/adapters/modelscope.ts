@@ -30,11 +30,7 @@ import {
   type LoopStopReason,
   type PreparedTools,
 } from '../mcp/loop.js';
-import {
-  extractPrimaryToolError,
-  orderToolJsonString,
-  sanitizeToolArgsForModelHistory,
-} from '../../shared/toolWire.js';
+import { orderToolJsonString } from '../../shared/toolWire.js';
 import {
   createContextMeter,
   createTurnUsageAccumulator,
@@ -1540,32 +1536,14 @@ export async function streamModelScope(
           freeze,
         );
 
-        const outcomeById = new Map<string, { ok: boolean; errorCode?: string }>();
-        for (const output of executed.followUp) {
-          outcomeById.set(String(output.id), {
-            ok: output.ok !== false,
-            errorCode: output.errorCode as string | undefined,
-          });
-        }
-        const sanitizedToolCalls = toolRequests.map((call) => {
-          const outcome = outcomeById.get(call.id);
-          const sanitized = sanitizeToolArgsForModelHistory(
-            call.rawArgs,
-            outcome?.ok,
-            outcome?.errorCode,
-          );
-          return {
-            id: call.id,
-            type: 'function' as const,
-            function: {
-              name: call.name,
-              arguments:
-                outcome?.ok === false
-                  ? sanitized
-                  : encodeToolArgsForModelScopeHistory(call.name, sanitized),
-            },
-          };
-        });
+        const sanitizedToolCalls = toolRequests.map((call) => ({
+          id: call.id,
+          type: 'function' as const,
+          function: {
+            name: call.name,
+            arguments: encodeToolArgsForModelScopeHistory(call.name, call.rawArgs),
+          },
+        }));
         if (sanitizedToolCalls.length > 0) {
           assistantEntry.tool_calls = sanitizedToolCalls;
         }
@@ -1633,11 +1611,7 @@ export async function streamModelScope(
           })),
         );
 
-        const modelToolTexts = executed.followUp.map((output) =>
-          output.ok === false
-            ? extractPrimaryToolError(output.text as string, output.errorCode as string | undefined)
-            : (output.text as string),
-        );
+        const modelToolTexts = executed.followUp.map((output) => String(output.text ?? ''));
         meter.addToolOutputChars(modelToolTexts.reduce((sum, item) => sum + item.length, 0));
         forcedStop = guard.stopReason();
 

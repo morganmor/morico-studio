@@ -17,6 +17,7 @@ import {
   Search,
   SquareTerminal,
   Target,
+  Trash2,
 } from '../icons';
 import type { Turn, TurnSegment } from '../../types';
 import { openBrowserPanelOnce } from '../../lib/api';
@@ -24,7 +25,7 @@ import { diffStatLabel } from '../../lib/diffStat';
 import { formatToolArgsForDisplay, formatToolDisplayName } from '../../lib/toolDisplay';
 import { getToolSegmentMeta, resolveToolDisplayTarget } from '../../lib/toolSegmentMeta';
 import { useStore } from '../../store/useStore';
-import { Modal, cx } from '../ui';
+import { Modal, Tip, cx } from '../ui';
 import { VirtualWindowList } from '../VirtualWindowList';
 import { CollapsePanel, Md, renderableToolImages } from './StreamPrimitives';
 
@@ -265,9 +266,11 @@ export function DiffBlock({ diff }: { diff: string }) {
 export function ToolCallCard({
   call,
   running,
+  onDelete,
 }: {
   call: Extract<TurnSegment, { type: 'tool' }>;
   running: boolean;
+  onDelete?: () => void;
 }) {
   const runningNow = running;
   const [open, setOpen] = useState(false);
@@ -281,110 +284,141 @@ export function ToolCallCard({
     call.args !== undefined || call.summary !== undefined || call.diff !== undefined;
   const progressLine = runningNow && call.summary === undefined ? call.progress : null;
   const target = resolveToolDisplayTarget(call, workspaceName);
+  const displayToolName = formatToolDisplayName(call.toolName);
 
   return (
-    <div className="w-full">
-      <button
-        type="button"
-        onClick={() => hasBody && setOpen((value) => !value)}
-        aria-expanded={open}
+    <div className="tc-block w-full">
+      <div
         className={cx('tc-row', runningNow && 'tc-running')}
         style={{
           display: 'flex',
           width: '100%',
           alignItems: 'center',
-          gap: 6,
+          gap: 4,
           padding: '6px 0',
-          textAlign: 'left',
-          fontFamily: 'var(--f-mono)',
-          fontSize: 11.5,
-          color: 'rgb(var(--c-ink))',
-          cursor: hasBody ? 'pointer' : undefined,
           position: runningNow ? 'relative' : undefined,
           overflow: runningNow ? 'hidden' : undefined,
-          background: 'none',
-          border: 0,
         }}
       >
         {runningNow ? <span className="tc-shimmer" aria-hidden="true" /> : null}
-        {call.ok === false ? (
-          <CircleAlert
-            className="ic"
-            style={{ width: 14, height: 14, flexShrink: 0, color: 'rgb(var(--c-danger))' }}
-            aria-hidden="true"
-          />
-        ) : runningNow ? (
-          <Loader2
-            className="ic spin"
-            style={{ width: 14, height: 14, flexShrink: 0, color: 'rgb(var(--c-accent))' }}
-            aria-hidden="true"
-          />
-        ) : (
-          (() => {
-            const StatusIcon = toolStatusIcon(call.toolName);
-            return (
-              <StatusIcon
-                className="ic"
-                style={{ width: 14, height: 14, flexShrink: 0, color: 'rgb(var(--c-ok))' }}
-                aria-hidden="true"
-              />
-            );
-          })()
-        )}
-        <span style={{ minWidth: 0, flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-          {formatToolDisplayName(call.toolName)}
-          <span style={{ color: 'var(--faint)' }}>
-            {' '}
-            · {target ? `'${target}'` : call.serverName}
+        <button
+          type="button"
+          onClick={() => hasBody && setOpen((value) => !value)}
+          aria-expanded={open}
+          style={{
+            display: 'flex',
+            minWidth: 0,
+            flex: 1,
+            alignItems: 'center',
+            gap: 6,
+            padding: 0,
+            textAlign: 'left',
+            fontFamily: 'var(--f-mono)',
+            fontSize: 11.5,
+            color: 'rgb(var(--c-ink))',
+            cursor: hasBody ? 'pointer' : undefined,
+            background: 'none',
+            border: 0,
+          }}
+        >
+          {call.ok === false ? (
+            <CircleAlert
+              className="ic"
+              style={{ width: 14, height: 14, flexShrink: 0, color: 'rgb(var(--c-danger))' }}
+              aria-hidden="true"
+            />
+          ) : runningNow ? (
+            <Loader2
+              className="ic spin"
+              style={{ width: 14, height: 14, flexShrink: 0, color: 'rgb(var(--c-accent))' }}
+              aria-hidden="true"
+            />
+          ) : (
+            (() => {
+              const StatusIcon = toolStatusIcon(call.toolName);
+              return (
+                <StatusIcon
+                  className="ic"
+                  style={{ width: 14, height: 14, flexShrink: 0, color: 'rgb(var(--c-ok))' }}
+                  aria-hidden="true"
+                />
+              );
+            })()
+          )}
+          <span style={{ minWidth: 0, flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+            {displayToolName}
+            <span style={{ color: 'var(--faint)' }}>
+              {' '}
+              · {target ? `'${target}'` : call.serverName}
+            </span>
+            {progressLine ? (
+              <span style={{ marginLeft: 8, fontSize: 10.5, color: 'var(--muted)' }}>
+                {progressLine.slice(0, 80)}
+              </span>
+            ) : null}
           </span>
-          {progressLine ? (
-            <span style={{ marginLeft: 8, fontSize: 10.5, color: 'var(--muted)' }}>
-              {progressLine.slice(0, 80)}
-            </span>
-          ) : null}
-        </span>
-        {(() => {
-          if (call.ok === false) return null;
-          const resolved = getToolSegmentMeta(call).lineStat;
-          if (!resolved || (!resolved.added && !resolved.removed)) return null;
-          return (
-            <span
+          {(() => {
+            if (call.ok === false) return null;
+            const resolved = getToolSegmentMeta(call).lineStat;
+            if (!resolved || (!resolved.added && !resolved.removed)) return null;
+            return (
+              <span
+                style={{
+                  marginLeft: 8,
+                  flexShrink: 0,
+                  fontFamily: 'var(--f-mono)',
+                  fontSize: 10.5,
+                  lineHeight: 1,
+                }}
+              >
+                {resolved.added > 0 ? (
+                  <span style={{ color: 'rgb(var(--c-ok))' }}>+{resolved.added}</span>
+                ) : null}
+                {resolved.added > 0 && resolved.removed > 0 ? (
+                  <span style={{ color: 'var(--faint)' }}> </span>
+                ) : null}
+                {resolved.removed > 0 ? (
+                  <span style={{ color: 'rgb(var(--c-danger))' }}>-{resolved.removed}</span>
+                ) : null}
+              </span>
+            );
+          })()}
+          {hasBody ? (
+            <ChevronDown
+              className="chev tc-chev"
               style={{
-                marginLeft: 8,
+                width: 14,
+                height: 14,
                 flexShrink: 0,
-                fontFamily: 'var(--f-mono)',
-                fontSize: 10.5,
-                lineHeight: 1,
+                color: 'var(--faint)',
+                transition: 'opacity .2s, transform .2s',
+                transform: open ? undefined : 'rotate(-90deg)',
+                opacity: open ? 1 : undefined,
               }}
+              aria-hidden="true"
+            />
+          ) : null}
+        </button>
+        {onDelete && !runningNow ? (
+          <Tip
+            label="Delete this tool call & revoke its read receipt"
+            align="end"
+            className="tc-del-wrap"
+          >
+            <button
+              type="button"
+              className="ib xs tc-del"
+              onClick={(event) => {
+                event.stopPropagation();
+                onDelete();
+              }}
+              aria-label={`Delete ${displayToolName} tool call`}
             >
-              {resolved.added > 0 ? (
-                <span style={{ color: 'rgb(var(--c-ok))' }}>+{resolved.added}</span>
-              ) : null}
-              {resolved.added > 0 && resolved.removed > 0 ? (
-                <span style={{ color: 'var(--faint)' }}> </span>
-              ) : null}
-              {resolved.removed > 0 ? (
-                <span style={{ color: 'rgb(var(--c-danger))' }}>-{resolved.removed}</span>
-              ) : null}
-            </span>
-          );
-        })()}
-        {hasBody ? (
-          <ChevronDown
-            className="chev tc-chev"
-            style={{
-              width: 14,
-              height: 14,
-              flexShrink: 0,
-              color: 'var(--faint)',
-              transition: 'opacity .2s, transform .2s',
-              transform: open ? undefined : 'rotate(-90deg)',
-              opacity: open ? 1 : undefined,
-            }}
-            aria-hidden="true"
-          />
+              <Trash2 className="ic" aria-hidden="true" />
+            </button>
+          </Tip>
         ) : null}
-      </button>
+      </div>
       {call.toolName.startsWith('browser_') && call.ok !== false ? (
         <button
           type="button"

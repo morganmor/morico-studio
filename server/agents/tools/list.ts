@@ -1,5 +1,5 @@
 
-import { readdirSync, statSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, statSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import type { HarnessToolResult, AgentToolContext } from './shared.js';
 import {
@@ -261,13 +261,25 @@ export async function listTool(args: Record<string, unknown>, ctx: AgentToolCont
 // A monorepo can hold well over 2k files; walk far enough that grep/glob see it.
 export const WALK_FILE_LIMIT = 25_000;
 
-export function walkFiles(root: string): { files: string[]; truncated: boolean } {
+export interface WalkFilesOptions {
+  includeIgnored?: boolean;
+  maxDepth?: number;
+  maxFiles?: number;
+}
+
+export function walkFiles(
+  root: string,
+  options?: WalkFilesOptions,
+): { files: string[]; truncated: boolean } {
   const files: string[] = [];
   let truncated = false;
+  const includeIgnored = options?.includeIgnored === true;
+  const maxDepth = options?.maxDepth ?? 12;
+  const maxFiles = options?.maxFiles ?? WALK_FILE_LIMIT;
 
   const visit = (dir: string, depth: number): void => {
-    if (truncated || depth > 12 || files.length >= WALK_FILE_LIMIT) {
-      truncated = truncated || files.length >= WALK_FILE_LIMIT;
+    if (truncated || depth > maxDepth || files.length >= maxFiles) {
+      truncated = truncated || files.length >= maxFiles;
       return;
     }
     let entries;
@@ -276,14 +288,18 @@ export function walkFiles(root: string): { files: string[]; truncated: boolean }
     } catch {
       return;
     }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    const isRustCrateDir = !includeIgnored && existsSync(path.join(dir, 'Cargo.toml'));
     for (const entry of entries) {
-      if (files.length >= WALK_FILE_LIMIT) {
+      if (files.length >= maxFiles) {
         truncated = true;
         return;
       }
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) {
-        if (!SKIP_DIRS.has(entry.name)) visit(full, depth + 1);
+        if (entry.name === '.git') continue;
+        if (isRustCrateDir && entry.name === 'target') continue;
+        if (includeIgnored || !SKIP_DIRS.has(entry.name)) visit(full, depth + 1);
         continue;
       }
       if (!entry.isFile()) continue;

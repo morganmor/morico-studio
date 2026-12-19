@@ -1,9 +1,5 @@
 import { estimateTokens } from './contextAccounting.js';
-import {
-  extractPrimaryToolError,
-  orderToolJsonString,
-  sanitizeToolArgsForModelHistory,
-} from './toolWire.js';
+import { orderToolJsonString } from './toolWire.js';
 
 export type PlanMessageContentPart =
   | { type: 'text'; text: string }
@@ -434,14 +430,10 @@ function repairPartialArgs(raw: string): string {
 }
 
 function wireToolSegment(segment: { toolName: string; args?: string; summary?: string; ok?: boolean }): string {
-  const safeArgs =
-    segment.ok === false
-      ? sanitizeToolArgsForModelHistory(segment.args, false)
-      : orderToolJsonString(segment.args ?? '');
-  const args = safeArgs === '{}' && segment.ok === false ? '' : shortArgs(safeArgs);
+  const safeArgs = orderToolJsonString(segment.args ?? '');
+  const args = shortArgs(safeArgs);
   const header = `[tool ${segment.toolName}${args ? ` ${args}` : ''} — ${toolSegmentState(segment)}]`;
-  const rawSummary = segment.summary?.trim() ?? '';
-  const summary = segment.ok === false && rawSummary ? extractPrimaryToolError(rawSummary) : rawSummary;
+  const summary = segment.summary?.trim() ?? '';
   return summary ? `${header}\n${summary}` : header;
 }
 
@@ -678,23 +670,14 @@ export function wireMessages(
           name: call.wireName,
           arguments:
             call.ok === false
-              ? sanitizeToolArgsForModelHistory(
-                  call.args || '{}',
-                  false,
-                  /Missing required argument|must be of type|must be an integer/i.test(call.result ?? '')
-                    ? 'schema_error'
-                    : undefined,
-                )
+              ? orderToolJsonString(call.args || '{}')
               : orderToolJsonString(repairPartialArgs(call.args || '{}')),
         },
       })),
     });
     for (const call of pendingCalls) {
       const images = call.images ?? [];
-      const rawResult = call.result ?? '';
-      const text = toolResultContent(
-        call.ok === false ? extractPrimaryToolError(rawResult) : rawResult,
-      );
+      const text = toolResultContent(call.result ?? '');
       messages.push({
         role: 'tool',
         content: images.length

@@ -310,6 +310,9 @@ export function Composer({
       if (Array.isArray(snap.disabledTools)) {
         useStore.getState().setSessionDisabledTools(activeChatId, snap.disabledTools);
       }
+      if (snap.shellList && Array.isArray(snap.shellList.entries)) {
+        useStore.getState().setSessionShellList(activeChatId, snap.shellList);
+      }
     } catch (error) {
       showNotice('slash.runFailed', {
         detail: `Failed to load harness lock state: ${error instanceof Error ? error.message : String(error)}`,

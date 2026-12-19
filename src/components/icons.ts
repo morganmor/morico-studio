@@ -221,6 +221,11 @@ import Hand__raw from 'lucide-react/dist/esm/icons/hand.js';
 const Hand = Hand__raw as unknown as LucideIcon;
 export { Hand };
 
+import HardDrive__raw from 'lucide-react/dist/esm/icons/hard-drive.js';
+
+const HardDrive = HardDrive__raw as unknown as LucideIcon;
+export { HardDrive };
+
 import History__raw from 'lucide-react/dist/esm/icons/history.js';
 
 const History = History__raw as unknown as LucideIcon;
@@ -385,6 +390,11 @@ import Pin__raw from 'lucide-react/dist/esm/icons/pin.js';
 
 const Pin = Pin__raw as unknown as LucideIcon;
 export { Pin };
+
+import Pipette__raw from 'lucide-react/dist/esm/icons/pipette.js';
+
+const Pipette = Pipette__raw as unknown as LucideIcon;
+export { Pipette };
 
 import Play__raw from 'lucide-react/dist/esm/icons/play.js';
 

@@ -227,22 +227,30 @@ export function functionMetrics(content: string, fileName: string): FunctionMetr
 }
 
 
-export function enclosingSymbol(content: string, fileName: string, line: number): string | null {
+export interface EnclosingSpan {
+  breadcrumb: string;
+  from: number;
+  to: number;
+}
+
+export function enclosingSymbolSpan(content: string, fileName: string, line: number): EnclosingSpan | null {
   const sourceFile = safeCreateSourceFile(content, fileName);
   if (!sourceFile) return null;
-  let best: { breadcrumb: string; length: number } | null = null;
+  let best: { breadcrumb: string; from: number; to: number; length: number } | null = null;
   const visit = (node: ts.Node, parents: string[]): void => {
     let name = '';
     if (ts.isFunctionDeclaration(node) || ts.isMethodDeclaration(node)) name = node.name ? node.name.getText() : '';
     else if (ts.isClassDeclaration(node)) name = node.name ? node.name.getText() : '';
-    else if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)) name = node.name.getText();
+    else if (ts.isInterfaceDeclaration(node) || ts.isTypeAliasDeclaration(node) || ts.isEnumDeclaration(node)) {
+      name = node.name.getText();
+    } else if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)) name = node.name.getText();
     if (name) {
       const startLine = offsetToLine(content, node.getStart(sourceFile));
       const endLine = offsetToLine(content, node.getEnd());
       if (line >= startLine && line <= endLine) {
         const length = endLine - startLine;
-        if (!best || length < (best as { length: number }).length) {
-          best = { breadcrumb: [...parents, name].join(' › '), length };
+        if (!best || length < best.length) {
+          best = { breadcrumb: [...parents, name].join(' › '), from: startLine, to: endLine, length };
         }
         node.forEachChild((c) => visit(c, [...parents, name]));
         return;
@@ -251,6 +259,9 @@ export function enclosingSymbol(content: string, fileName: string, line: number)
     node.forEachChild((c) => visit(c, name ? [...parents, name] : parents));
   };
   visit(sourceFile, []);
-  if (best !== null) return (best as { breadcrumb: string }).breadcrumb;
-  return null;
+  return best ? { breadcrumb: (best as { breadcrumb: string; from: number; to: number }).breadcrumb, from: (best as { from: number }).from, to: (best as { to: number }).to } : null;
+}
+
+export function enclosingSymbol(content: string, fileName: string, line: number): string | null {
+  return enclosingSymbolSpan(content, fileName, line)?.breadcrumb ?? null;
 }

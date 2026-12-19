@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Check, ChevronLeft, ChevronRight, Copy, FileText, Loader2, Search, ShieldAlert, X } from './icons';
 
 import {
@@ -7,9 +7,9 @@ import {
   normalizeFilePathForMatch,
   type TodoContract,
 } from '../../shared/todoContract';
-import type { TodoContractSubmittedFile } from '../types';
+import type { GateAutoDecisionMode, TodoContractSubmittedFile, TodoScopeAddFile } from '../types';
 import { useStore } from '../store/useStore';
-import { fetchHarnessGateAutoDecisionApi, fetchPendingOperatorGates } from '../lib/api';
+import { fetchPendingOperatorGates } from '../lib/api';
 import {
   EMPTY_CONTRACT_DRAFT,
   TodoContractListEditor,
@@ -18,8 +18,291 @@ import {
   renderPathWithBreaks,
   type TodoContractDraft,
 } from './TodoContractFields';
+import { VirtualWindowList, type VirtualScrollTarget } from './VirtualWindowList';
 import { Modal, cx } from './ui';
 import { Markdown } from './Markdown';
+
+const SCOPE_ROW_HEIGHT = 26;
+const SCOPE_ROW_GAP = 4;
+const SCOPE_MAX_HEIGHT = 170;
+const SCOPE_REQUESTED_ROW_HEIGHT = 28;
+const SCOPE_REQUESTED_ROW_GAP = 5;
+const SCOPE_REQUESTED_MAX_HEIGHT = 150;
+const SCOPE_WINDOW_THRESHOLD = 12;
+const SCOPE_SEARCH_THRESHOLD = 16;
+
+const GateAutoCountdownStatus = memo(function GateAutoCountdownStatus({
+  gateId,
+  pendingCount,
+  effectiveAutoMode,
+  autoDeadlineAt,
+  willAutoDeclineDanger,
+  willAutoDeclineChecks,
+  onExpiredResync,
+}: {
+  gateId: string;
+  pendingCount: number;
+  effectiveAutoMode: GateAutoDecisionMode;
+  autoDeadlineAt: number | null;
+  willAutoDeclineDanger: boolean;
+  willAutoDeclineChecks: boolean;
+  onExpiredResync: () => void;
+}) {
+  const [remainingAutoSec, setRemainingAutoSec] = useState<number | null>(() =>
+    autoDeadlineAt !== null ? Math.max(0, Math.ceil((autoDeadlineAt - Date.now()) / 1000)) : null,
+  );
+  const resyncedExpiredGateRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    resyncedExpiredGateRef.current = null;
+    setRemainingAutoSec(
+      autoDeadlineAt !== null ? Math.max(0, Math.ceil((autoDeadlineAt - Date.now()) / 1000)) : null,
+    );
+  }, [gateId, autoDeadlineAt]);
+
+  // Display-only countdown synced with the server's authoritative 60s timer.
+  // Isolated here so 250ms ticks never re-render heavy gate bodies.
+  useEffect(() => {
+    if (!gateId || effectiveAutoMode === 'off' || autoDeadlineAt === null) return;
+    const tick = () => {
+      const now = Date.now();
+      const nextSec = Math.max(0, Math.ceil((autoDeadlineAt - now) / 1000));
+      setRemainingAutoSec((prev) => (prev === nextSec ? prev : nextSec));
+      if (now >= autoDeadlineAt + 1_500 && resyncedExpiredGateRef.current !== gateId) {
+        resyncedExpiredGateRef.current = gateId;
+        onExpiredResync();
+      }
+    };
+    tick();
+    const timer = window.setInterval(tick, 250);
+    return () => window.clearInterval(timer);
+  }, [gateId, effectiveAutoMode, autoDeadlineAt, onExpiredResync]);
+
+  return (
+    <span
+      style={{
+        marginRight: 'auto',
+        fontSize: 11,
+        color: willAutoDeclineDanger
+          ? 'rgb(var(--c-danger))'
+          : effectiveAutoMode === 'reject' || willAutoDeclineChecks
+            ? 'rgb(var(--c-warn))'
+            : effectiveAutoMode === 'accept'
+              ? 'rgb(var(--c-ok))'
+              : 'var(--faint)',
+      }}
+    >
+      {pendingCount > 1 ? `${pendingCount} gate(s) pending · ` : ''}
+      {willAutoDeclineDanger
+        ? `Auto-Decline in ${remainingAutoSec ?? 60}s (dangerous command blocked despite Auto-Accept).`
+        : willAutoDeclineChecks
+          ? `Auto-Decline in ${remainingAutoSec ?? 60}s (delivery checks not met).`
+          : effectiveAutoMode === 'accept'
+            ? `Auto-Accept in ${remainingAutoSec ?? 60}s if no response.`
+            : effectiveAutoMode === 'reject'
+              ? `Auto-Decline in ${remainingAutoSec ?? 60}s if no response.`
+              : 'The agent is paused until you decide — there is no timeout.'}
+    </span>
+  );
+});
+
+const TodoScopeRequestedList = memo(function TodoScopeRequestedList({
+  requestedFiles,
+}: {
+  requestedFiles: readonly TodoScopeAddFile[];
+}) {
+  const [query, setQuery] = useState('');
+  const [scrollTarget, setScrollTarget] = useState<VirtualScrollTarget | null>(null);
+  const trimmed = query.trim().toLowerCase();
+  const mountedRef = useRef(false);
+
+  const filtered = useMemo(() => {
+    if (!trimmed) return requestedFiles;
+    return requestedFiles.filter((entry) => entry.file.toLowerCase().includes(trimmed));
+  }, [requestedFiles, trimmed]);
+
+  useEffect(() => {
+    if (!mountedRef.current) {
+      mountedRef.current = true;
+      return;
+    }
+    setScrollTarget((prev) => ({ index: 0, token: (prev?.token ?? 0) + 1 }));
+  }, [trimmed]);
+
+  const getKey = useCallback((entry: TodoScopeAddFile, idx: number) => `${idx}:${entry.file}`, []);
+
+  const renderRequestedRow = useCallback(
+    (requested: TodoScopeAddFile) => (
+      <div className="gate-scope-req-row" title={requested.file}>
+        <code className="gate-scope-vrow-text">{requested.file}</code>
+        <span className={cx('gate-scope-status-pill', requested.fileExists ? 'ok' : 'warn')}>
+          {requested.fileExists ? 'On disk' : 'Not created yet'}
+        </span>
+      </div>
+    ),
+    [],
+  );
+
+  if (requestedFiles.length === 1) {
+    const requested = requestedFiles[0];
+    return (
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
+        <span style={{ fontSize: 11, fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.04em', color: 'var(--faint)' }}>
+          Requested scope file
+        </span>
+        <span style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <code style={{ fontFamily: 'var(--f-mono)', fontSize: 12.5, fontWeight: 600, color: 'rgb(var(--c-ink))', overflowWrap: 'break-word', wordBreak: 'normal' }}>
+            {renderPathWithBreaks(requested.file)}
+          </code>
+          <span className={cx('gate-scope-status-pill', requested.fileExists ? 'ok' : 'warn')}>
+            {requested.fileExists ? 'On disk' : 'Not created yet'}
+          </span>
+        </span>
+      </div>
+    );
+  }
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 5, minWidth: 0 }}>
+      <div className="todop-scope-head">
+        <span style={{ fontSize: 11, fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.04em', color: 'var(--faint)', whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' }}>
+          Requested scope files ({trimmed ? `${filtered.length}/${requestedFiles.length}` : requestedFiles.length})
+        </span>
+        {requestedFiles.length >= SCOPE_SEARCH_THRESHOLD ? (
+          <div className="todop-vsearch">
+            <Search className="ic" style={{ width: 11, height: 11, color: 'var(--faint)', flexShrink: 0 }} aria-hidden="true" />
+            <input
+              type="text"
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              placeholder="Filter requested files…"
+              aria-label="Filter requested scope files"
+            />
+            {query ? (
+              <button
+                type="button"
+                className="todop-vsearch-clear"
+                aria-label="Clear requested files filter"
+                onClick={() => setQuery('')}
+              >
+                <X className="ic" style={{ width: 10, height: 10 }} aria-hidden="true" />
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+      <div className="gate-scope-box">
+        {filtered.length === 0 ? (
+          <span style={{ fontSize: 11, color: 'var(--faint)', padding: '4px 2px' }}>
+            No requested files match &ldquo;{query.trim()}&rdquo;.
+          </span>
+        ) : (
+          <VirtualWindowList
+            items={filtered}
+            itemHeight={SCOPE_REQUESTED_ROW_HEIGHT}
+            gap={SCOPE_REQUESTED_ROW_GAP}
+            maxHeight={SCOPE_REQUESTED_MAX_HEIGHT}
+            overscan={5}
+            windowThreshold={SCOPE_WINDOW_THRESHOLD}
+            className="gate-scope-vlist panel-scroll"
+            ariaLabel="Requested scope files"
+            getKey={getKey}
+            renderItem={renderRequestedRow}
+            scrollToIndex={scrollTarget}
+          />
+        )}
+      </div>
+    </div>
+  );
+});
+
+const TodoScopeApprovedList = memo(function TodoScopeApprovedList({
+  scopeFiles,
+}: {
+  scopeFiles: readonly string[];
+}) {
+  const [query, setQuery] = useState('');
+  const [scrollTarget, setScrollTarget] = useState<VirtualScrollTarget | null>(null);
+  const trimmed = query.trim().toLowerCase();
+  const mountedRef = useRef(false);
+
+  const filtered = useMemo(() => {
+    if (!trimmed) return scopeFiles;
+    return scopeFiles.filter((file) => file.toLowerCase().includes(trimmed));
+  }, [scopeFiles, trimmed]);
+
+  useEffect(() => {
+    if (!mountedRef.current) {
+      mountedRef.current = true;
+      return;
+    }
+    setScrollTarget((prev) => ({ index: 0, token: (prev?.token ?? 0) + 1 }));
+  }, [trimmed]);
+
+  const getKey = useCallback((scopeFile: string, idx: number) => `${idx}:${scopeFile}`, []);
+
+  const renderScopeRow = useCallback(
+    (scopeFile: string) => (
+      <div className="gate-scope-vrow" title={scopeFile}>
+        <code className="gate-scope-vrow-text">{scopeFile}</code>
+      </div>
+    ),
+    [],
+  );
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 5, minWidth: 0 }}>
+      <div className="todop-scope-head">
+        <span style={{ fontSize: 12, color: 'var(--muted)', whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' }}>
+          Approved scope ({trimmed ? `${filtered.length}/${scopeFiles.length}` : scopeFiles.length} file{scopeFiles.length === 1 ? '' : 's'}):
+        </span>
+        {scopeFiles.length >= SCOPE_SEARCH_THRESHOLD ? (
+          <div className="todop-vsearch">
+            <Search className="ic" style={{ width: 11, height: 11, color: 'var(--faint)', flexShrink: 0 }} aria-hidden="true" />
+            <input
+              type="text"
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              placeholder="Filter scope files…"
+              aria-label="Filter approved scope files"
+            />
+            {query ? (
+              <button
+                type="button"
+                className="todop-vsearch-clear"
+                aria-label="Clear approved scope filter"
+                onClick={() => setQuery('')}
+              >
+                <X className="ic" style={{ width: 10, height: 10 }} aria-hidden="true" />
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+      <div className="gate-scope-box">
+        {filtered.length === 0 ? (
+          <span style={{ fontSize: 11, color: 'var(--faint)', padding: '4px 2px' }}>
+            No approved scope files match &ldquo;{query.trim()}&rdquo;.
+          </span>
+        ) : (
+          <VirtualWindowList
+            items={filtered}
+            itemHeight={SCOPE_ROW_HEIGHT}
+            gap={SCOPE_ROW_GAP}
+            maxHeight={SCOPE_MAX_HEIGHT}
+            overscan={5}
+            windowThreshold={SCOPE_WINDOW_THRESHOLD}
+            className="gate-scope-vlist panel-scroll"
+            ariaLabel="Approved scope files"
+            getKey={getKey}
+            renderItem={renderScopeRow}
+            scrollToIndex={scrollTarget}
+          />
+        )}
+      </div>
+    </div>
+  );
+});
 
 function formatByteSize(bytes: number): string {
   if (bytes >= 1_000_000) return `${(bytes / 1_000_000).toFixed(1)} MB`;
@@ -30,7 +313,6 @@ function formatByteSize(bytes: number): string {
 export function AgentOperatorGateDialog() {
   const gates = useStore((state) => state.pendingOperatorGates);
   const setPendingOperatorGates = useStore((state) => state.setPendingOperatorGates);
-  const setGateAutoDecision = useStore((state) => state.setGateAutoDecision);
   const resolveOperatorGate = useStore((state) => state.resolveOperatorGate);
   const showNotice = useStore((state) => state.showNotice);
 
@@ -47,11 +329,6 @@ export function AgentOperatorGateDialog() {
 
   useEffect(() => {
     let cancelled = false;
-    void fetchHarnessGateAutoDecisionApi()
-      .then((serverMode) => {
-        if (!cancelled) setGateAutoDecision(serverMode);
-      })
-      .catch(() => undefined);
     const sync = async () => {
       const startedAt = Date.now();
       try {
@@ -79,7 +356,7 @@ export function AgentOperatorGateDialog() {
       cancelled = true;
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [setGateAutoDecision, setPendingOperatorGates, showNotice]);
+  }, [setPendingOperatorGates, showNotice]);
 
   const gate = gates[0];
   const gateId = gate?.id;
@@ -90,37 +367,14 @@ export function AgentOperatorGateDialog() {
   const effectiveAutoMode = gate?.autoDecision ?? 'off';
   const autoDeadlineAt =
     effectiveAutoMode !== 'off' && typeof gate?.autoDecisionAt === 'number' ? gate.autoDecisionAt : null;
-  const [countdownNow, setCountdownNow] = useState(() => Date.now());
-  const resyncedExpiredGateRef = useRef<string | null>(null);
 
-  useEffect(() => {
-    resyncedExpiredGateRef.current = null;
-    setCountdownNow(Date.now());
-  }, [gateId, autoDeadlineAt]);
-
-  // Display-only countdown synced with the server's authoritative 60s timer.
-  // The client never auto-fires decisions, preventing stale-state instant accepts.
-  useEffect(() => {
-    if (!gate || !gateId || effectiveAutoMode === 'off' || autoDeadlineAt === null) return;
-    const tick = () => {
-      const now = Date.now();
-      setCountdownNow(now);
-      if (now >= autoDeadlineAt + 1_500 && resyncedExpiredGateRef.current !== gateId) {
-        resyncedExpiredGateRef.current = gateId;
-        void fetchPendingOperatorGates()
-          .then((fetched) => {
-            setPendingOperatorGates(fetched);
-          })
-          .catch(() => undefined);
-      }
-    };
-    tick();
-    const timer = window.setInterval(tick, 250);
-    return () => window.clearInterval(timer);
-  }, [gate, gateId, effectiveAutoMode, autoDeadlineAt, setPendingOperatorGates]);
-
-  const remainingAutoSec =
-    autoDeadlineAt !== null ? Math.max(0, Math.ceil((autoDeadlineAt - countdownNow) / 1000)) : null;
+  const resyncExpiredGates = useCallback(() => {
+    void fetchPendingOperatorGates()
+      .then((fetched) => {
+        setPendingOperatorGates(fetched);
+      })
+      .catch(() => undefined);
+  }, [setPendingOperatorGates]);
 
   useEffect(() => {
     setReason('');
@@ -253,6 +507,7 @@ export function AgentOperatorGateDialog() {
   const isTodoDelivery = gate.kind === 'todo_delivery_review' && Boolean(todoDeliveryPayload);
   const isTodoScope = gate.kind === 'todo_scope_add_review' && Boolean(todoScopePayload);
   const isForceShell = gate.kind === 'force_shell_review' && Boolean(forceShellPayload);
+  const isDangerousForceShell = Boolean(isForceShell && forceShellPayload?.isDangerous);
   const isSplitReview = isTodoContract || isTodoDelivery;
 
   const title = isForceShell && forceShellPayload
@@ -357,6 +612,9 @@ export function AgentOperatorGateDialog() {
     </span>
   );
 
+  const willAutoDeclineDanger = effectiveAutoMode === 'accept' && isDangerousForceShell;
+  const willAutoDeclineChecks = effectiveAutoMode === 'accept' && isSplitReview && !canAcceptContract;
+
   return (
     <Modal
       open
@@ -365,27 +623,15 @@ export function AgentOperatorGateDialog() {
       size={isSplitReview ? 'review-split' : ''}
       footer={
         <>
-          <span
-            style={{
-              marginRight: 'auto',
-              fontSize: 11,
-              color:
-                effectiveAutoMode === 'accept'
-                  ? 'rgb(var(--c-ok))'
-                  : effectiveAutoMode === 'reject'
-                    ? 'rgb(var(--c-warn))'
-                    : 'var(--faint)',
-            }}
-          >
-            {gates.length > 1 ? `${gates.length} gate(s) pending · ` : ''}
-            {effectiveAutoMode === 'accept'
-              ? isSplitReview && !canAcceptContract
-                ? `Auto-Decline in ${remainingAutoSec ?? 60}s (delivery checks not met).`
-                : `Auto-Accept in ${remainingAutoSec ?? 60}s if no response.`
-              : effectiveAutoMode === 'reject'
-                ? `Auto-Decline in ${remainingAutoSec ?? 60}s if no response.`
-                : 'The agent is paused until you decide — there is no timeout.'}
-          </span>
+          <GateAutoCountdownStatus
+            gateId={gate.id}
+            pendingCount={gates.length}
+            effectiveAutoMode={effectiveAutoMode}
+            autoDeadlineAt={autoDeadlineAt}
+            willAutoDeclineDanger={willAutoDeclineDanger}
+            willAutoDeclineChecks={willAutoDeclineChecks}
+            onExpiredResync={resyncExpiredGates}
+          />
           <button
             type="button"
             className="btn danger sm"
@@ -1222,6 +1468,36 @@ export function AgentOperatorGateDialog() {
               gap: 10,
             }}
           >
+            {forceShellPayload.isDangerous ? (
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'flex-start',
+                  gap: 8,
+                  padding: '8px 10px',
+                  borderRadius: 'var(--r-sm)',
+                  border: '1px solid rgb(var(--c-danger) / 0.45)',
+                  background: 'rgb(var(--c-danger) / 0.08)',
+                  color: 'rgb(var(--c-danger))',
+                  fontSize: 11.5,
+                  lineHeight: 1.45,
+                }}
+              >
+                <ShieldAlert className="ic" style={{ width: 14, height: 14, marginTop: 2, flexShrink: 0 }} aria-hidden="true" />
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <div style={{ fontWeight: 600 }}>
+                    Dangerous command detected
+                    {forceShellPayload.dangerReason ? `: ${forceShellPayload.dangerReason}` : ' (matched dangerousCommands.ts)'}
+                  </div>
+                  {effectiveAutoMode === 'accept' ? (
+                    <div style={{ marginTop: 2, color: 'rgb(var(--c-ink))' }}>
+                      Auto-Accept is overridden for safety — this request will be <strong>Auto-Declined</strong> when the timer expires unless you explicitly click Accept.
+                    </div>
+                  ) : null}
+                </div>
+              </div>
+            ) : null}
+
             {forceShellPayload.command ? (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
                 <span style={{ fontSize: 11, fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.04em', color: 'var(--faint)' }}>
@@ -1371,38 +1647,7 @@ export function AgentOperatorGateDialog() {
               </span>
             </div>
 
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
-              <span style={{ fontSize: 11, fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.04em', color: 'var(--faint)' }}>
-                Requested scope file{todoScopePayload.requestedFiles.length === 1 ? '' : `s (${todoScopePayload.requestedFiles.length})`}
-              </span>
-              <div
-                className="panel-scroll"
-                style={{ display: 'flex', flexDirection: 'column', gap: 5, maxHeight: 150, overflowY: 'auto', overscrollBehavior: 'contain', paddingRight: 4 }}
-              >
-                {todoScopePayload.requestedFiles.map((requested) => (
-                  <span key={requested.file} style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                    <code style={{ fontFamily: 'var(--f-mono)', fontSize: 12.5, fontWeight: 600, color: 'rgb(var(--c-ink))', overflowWrap: 'break-word', wordBreak: 'normal' }}>
-                      {renderPathWithBreaks(requested.file)}
-                    </code>
-                    <span
-                      style={{
-                        fontSize: 10,
-                        fontWeight: 700,
-                        letterSpacing: '0.04em',
-                        textTransform: 'uppercase',
-                        padding: '1px 6px',
-                        borderRadius: 999,
-                        border: `1px solid rgb(var(--c-${requested.fileExists ? 'ok' : 'warn'}) / 0.45)`,
-                        background: `rgb(var(--c-${requested.fileExists ? 'ok' : 'warn'}) / 0.12)`,
-                        color: `rgb(var(--c-${requested.fileExists ? 'ok' : 'warn'}))`,
-                      }}
-                    >
-                      {requested.fileExists ? 'On disk' : 'Not created yet'}
-                    </span>
-                  </span>
-                ))}
-              </div>
-            </div>
+            <TodoScopeRequestedList key={`req-${gate.id}`} requestedFiles={todoScopePayload.requestedFiles} />
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
               <span style={{ fontSize: 11, fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.04em', color: 'var(--faint)' }}>Current write allowance</span>
@@ -1413,21 +1658,7 @@ export function AgentOperatorGateDialog() {
                 </code>
               </span>
               {todoScopePayload.scopeFiles.length > 0 ? (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 5, minWidth: 0 }}>
-                  <span style={{ fontSize: 12, color: 'var(--muted)' }}>
-                    Approved scope ({todoScopePayload.scopeFiles.length} file{todoScopePayload.scopeFiles.length === 1 ? '' : 's'}):
-                  </span>
-                  <div className="gate-scope-scroll panel-scroll">
-                    {todoScopePayload.scopeFiles.map((scopeFile) => (
-                      <code
-                        key={scopeFile}
-                        style={{ fontFamily: 'var(--f-mono)', fontSize: 11, color: 'rgb(var(--c-ink))', background: 'rgb(var(--c-elev))', borderRadius: 6, padding: '2px 6px', maxWidth: '100%' }}
-                      >
-                        {renderPathWithBreaks(scopeFile)}
-                      </code>
-                    ))}
-                  </div>
-                </div>
+                <TodoScopeApprovedList key={`scope-${gate.id}`} scopeFiles={todoScopePayload.scopeFiles} />
               ) : (
                 <span style={{ fontSize: 12, color: 'var(--muted)' }}>No approved scope files yet.</span>
               )}

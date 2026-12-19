@@ -1,5 +1,5 @@
-import { memo, useEffect, useRef, useState } from 'react';
-import type { ReactNode } from 'react';
+import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import type { CSSProperties, KeyboardEvent, MouseEvent, ReactNode } from 'react';
 import { Check, Clock3, Copy, Loader2, Waypoints } from '../icons';
 import type { TurnSegment, TurnSteerPart } from '../../types';
 import { attachmentRefUrl, renderableRefUrl } from '../../lib/api';
@@ -128,6 +128,108 @@ export function CollapsePanel({
   );
 }
 
+const USER_BUBBLE_COLLAPSED_MAX_PX = 300;
+const USER_BUBBLE_PADDING_Y_PX = 16;
+const USER_BUBBLE_VISIBLE_BODY_PX = USER_BUBBLE_COLLAPSED_MAX_PX - USER_BUBBLE_PADDING_Y_PX;
+const USER_BUBBLE_OVERFLOW_THRESHOLD_PX = USER_BUBBLE_VISIBLE_BODY_PX + 28;
+
+export function CollapsibleUserBubble({
+  children,
+  className,
+  style,
+  disabled = false,
+  measureKey,
+}: {
+  children: ReactNode;
+  className?: string;
+  style?: CSSProperties;
+  disabled?: boolean;
+  measureKey?: string;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const [overflows, setOverflows] = useState(false);
+  const bubbleRef = useRef<HTMLDivElement>(null);
+  const bodyRef = useRef<HTMLDivElement>(null);
+
+  useLayoutEffect(() => {
+    if (disabled) {
+      setOverflows(false);
+      return;
+    }
+    const bodyEl = bodyRef.current;
+    if (!bodyEl) return;
+
+    const measure = () => {
+      const next = bodyEl.scrollHeight > USER_BUBBLE_OVERFLOW_THRESHOLD_PX;
+      setOverflows((prev) => (prev === next ? prev : next));
+    };
+
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(bodyEl);
+    return () => observer.disconnect();
+  }, [disabled, measureKey]);
+
+  const collapsible = !disabled && overflows;
+  const clipped = collapsible && !expanded;
+
+  const toggleExpanded = () => {
+    if (!collapsible) return;
+    setExpanded((prev) => {
+      const next = !prev;
+      if (!next) {
+        const bubble = bubbleRef.current;
+        const scroller = bubble?.closest('.chat-scroll');
+        if (bubble && scroller) {
+          const bubbleRect = bubble.getBoundingClientRect();
+          const scrollerRect = scroller.getBoundingClientRect();
+          if (bubbleRect.top < scrollerRect.top) {
+            requestAnimationFrame(() => {
+              bubble.scrollIntoView({ block: 'nearest' });
+            });
+          }
+        }
+      }
+      return next;
+    });
+  };
+
+  const handleClick = (event: MouseEvent<HTMLDivElement>) => {
+    if (!collapsible) return;
+    const sel = window.getSelection();
+    if (sel && !sel.isCollapsed && sel.toString().trim().length > 0) return;
+    const target = event.target instanceof Element ? event.target : null;
+    if (target?.closest('a, button, input, textarea, summary, [data-no-bubble-toggle]')) return;
+    toggleExpanded();
+  };
+
+  const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (!collapsible || event.target !== event.currentTarget) return;
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault();
+      toggleExpanded();
+    }
+  };
+
+  return (
+    <div
+      ref={bubbleRef}
+      className={cx('ub', className, collapsible && 'is-collapsible', clipped && 'is-clipped')}
+      style={style}
+      onClick={collapsible ? handleClick : undefined}
+      onKeyDown={collapsible ? handleKeyDown : undefined}
+      tabIndex={collapsible ? 0 : undefined}
+      aria-expanded={collapsible ? expanded : undefined}
+    >
+      <div ref={bodyRef} className="ub-body">
+        {children}
+      </div>
+      {clipped ? <div className="ub-veil" aria-hidden="true" /> : null}
+    </div>
+  );
+}
+
 export function PendingSteerBubble({
   text,
   parts,
@@ -161,18 +263,19 @@ export function PendingSteerBubble({
         </div>
       ) : null}
       {text.trim() ? (
-        <div
-          className="ub"
+        <CollapsibleUserBubble
+          measureKey={text}
           style={{
             width: '100%',
             borderRadius: 'var(--r-lg) var(--r-lg) 4px var(--r-lg)',
             borderColor: 'rgb(var(--c-accent) / 0.35)',
             background: 'color-mix(in srgb, var(--c-accent-soft) 60%, rgb(var(--c-field)))',
+            ['--ub-veil-bg' as string]: 'color-mix(in srgb, var(--c-accent-soft) 60%, rgb(var(--c-field)))',
             opacity: 0.96,
           }}
         >
           <Md content={text} breakLines />
-        </div>
+        </CollapsibleUserBubble>
       ) : null}
     </div>
   );
@@ -218,9 +321,9 @@ export function SteerBubble({
         </div>
       ) : null}
       {entry.text.trim() ? (
-        <div className="ub steer-msg-bubble">
+        <CollapsibleUserBubble className="steer-msg-bubble" measureKey={entry.text}>
           <Md content={entry.text} breakLines />
-        </div>
+        </CollapsibleUserBubble>
       ) : null}
     </div>
   );

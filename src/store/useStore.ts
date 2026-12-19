@@ -12,11 +12,14 @@ import type {
   RightPanelMode,
   AgentWorkspaceInfo,
   Accent,
+  AutoContinueConfig,
+  AutoContinuePendingState,
   ChatSettings,
   Conversation,
   ConversationCompaction,
   ConversationMetaPatch,
   ConversationSummary,
+  CustomAccentColor,
   Density,
   FontFamily,
   GateAutoDecisionMode,
@@ -65,7 +68,9 @@ import { isGhostTurn, withSegmentIds } from '../lib/turns';
 import {
   beaconPatchConversationConfig,
   beaconSyncConversations,
+  deleteConversationToolCallApi,
   deleteWallpaperImage,
+  type DeleteToolCallFallbackMeta,
   fetchConversationDetail,
   fetchConversationSummaries,
   fetchWallpaperMeta,
@@ -345,6 +350,7 @@ interface AppState {
   rightPanelMode: RightPanelMode;
   toolsBucketCatalog: import('../types').ToolsBucketEntry[];
   disabledToolsBySession: Record<string, string[]>;
+  shellListBySession: Record<string, import('../types').SessionShellListConfig>;
   
   diffPanelTurnId: string | null;
   
@@ -352,6 +358,7 @@ interface AppState {
   theme: ThemeMode;
   
   accent: Accent;
+  customAccent: CustomAccentColor;
   density: Density;
   
   ambient: boolean;
@@ -366,6 +373,8 @@ interface AppState {
   confirmDel: boolean;
   gateAutoDecision: GateAutoDecisionMode;
   shellKind: ShellKind;
+  autoContinueConfig: AutoContinueConfig;
+  autoContinuePending: Record<string, AutoContinuePendingState>;
   
   pendingConfirmDelete: string | null;
   
@@ -538,6 +547,12 @@ interface AppState {
   ) => void;
   
   trimReasoning: (conversationId: string) => number;
+  deleteToolCall: (
+    conversationId: string,
+    turnId: string,
+    segmentId: string,
+    toolCallId?: string,
+  ) => Promise<void>;
   recomputeContext: (conversationId: string) => Promise<LiveContextTelemetry | null>;
   adoptServerSummary: (summary: ConversationSummary) => void;
   
@@ -570,6 +585,7 @@ interface AppState {
   setRightPanelMode: (mode: RightPanelMode) => void;
   setToolsBucketCatalog: (tools: import('../types').ToolsBucketEntry[]) => void;
   setSessionDisabledTools: (sessionId: string, disabledTools: string[]) => void;
+  setSessionShellList: (sessionId: string, config: import('../types').SessionShellListConfig) => void;
   
   imagePickerWanted: boolean;
   requestImagePicker: () => void;
@@ -584,6 +600,7 @@ interface AppState {
   setDiffDockWidth: (width: number) => void;
   setTheme: (theme: ThemeMode, ev?: { clientX: number; clientY: number }) => void;
   setAccent: (accent: Accent) => void;
+  setCustomAccent: (color: CustomAccentColor, activate?: boolean) => void;
   setDensity: (density: Density) => void;
   setAmbient: (ambient: boolean) => void;
   loadWallpaperAsset: () => Promise<void>;
@@ -597,6 +614,8 @@ interface AppState {
   setConfirmDel: (confirmDel: boolean) => void;
   setGateAutoDecision: (mode: GateAutoDecisionMode) => void;
   setShellKind: (shell: ShellKind) => void;
+  setAutoContinueConfig: (config: AutoContinueConfig) => void;
+  setAutoContinuePending: (conversationId: string, pending: AutoContinuePendingState | null) => void;
   setFontScale: (scale: number) => void;
   setContextScale: (scale: number) => void;
   setContextWidth: (width: number) => void;
@@ -808,6 +827,8 @@ const configuredConversationIds = new Set<string>();
 const configSyncInFlight = new Map<string, Promise<void>>();
 const configEpoch = new Map<string, number>();
 const trimEpoch = new Map<string, number>();
+const toolDeleteEpoch = new Map<string, number>();
+const toolDeleteChain = new Map<string, Promise<void>>();
 const pendingConfigPayloads = new Map<string, ConversationConfigPatchPayload>();
 const pendingConfigTimers = new Map<string, number>();
 const pendingConfigWaiters = new Map<string, Array<() => void>>();
@@ -1990,12 +2011,14 @@ export const useStore = create<AppState>((set, get) => ({
   rightPanelMode: storage.loadRightPanelMode(),
   toolsBucketCatalog: [],
   disabledToolsBySession: {},
+  shellListBySession: {},
   imagePickerWanted: false,
   imageStudioPromptWanted: null,
   diffPanelTurnId: storage.loadDiffPanelTurnId(),
   diffDockWidth: storage.loadDiffDockWidth(),
   theme: storage.loadTheme(),
   accent: storage.loadAccent(),
+  customAccent: storage.loadCustomAccent(),
   density: storage.loadDensity(),
   ambient: storage.loadAmbient(),
   wallpaper: storage.loadWallpaper(),
@@ -2007,6 +2030,8 @@ export const useStore = create<AppState>((set, get) => ({
   confirmDel: storage.loadConfirmDel(),
   gateAutoDecision: storage.loadGateAutoDecision(),
   shellKind: storage.loadShellKind(),
+  autoContinueConfig: storage.loadAutoContinueConfig(),
+  autoContinuePending: {},
   pendingConfirmDelete: null,
   fontScale: 1,
   contextScale: storage.loadContextScale(),
@@ -3514,6 +3539,155 @@ export const useStore = create<AppState>((set, get) => ({
     }
   },
 
+  deleteToolCall: async (conversationId, turnId, segmentId, toolCallId) => {
+    const conversation = get().conversations.find((entry) => entry.id === conversationId);
+    if (!conversation) return;
+    const turn = conversation.turns.find((entry) => entry.id === turnId);
+    if (!turn || !Array.isArray(turn.segments) || turn.segments.length === 0) return;
+
+    const segIndex = turn.segments.findIndex(
+      (segment) =>
+        segment.type === 'tool' &&
+        ((segmentId && segment.id === segmentId) ||
+          (toolCallId && segment.toolCallId === toolCallId)),
+    );
+    if (segIndex < 0) return;
+    const targetSegment = turn.segments[segIndex];
+    if (targetSegment.type !== 'tool') return;
+
+    const effectiveToolCallId = toolCallId ?? targetSegment.toolCallId;
+    const receiptLines: string[] = [];
+    if (typeof targetSegment.summary === 'string' && targetSegment.summary.length > 0) {
+      const lines = targetSegment.summary.split(/\r?\n/);
+      for (let i = 0; i < lines.length && receiptLines.length < 600; i += 1) {
+        const line = lines[i];
+        if (
+          line.startsWith('── ') ||
+          line.startsWith('=== [') ||
+          line.startsWith('[') ||
+          line.startsWith('unchanged ') ||
+          line.includes('is an image (') ||
+          line.includes('NOT a read receipt') ||
+          line.includes('receipts retained for lines')
+        ) {
+          receiptLines.push(line.length > 500 ? line.slice(0, 500) : line);
+        }
+      }
+    }
+    const fallbackMeta: DeleteToolCallFallbackMeta = {
+      ...(effectiveToolCallId ? { toolCallId: effectiveToolCallId } : {}),
+      serverName: targetSegment.serverName,
+      toolName: targetSegment.toolName,
+      ...(typeof targetSegment.args === 'string' ? { args: targetSegment.args } : {}),
+      ...(receiptLines.length > 0 ? { receiptLines } : {}),
+    };
+
+    const keptSegments = turn.segments.filter((_, idx) => idx !== segIndex);
+    const turnBecomesEmpty =
+      keptSegments.length === 0 &&
+      !turn.content?.trim() &&
+      !turn.reasoning?.trim() &&
+      !turn.error?.trim() &&
+      !(turn.steers?.length) &&
+      !(turn.harnessEvents?.length) &&
+      !(turn.injections?.length) &&
+      !turn.mutedMeta &&
+      !turn.outputFrozenMeta;
+
+    const nextRev = (conversation.rev ?? 0) + 1;
+    const nextUpdatedAt = Math.max(Date.now(), conversation.updatedAt + 1);
+    const nextTurns = turnBecomesEmpty
+      ? conversation.turns.filter((entry) => entry.id !== turnId)
+      : conversation.turns.map((entry) =>
+          entry.id === turnId ? { ...entry, segments: keptSegments } : entry,
+        );
+
+    if (turnBecomesEmpty) {
+      markTurnsTombstone([turnId]);
+    }
+
+    const next = get().conversations.map((entry) =>
+      entry.id === conversationId
+        ? {
+            ...entry,
+            turns: nextTurns,
+            rev: nextRev,
+            updatedAt: nextUpdatedAt,
+          }
+        : entry,
+    );
+    set({ conversations: next });
+
+    const isKnownOnServer = serverKnownIds.has(conversationId);
+    const canBypassSync = isKnownOnServer && !syncDirty;
+    if (canBypassSync) {
+      const updatedLocal = next.find((entry) => entry.id === conversationId);
+      if (updatedLocal) {
+        recordConversationTurnsSynced(conversationId, updatedLocal.turns);
+      }
+    } else {
+      if (turnBecomesEmpty) {
+        rememberTurnDeletion(conversationId, [turnId]);
+      }
+      persist(next);
+    }
+
+    const epoch = (toolDeleteEpoch.get(conversationId) ?? 0) + 1;
+    toolDeleteEpoch.set(conversationId, epoch);
+    const prevChain = toolDeleteChain.get(conversationId) ?? Promise.resolve();
+    const run = prevChain
+      .catch(() => undefined)
+      .then(() => (configSyncInFlight.get(conversationId) ?? Promise.resolve()).catch(() => undefined))
+      .then(() => (canBypassSync ? syncInFlight : runServerSync()).catch(() => undefined))
+      .then(async () => {
+        const current = get().conversations.find((entry) => entry.id === conversationId);
+        const result = await deleteConversationToolCallApi(conversationId, {
+          turnId,
+          segmentId: targetSegment.id,
+          ...(effectiveToolCallId ? { toolCallId: effectiveToolCallId } : {}),
+          fallbackMeta,
+          ...(!serverKnownIds.has(conversationId) && current ? { initialConversation: current } : {}),
+        });
+        if (!result) {
+          persist(get().conversations);
+          await runServerSync();
+          await get().recomputeContext(conversationId);
+          return;
+        }
+        if (result.summary) {
+          serverKnownIds.add(result.summary.id);
+          syncedTurnCount.set(result.summary.id, result.summary.turnCount);
+        }
+        if (toolDeleteEpoch.get(conversationId) !== epoch) return;
+        if (result.liveContext) {
+          get().setLiveContext(conversationId, result.liveContext, true);
+        }
+        let adopted: Conversation | undefined;
+        let canMarkSynced = false;
+        useStore.setState((prev) => ({
+          conversations: prev.conversations.map((entry) => {
+            if (entry.id !== conversationId) return entry;
+            const untouched = entry.rev === nextRev;
+            canMarkSynced = untouched;
+            adopted = {
+              ...entry,
+              rev: untouched
+                ? Math.max(entry.rev ?? 0, result.summary?.rev ?? 0)
+                : Math.max(entry.rev ?? 0, (result.summary?.rev ?? 0) + 1),
+              updatedAt: Math.max(entry.updatedAt, result.summary?.updatedAt ?? 0),
+              ...(result.liveContext ? { liveContext: result.liveContext } : {}),
+            };
+            return adopted;
+          }),
+        }));
+        if (adopted && canMarkSynced) {
+          recordConversationSynced(adopted);
+        }
+      });
+    toolDeleteChain.set(conversationId, run);
+    await run;
+  },
+
   trimReasoning: (conversationId) => {
     const conversation = get().conversations.find((entry) => entry.id === conversationId);
     if (!conversation) return 0;
@@ -3814,6 +3988,21 @@ export const useStore = create<AppState>((set, get) => ({
       },
     }));
   },
+  setSessionShellList: (sessionId, config) => {
+    if (!sessionId) return;
+    set((prev) => ({
+      shellListBySession: {
+        ...prev.shellListBySession,
+        [sessionId]: {
+          enabled: config.enabled === true,
+          entries: config.entries.map((entry) => ({
+            ...entry,
+            ...(entry.danger ? { danger: { ...entry.danger } } : {}),
+          })),
+        },
+      },
+    }));
+  },
   requestImagePicker: () => {
     set({ settingsOpen: true, rightPanelMode: 'config', imagePickerWanted: true });
     storage.saveSettingsOpen(true);
@@ -3848,6 +4037,7 @@ export const useStore = create<AppState>((set, get) => ({
       {
         theme,
         accent: state.accent,
+        customAccent: state.customAccent,
         density: state.density,
         ambient: state.ambient,
         fontFamily: state.fontFamily,
@@ -3863,6 +4053,22 @@ export const useStore = create<AppState>((set, get) => ({
   setAccent: (accent) => {
     set({ accent });
     storage.saveAccent(accent);
+  },
+  setCustomAccent: (color, activate = true) => {
+    const normalized: CustomAccentColor = {
+      r: Math.max(0, Math.min(255, Math.round(color.r))),
+      g: Math.max(0, Math.min(255, Math.round(color.g))),
+      b: Math.max(0, Math.min(255, Math.round(color.b))),
+      source: color.source === 'wallpaper' ? 'wallpaper' : 'rgb',
+    };
+    if (activate) {
+      set({ customAccent: normalized, accent: 'custom' });
+      storage.saveCustomAccent(normalized);
+      storage.saveAccent('custom');
+    } else {
+      set({ customAccent: normalized });
+      storage.saveCustomAccent(normalized);
+    }
   },
   setDensity: (density) => {
     set({ density });
@@ -4049,6 +4255,17 @@ export const useStore = create<AppState>((set, get) => ({
     set({ shellKind });
     storage.saveShellKind(shellKind);
   },
+  setAutoContinueConfig: (autoContinueConfig) => {
+    set({ autoContinueConfig });
+    storage.saveAutoContinueConfig(autoContinueConfig);
+  },
+  setAutoContinuePending: (conversationId, pending) =>
+    set((state) => {
+      const autoContinuePending = { ...state.autoContinuePending };
+      if (pending) autoContinuePending[conversationId] = pending;
+      else delete autoContinuePending[conversationId];
+      return { autoContinuePending };
+    }),
   setFontScale: () => {
     set({ fontScale: 1 });
   },

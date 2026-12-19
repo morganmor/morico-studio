@@ -205,7 +205,7 @@ export function assembleCumulativeSummaries(
     injectedCheckpoints.push(cp);
     injectedIndices.push(num);
     totalSummaryTokens += checkpointEffectiveTokens(cp, globalExcluded);
-    summaryBlocks.push(`[Checkpoint ${formatCheckpointLabel(num)} — Summary ${num}]\n${effectiveText}`);
+    summaryBlocks.push(`[Session Note ${num}]\n${effectiveText}`);
   }
 
   const combinedSummary =
@@ -245,7 +245,6 @@ export function buildCompactionSystemInjection(
     bundle.injectedIndices.every((num, idx) => num === idx + 1);
 
   let title: string;
-  let summaryHeaderLine: string;
 
   if (isFullContiguousChain) {
     const lastSummaryNum = bundle.checkpointCount;
@@ -253,7 +252,6 @@ export function buildCompactionSystemInjection(
       lastSummaryNum === 1
         ? `Context injection · Checkpoint 1.0 → ${bundle.activeCheckpointLabel} (Summary 1)`
         : `Context injection · Checkpoints 1.0–${formatCheckpointLabel(lastSummaryNum)} → ${bundle.activeCheckpointLabel} (Summary 1–${lastSummaryNum})`;
-    summaryHeaderLine = `The blocks below carry the cumulative summaries from Checkpoint 1.0 through Checkpoint ${formatCheckpointLabel(lastSummaryNum)} (${lastSummaryNum} ${lastSummaryNum === 1 ? 'summary' : 'summaries'}).`;
   } else {
     const cpRange = formatCheckpointLabelRanges(bundle.injectedIndices);
     const sumRange = formatSummaryIndexRanges(bundle.injectedIndices);
@@ -265,21 +263,16 @@ export function buildCompactionSystemInjection(
       bundle.injectedIndices.length === 1
         ? `Context injection · Checkpoint ${cpRange} → ${bundle.activeCheckpointLabel} (Summary ${sumRange}${activeRatio})`
         : `Context injection · Checkpoints ${cpRange} → ${bundle.activeCheckpointLabel} (Summary ${sumRange}${activeRatio})`;
-    summaryHeaderLine =
-      bundle.injectedIndices.length === 1
-        ? `The block below carries Checkpoint ${cpRange} (Summary ${sumRange}; ${bundle.checkpointCount} of ${bundle.totalCheckpointCount} ${bundle.totalCheckpointCount === 1 ? 'summary' : 'summaries'} injected into context).`
-        : `The blocks below carry the selected checkpoint summaries from Checkpoints ${cpRange} (Summary ${sumRange}; ${bundle.checkpointCount} of ${bundle.totalCheckpointCount} summaries injected into context).`;
   }
 
   const content = [
-    `COMPACTION MEMORY — ACTIVE CHECKPOINT ${bundle.activeCheckpointLabel}.`,
-    summaryHeaderLine,
-    `Auto-compaction remains active for future checkpoints (${bundle.activeCheckpointLabel} -> ${formatCheckpointLabel(bundle.activeCheckpointNumber + 1)}) and all workspace files written to disk remain intact. Do NOT reduce the original user scope due to context limits.`,
-    'Treat every captured decision, file path, edit, error fix, and constraint as established background. Continue working directly on the active turns that follow without restating or acknowledging this injection.',
+    'SESSION MEMORY — ESTABLISHED CONTEXT.',
+    'The blocks below contain established background notes from earlier work in this session.',
+    'All workspace files written to disk remain intact. Treat every captured decision, file path, edit, error fix, and constraint as established background. Continue working directly on the active turns that follow without restating or acknowledging this memory.',
     '',
-    '<compacted-checkpoints>',
+    '<session-memory>',
     bundle.combinedSummary,
-    '</compacted-checkpoints>',
+    '</session-memory>',
   ].join('\n');
 
   return {

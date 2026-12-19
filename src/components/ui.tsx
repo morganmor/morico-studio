@@ -69,10 +69,17 @@ export function RightDockSlot({
   const disabledToolsCount = useStore((state) =>
     state.activeId ? (state.disabledToolsBySession[state.activeId]?.length ?? 0) : 0,
   );
-  const items: Array<{ key: RightPanelMode; label: string; badge?: number }> = [
+  const activeShellList = useStore((state) =>
+    state.activeId ? state.shellListBySession[state.activeId] : undefined,
+  );
+  const shellListBadge = activeShellList?.enabled
+    ? activeShellList.entries.filter((entry) => entry.enabled).length
+    : undefined;
+  const items: Array<{ key: RightPanelMode; label: string; badge?: number | string }> = [
     { key: 'config', label: 'Configuration' },
     { key: 'tree', label: 'Project tree' },
     { key: 'tools', label: 'Tools Bucket', badge: disabledToolsCount > 0 ? disabledToolsCount : undefined },
+    { key: 'shell', label: 'Shell Config', badge: shellListBadge },
     { key: 'addons', label: 'Addons' },
     { key: 'diff', label: 'Diff' },
     { key: 'review', label: 'Review', badge: pendingReviewCount > 0 ? pendingReviewCount : undefined },
@@ -105,7 +112,7 @@ export function RightDockSlot({
     if (!open) {
       const box = anchorRef.current?.getBoundingClientRect();
       if (box) {
-        const flip = box.bottom + 170 > window.innerHeight;
+        const flip = box.bottom + 248 > window.innerHeight;
         const left = Math.max(8, Math.min(box.left, window.innerWidth - 186));
         setPos(
           flip
@@ -161,7 +168,7 @@ export function RightDockSlot({
                 >
                   <Check className="ic mck" aria-hidden="true" />
                   <span style={{ flex: 1, textAlign: 'left' }}>{item.label}</span>
-                  {item.badge ? (
+                  {item.badge !== undefined ? (
                     <span
                       style={{
                         marginLeft: 6,

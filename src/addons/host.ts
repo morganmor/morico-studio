@@ -138,7 +138,7 @@ function notify(text: string, kind: 'info' | 'warn' | 'error' = 'info'): void {
 function setTheme(mode: 'light' | 'dark' | 'mocha' | 'system', ev?: { clientX: number; clientY: number }): void {
   useStore.getState().setTheme(mode, ev);
 }
-function setAccent(name: 'ember' | 'sakura' | 'matcha' | 'ocean' | 'violet'): void {
+function setAccent(name: 'ember' | 'sakura' | 'matcha' | 'ocean' | 'violet' | 'amber' | 'crimson' | 'custom'): void {
   useStore.getState().setAccent(name);
 }
 function getAppearance(): { theme: string; accent: string } {

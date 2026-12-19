@@ -11,6 +11,8 @@ export const UI_STATE_KEYS = [
   'theme',
   
   'accent',
+
+  'customAccent',
   
   'density',
   

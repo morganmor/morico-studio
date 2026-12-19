@@ -119,6 +119,7 @@ export function ProcessPanel({
             <span style={{ fontFamily: 'var(--f-mono)' }}>session {task.sessionId.slice(0, 8)}</span>
           ) : null}
           {task.outputBytes > 0 ? <span>{task.outputBytes} B out</span> : null}
+          {task.logFile ? <span style={{ fontFamily: 'var(--f-mono)' }}>log: {task.logFile}</span> : null}
         </div>
         {task.tail ? (
           <>

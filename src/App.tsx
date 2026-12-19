@@ -63,6 +63,9 @@ const LazyReviewDockPanel = lazy(() =>
 const LazyToolsBucketPanel = lazy(() =>
   import('./components/ToolsBucketPanel').then((m) => ({ default: m.ToolsBucketPanel })),
 );
+const LazyShellConfigPanel = lazy(() =>
+  import('./components/ShellConfigPanel').then((m) => ({ default: m.ShellConfigPanel })),
+);
 const LazyAddonViewHost = lazy(() =>
   import('./components/AddonViewHost').then((m) => ({ default: m.AddonViewHost })),
 );
@@ -163,6 +166,7 @@ export default function App() {
   const view = useStore((state) => state.view);
   const theme = useStore((state) => state.theme);
   const accent = useStore((state) => state.accent);
+  const customAccent = useStore((state) => state.customAccent);
   const density = useStore((state) => state.density);
   const ambient = useStore((state) => state.ambient);
   const wallpaper = useStore((state) => state.wallpaper);
@@ -742,7 +746,7 @@ export default function App() {
 
   useEffect(() => {
     const apply = () =>
-      applyAppearance({ theme, accent, density, ambient, fontFamily, reduceMotion });
+      applyAppearance({ theme, accent, customAccent, density, ambient, fontFamily, reduceMotion });
     apply();
     const darkMq = window.matchMedia('(prefers-color-scheme: dark)');
     const motionMq = window.matchMedia('(prefers-reduced-motion: reduce)');
@@ -752,7 +756,7 @@ export default function App() {
       darkMq.removeEventListener('change', apply);
       motionMq.removeEventListener('change', apply);
     };
-  }, [theme, accent, density, ambient, reduceMotion, fontFamily]);
+  }, [theme, accent, customAccent, density, ambient, reduceMotion, fontFamily]);
 
   useEffect(() => {
     document.documentElement.style.setProperty('--img-cat', `url(${brandCatHeadSvgUrl})`);
@@ -1115,7 +1119,7 @@ export default function App() {
           >
             <Suspense fallback={null}>
               {}
-              <div key={rightPanelMode} className="dock-panel-in" style={{ height: '100%' }}>
+              <div key={rightPanelMode} className="dock-panel-in" style={{ height: '100%', minHeight: 0 }}>
                 {rightPanelMode === 'tree' ? (
                   <LazyProjectTreePanel />
                 ) : rightPanelMode === 'addons' ? (
@@ -1126,6 +1130,8 @@ export default function App() {
                   <LazyReviewDockPanel />
                 ) : rightPanelMode === 'tools' ? (
                   <LazyToolsBucketPanel />
+                ) : rightPanelMode === 'shell' ? (
+                  <LazyShellConfigPanel />
                 ) : (
                   <LazySettingsPanel
                     onOpenProviders={() => setProvidersOpen(true)}
@@ -1361,6 +1367,8 @@ export default function App() {
                   <LazyReviewDockPanel width={dockWidth} />
                 ) : rightPanelMode === 'tools' ? (
                   <LazyToolsBucketPanel width={dockWidth} />
+                ) : rightPanelMode === 'shell' ? (
+                  <LazyShellConfigPanel width={dockWidth} />
                 ) : (
                   <LazySettingsPanel
                     width={dockWidth}

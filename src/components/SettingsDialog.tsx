@@ -1,27 +1,58 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
-import { Download, Filter, Folder, ImagePlus, Loader2, Palette, Plug, RotateCcw, SquareTerminal, ToyBrick, Trash2, Upload } from './icons';
+import {
+  Download,
+  Filter,
+  HardDrive,
+  ImagePlus,
+  Loader2,
+  Minus,
+  Palette,
+  Plug,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Settings,
+  SquareTerminal,
+  Trash2,
+  Upload,
+} from './icons';
 
 import {
-  fetchHarnessGateAutoDecisionApi,
+  fetchHarnessAutoContinueConfigApi,
   fetchHarnessShellConfigApi,
-  fetchPendingOperatorGates,
   fetchStorageLocation,
   reloadHarness,
   saveStorageLocation,
-  setHarnessGateAutoDecisionApi,
+  setHarnessAutoContinueConfigApi,
   setHarnessShellConfigApi,
   type StorageLocationView,
 } from '../lib/api';
 import { exportAll, importBundle } from '../lib/exportImport';
 import { isMotionReduced } from '../lib/appearance';
+import {
+  AUTO_CONTINUE_MAX_DELAY_SECONDS,
+  AUTO_CONTINUE_MAX_MAX_RETRIES,
+  AUTO_CONTINUE_MIN_DELAY_SECONDS,
+  AUTO_CONTINUE_MIN_MAX_RETRIES,
+  defaultAutoContinueConfig,
+  normalizeAutoContinueConfig,
+} from '../../shared/autoContinueConfig';
 import { SHELL_LABELS, SHELL_TOOL_WIRE_NAMES } from '../../shared/shellConfig';
 import { AutoDecisionBucketCard } from './AutoDecisionBucketCard';
+import { AccentAppearanceSection } from './AccentAppearanceSection';
 import { Classifier } from './Classifier';
 import { McpServersCard } from './McpServersCard';
 import { McpBridgeCard } from './McpBridgeCard';
 import { isPhantomConversation, useStore } from '../store/useStore';
-import type { Accent, Density, FontFamily, GateAutoDecisionMode, ShellConfigView, ShellKind, ThemeMode } from '../types';
+import type {
+  AutoContinueConfig,
+  Density,
+  FontFamily,
+  ShellConfigView,
+  ShellKind,
+  ThemeMode,
+} from '../types';
 import { Tip, Modal, Toggle } from './ui';
 
 
@@ -78,14 +109,6 @@ const THEME_OPTIONS: Array<{ value: ThemeMode; label: string; preview: ReactNode
 ];
 
 
-const ACCENT_OPTIONS: Array<{ value: Accent; label: string }> = [
-  { value: 'ember', label: 'Ember' },
-  { value: 'sakura', label: 'Sakura' },
-  { value: 'matcha', label: 'Matcha' },
-  { value: 'ocean', label: 'Ocean' },
-  { value: 'violet', label: 'Violet' },
-];
-
 const FONT_SEG: Array<{ value: FontFamily; label: string }> = [
   { value: 'inter', label: 'Inter' },
   { value: 'system', label: 'System' },
@@ -95,12 +118,6 @@ const FONT_SEG: Array<{ value: FontFamily; label: string }> = [
 const DENSITY_SEG: Array<{ value: Density; label: string }> = [
   { value: 'comfy', label: 'Comfy' },
   { value: 'compact', label: 'Compact' },
-];
-
-const GATE_AUTO_DECISION_SEG: Array<{ value: GateAutoDecisionMode; label: string }> = [
-  { value: 'off', label: 'Off' },
-  { value: 'accept', label: 'Accept (1m)' },
-  { value: 'reject', label: 'Decline (1m)' },
 ];
 
 const SHELL_KIND_SEG: Array<{ value: ShellKind; label: string }> = [
@@ -693,25 +710,120 @@ function StorageLocationSection() {
   );
 }
 
-function ToolsConfigurationSection() {
-  const gateAutoDecision = useStore((state) => state.gateAutoDecision);
-  const setGateAutoDecision = useStore((state) => state.setGateAutoDecision);
+const AUTO_CONTINUE_SCOPES: readonly string[] = [
+  'Provider Rate Limit',
+  'Provider Concurrency Limit',
+  'Harness Intercept',
+  'External Errors',
+] as const;
+
+function NumericStepper({
+  id,
+  ariaLabel,
+  value,
+  min,
+  max,
+  step = 1,
+  allowDecimal = false,
+  unit,
+  onChange,
+  onEnter,
+}: {
+  id: string;
+  ariaLabel: string;
+  value: string;
+  min: number;
+  max: number;
+  step?: number;
+  allowDecimal?: boolean;
+  unit: string;
+  onChange: (next: string) => void;
+  onEnter: () => void;
+}) {
+  const parsed = value.trim() === '' ? NaN : Number(value);
+  const current = Number.isFinite(parsed) ? parsed : min;
+  const canDec = current > min;
+  const canInc = current < max;
+
+  const nudge = (delta: number) => {
+    const base = Number.isFinite(parsed) ? parsed : min;
+    const rawNext = base + delta;
+    const clamped = Math.max(min, Math.min(max, rawNext));
+    const formatted = allowDecimal ? Math.round(clamped * 100) / 100 : Math.trunc(clamped);
+    onChange(String(formatted));
+  };
+
+  return (
+    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+      <div className="num-stepper">
+        <button
+          type="button"
+          className="num-stepper-btn"
+          aria-label={`Decrease ${ariaLabel}`}
+          disabled={!canDec}
+          onClick={() => nudge(-step)}
+        >
+          <Minus className="ic" aria-hidden="true" />
+        </button>
+        <input
+          id={id}
+          aria-label={ariaLabel}
+          type="text"
+          inputMode={allowDecimal ? 'decimal' : 'numeric'}
+          autoComplete="off"
+          spellCheck={false}
+          value={value}
+          onChange={(event) => {
+            const raw = event.target.value;
+            const pattern = allowDecimal ? /^\d*\.?\d*$/ : /^\d*$/;
+            if (pattern.test(raw)) onChange(raw);
+          }}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter') {
+              event.preventDefault();
+              onEnter();
+            } else if (event.key === 'ArrowUp') {
+              event.preventDefault();
+              nudge(step);
+            } else if (event.key === 'ArrowDown') {
+              event.preventDefault();
+              nudge(-step);
+            }
+          }}
+          className="num-stepper-input"
+        />
+        <button
+          type="button"
+          className="num-stepper-btn"
+          aria-label={`Increase ${ariaLabel}`}
+          disabled={!canInc}
+          onClick={() => nudge(step)}
+        >
+          <Plus className="ic" aria-hidden="true" />
+        </button>
+      </div>
+      <span className="num-stepper-unit">{unit}</span>
+    </div>
+  );
+}
+
+function HarnessSettingsSection() {
   const shellKind = useStore((state) => state.shellKind);
   const setShellKind = useStore((state) => state.setShellKind);
-  const setPendingOperatorGates = useStore((state) => state.setPendingOperatorGates);
+  const autoContinueConfig = useStore((state) => state.autoContinueConfig);
+  const setAutoContinueConfig = useStore((state) => state.setAutoContinueConfig);
   const showNotice = useStore((state) => state.showNotice);
-  const [busy, setBusy] = useState(false);
   const [shellBusy, setShellBusy] = useState(false);
   const [shellLoading, setShellLoading] = useState(true);
   const [shellView, setShellView] = useState<ShellConfigView | null>(null);
+  const [autoContinueLoading, setAutoContinueLoading] = useState(true);
+  const [autoContinueBusy, setAutoContinueBusy] = useState(false);
+  const [delayDraft, setDelayDraft] = useState(() => String(autoContinueConfig.delaySeconds));
+  const [maxRetriesDraft, setMaxRetriesDraft] = useState(() => String(autoContinueConfig.maxRetries));
+  const [autoContinueError, setAutoContinueError] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
-    void fetchHarnessGateAutoDecisionApi()
-      .then((serverMode) => {
-        if (!cancelled) setGateAutoDecision(serverMode);
-      })
-      .catch(() => undefined);
     void fetchHarnessShellConfigApi()
       .then((serverShell) => {
         if (cancelled) return;
@@ -722,10 +834,110 @@ function ToolsConfigurationSection() {
       .finally(() => {
         if (!cancelled) setShellLoading(false);
       });
+    void fetchHarnessAutoContinueConfigApi()
+      .then((serverAutoContinue) => {
+        if (cancelled) return;
+        const normalized = normalizeAutoContinueConfig(serverAutoContinue);
+        setAutoContinueConfig(normalized);
+        setDelayDraft(String(normalized.delaySeconds));
+        setMaxRetriesDraft(String(normalized.maxRetries));
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        if (!cancelled) setAutoContinueLoading(false);
+      });
     return () => {
       cancelled = true;
     };
-  }, [setGateAutoDecision, setShellKind]);
+  }, [setShellKind, setAutoContinueConfig]);
+
+  const commitAutoContinue = useCallback(
+    async (
+      patch: Partial<AutoContinueConfig>,
+      opts?: { announce?: boolean; syncDrafts?: boolean },
+    ) => {
+      if (autoContinueBusy) return;
+      const announce = opts?.announce === true;
+      const syncDrafts = opts?.syncDrafts !== false;
+      const prev = autoContinueConfig;
+      const optimistic = normalizeAutoContinueConfig({ ...prev, ...patch }, prev);
+      setAutoContinueError(null);
+      setAutoContinueConfig(optimistic);
+      setAutoContinueBusy(true);
+      try {
+        const res = await setHarnessAutoContinueConfigApi(patch);
+        const saved = normalizeAutoContinueConfig(res.config, optimistic);
+        setAutoContinueConfig(saved);
+        if (syncDrafts) {
+          setDelayDraft(String(saved.delaySeconds));
+          setMaxRetriesDraft(String(saved.maxRetries));
+        }
+        if (announce) showNotice('settings.autoContinueSaved');
+      } catch (error: unknown) {
+        setAutoContinueConfig(prev);
+        const detail = error instanceof Error ? error.message : String(error);
+        setAutoContinueError(detail);
+        showNotice('settings.autoContinueSaveFailed', undefined, { detail });
+      } finally {
+        setAutoContinueBusy(false);
+      }
+    },
+    [autoContinueBusy, autoContinueConfig, setAutoContinueConfig, showNotice],
+  );
+
+  const parseAutoContinueDrafts = (): { delaySeconds: number; maxRetries: number } | null => {
+    const delayTrim = delayDraft.trim();
+    const retriesTrim = maxRetriesDraft.trim();
+    const parsedDelay = delayTrim === '' ? NaN : Number(delayTrim);
+    const parsedRetries = retriesTrim === '' ? NaN : Number(retriesTrim);
+    if (
+      !Number.isFinite(parsedDelay) ||
+      parsedDelay < AUTO_CONTINUE_MIN_DELAY_SECONDS ||
+      parsedDelay > AUTO_CONTINUE_MAX_DELAY_SECONDS
+    ) {
+      setAutoContinueError(
+        `Delay must be a number between ${AUTO_CONTINUE_MIN_DELAY_SECONDS} and ${AUTO_CONTINUE_MAX_DELAY_SECONDS} seconds.`,
+      );
+      return null;
+    }
+    if (
+      !Number.isFinite(parsedRetries) ||
+      !Number.isInteger(parsedRetries) ||
+      parsedRetries < AUTO_CONTINUE_MIN_MAX_RETRIES ||
+      parsedRetries > AUTO_CONTINUE_MAX_MAX_RETRIES
+    ) {
+      setAutoContinueError(
+        `Maximum retries must be a whole number between ${AUTO_CONTINUE_MIN_MAX_RETRIES} and ${AUTO_CONTINUE_MAX_MAX_RETRIES}.`,
+      );
+      return null;
+    }
+    const normalizedDelay = Math.round(parsedDelay * 100) / 100;
+    return { delaySeconds: normalizedDelay, maxRetries: parsedRetries };
+  };
+
+  const autoContinueDirty =
+    delayDraft.trim() !== String(autoContinueConfig.delaySeconds) ||
+    maxRetriesDraft.trim() !== String(autoContinueConfig.maxRetries);
+
+  const handleSaveAutoContinueNumbers = () => {
+    const parsed = parseAutoContinueDrafts();
+    if (!parsed) return;
+    if (
+      parsed.delaySeconds === autoContinueConfig.delaySeconds &&
+      parsed.maxRetries === autoContinueConfig.maxRetries
+    ) {
+      setAutoContinueError(null);
+      setDelayDraft(String(parsed.delaySeconds));
+      setMaxRetriesDraft(String(parsed.maxRetries));
+      return;
+    }
+    void commitAutoContinue(parsed, { announce: true, syncDrafts: true });
+  };
+
+  const handleResetAutoContinue = () => {
+    const defaults = defaultAutoContinueConfig();
+    void commitAutoContinue(defaults, { announce: true, syncDrafts: true });
+  };
 
   const handleShellChange = (next: ShellKind) => {
     if (shellBusy || next === shellKind) return;
@@ -749,30 +961,6 @@ function ToolsConfigurationSection() {
       });
   };
 
-  const handleModeChange = (next: GateAutoDecisionMode) => {
-    if (busy || next === gateAutoDecision) return;
-    const prev = gateAutoDecision;
-    setGateAutoDecision(next);
-    setBusy(true);
-    void setHarnessGateAutoDecisionApi(next)
-      .then(async () => {
-        try {
-          const freshGates = await fetchPendingOperatorGates();
-          setPendingOperatorGates(freshGates);
-        } catch {
-        }
-      })
-      .catch((error: unknown) => {
-        setGateAutoDecision(prev);
-        showNotice('settings.gateAutoDecisionFailed', undefined, {
-          detail: error instanceof Error ? error.message : String(error),
-        });
-      })
-      .finally(() => {
-        setBusy(false);
-      });
-  };
-
   const selectedOption =
     shellView?.options.find((option) => option.kind === shellKind) ??
     (shellView?.shell === shellKind ? shellView.active : null);
@@ -780,8 +968,8 @@ function ToolsConfigurationSection() {
   return (
     <div className="set-panel">
       <div className="set-head">
-        <h3>Tools Configuration</h3>
-        <p>Shell runtime and harness automation rules for operator gates and tool requests.</p>
+        <h3>Settings</h3>
+        <p>Shell runtime, auto-continue recovery, and harness automation rules for operator gates.</p>
       </div>
 
       <div className="set-sec">
@@ -892,40 +1080,196 @@ function ToolsConfigurationSection() {
       </div>
 
       <div className="set-sec">
-        <div className="lab">Operator gates</div>
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 8,
+            minHeight: 26,
+            flexWrap: 'wrap',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <div className="lab" style={{ margin: 0 }}>Auto continue</div>
+            {autoContinueLoading ? (
+              <Loader2 className="ic spin" style={{ width: 12, height: 12, color: 'var(--faint)' }} aria-hidden="true" />
+            ) : null}
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <button
+              type="button"
+              className={autoContinueDirty ? 'btn xs' : 'btn ghost xs'}
+              style={
+                autoContinueDirty
+                  ? {
+                      borderColor: 'rgb(var(--c-accent) / 0.6)',
+                      background: 'var(--c-accent-soft)',
+                      color: 'rgb(var(--c-ink))',
+                    }
+                  : undefined
+              }
+              disabled={!autoContinueDirty || autoContinueBusy}
+              onClick={handleSaveAutoContinueNumbers}
+            >
+              {autoContinueBusy ? <Loader2 className="ic spin" aria-hidden="true" /> : null}
+              Save
+            </button>
+            <button
+              type="button"
+              className="btn ghost xs"
+              disabled={autoContinueBusy}
+              onClick={handleResetAutoContinue}
+              style={{ gap: 4 }}
+            >
+              <RotateCcw className="ic" style={{ width: 12, height: 12 }} aria-hidden="true" />
+              Defaults
+            </button>
+          </div>
+        </div>
+
         <div className="set-row">
           <div className="min0">
-            <b>Auto-decision timeout (1 minute)</b>
+            <b>Enable Auto Continue</b>
             <span>
-              {gateAutoDecision === 'accept'
-                ? 'Automatically Accept enabled panels in the Auto-Decision Bucket below after 60s of no response.'
-                : gateAutoDecision === 'reject'
-                  ? 'Automatically Decline enabled panels in the Auto-Decision Bucket below after 60s of no response.'
-                  : 'Manual mode — all Accept/Decline panels wait indefinitely until you click Accept or Decline.'}
+              Automatically continue generation after external errors or Harness Intercepts. Never fires on manual user stops.
             </span>
           </div>
-          <SegControl
-            label="Auto-decision timeout"
-            value={gateAutoDecision}
-            options={GATE_AUTO_DECISION_SEG}
-            onChange={handleModeChange}
-            style={{ width: 268, flexShrink: 0, opacity: busy ? 0.6 : 1, pointerEvents: busy ? 'none' : undefined }}
+          <Toggle
+            hideLabel
+            label="Enable Auto Continue"
+            checked={autoContinueConfig.enabled}
+            onChange={(checked) => void commitAutoContinue({ enabled: checked }, { announce: false, syncDrafts: false })}
           />
         </div>
+
+        <div
+          className="set-row"
+          style={{ opacity: autoContinueConfig.enabled ? 1 : 0.55 }}
+        >
+          <div className="min0">
+            <b>Retry interval (seconds)</b>
+            <span>Delay before each automatic continue retry. Enter any number of seconds.</span>
+          </div>
+          <NumericStepper
+            id="auto-continue-delay-input"
+            ariaLabel="Auto continue retry interval in seconds"
+            value={delayDraft}
+            min={AUTO_CONTINUE_MIN_DELAY_SECONDS}
+            max={AUTO_CONTINUE_MAX_DELAY_SECONDS}
+            step={1}
+            allowDecimal
+            unit="sec"
+            onChange={(next) => {
+              setDelayDraft(next);
+              if (autoContinueError) setAutoContinueError(null);
+            }}
+            onEnter={handleSaveAutoContinueNumbers}
+          />
+        </div>
+
+        <div
+          className="set-row"
+          style={{ opacity: autoContinueConfig.enabled ? 1 : 0.55 }}
+        >
+          <div className="min0">
+            <b>Maximum retries</b>
+            <span>Maximum consecutive auto-continue attempts before stopping (0 disables retries).</span>
+          </div>
+          <NumericStepper
+            id="auto-continue-max-retries-input"
+            ariaLabel="Auto continue maximum retries"
+            value={maxRetriesDraft}
+            min={AUTO_CONTINUE_MIN_MAX_RETRIES}
+            max={AUTO_CONTINUE_MAX_MAX_RETRIES}
+            step={1}
+            unit="max"
+            onChange={(next) => {
+              setMaxRetriesDraft(next);
+              if (autoContinueError) setAutoContinueError(null);
+            }}
+            onEnter={handleSaveAutoContinueNumbers}
+          />
+        </div>
+
+        {autoContinueError ? (
+          <p style={{ margin: '4px 0 0', fontSize: 11.5, color: 'rgb(var(--c-danger))' }}>
+            {autoContinueError}
+          </p>
+        ) : null}
+
+        <div
+          style={{
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 8,
+            borderRadius: 'var(--r-md)',
+            border: '1px solid var(--line)',
+            background: 'rgb(var(--c-elev) / 0.4)',
+            padding: '10px 12px',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <RefreshCw className="ic" style={{ width: 13, height: 13, color: 'var(--muted)' }} aria-hidden="true" />
+              <span style={{ fontSize: 12, fontWeight: 600, color: 'rgb(var(--c-ink))' }}>
+                Covered triggers
+              </span>
+            </div>
+            <span
+              style={{
+                fontSize: 10.5,
+                fontWeight: 600,
+                padding: '1px 7px',
+                borderRadius: 999,
+                border: `1px solid ${autoContinueConfig.enabled && autoContinueConfig.maxRetries > 0 ? 'rgb(var(--c-ok) / 0.36)' : 'rgb(var(--c-line))'}`,
+                background: autoContinueConfig.enabled && autoContinueConfig.maxRetries > 0 ? 'rgb(var(--c-ok) / 0.1)' : 'rgb(var(--c-elev) / 0.6)',
+                color: autoContinueConfig.enabled && autoContinueConfig.maxRetries > 0 ? 'rgb(var(--c-ok))' : 'var(--muted)',
+                fontVariantNumeric: 'tabular-nums',
+              }}
+            >
+              {autoContinueConfig.enabled && autoContinueConfig.maxRetries > 0
+                ? `${autoContinueConfig.delaySeconds}s · up to ${autoContinueConfig.maxRetries}×`
+                : 'Paused'}
+            </span>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 4 }}>
+            {AUTO_CONTINUE_SCOPES.map((scope) => (
+              <code
+                key={scope}
+                style={{
+                  fontFamily: 'var(--f-mono)',
+                  fontSize: 10.5,
+                  padding: '1px 6px',
+                  borderRadius: 4,
+                  background: 'rgb(var(--c-canvas) / 0.8)',
+                  border: '1px solid rgb(var(--c-line) / 0.7)',
+                  color: 'var(--muted)',
+                }}
+              >
+                {scope}
+              </code>
+            ))}
+          </div>
+          <p style={{ margin: 0, fontSize: 11, lineHeight: 1.45, color: 'var(--faint)' }}>
+            Excludes direct user interventions (Stop, Cancel, manual edits) and non-retryable auth, billing, invalid request, or context-limit errors.
+          </p>
+        </div>
       </div>
-      <AutoDecisionBucketCard mode={gateAutoDecision} />
+
+      <AutoDecisionBucketCard />
     </div>
   );
 }
 
-type SettingsTab = 'appearance' | 'tools-config' | 'classifier' | 'mcp' | 'storage';
+type SettingsTab = 'appearance' | 'classifier' | 'mcp' | 'storage' | 'settings';
 
 const NAV_ITEMS: Array<{ id: SettingsTab; label: string; icon: ReactNode }> = [
   { id: 'appearance', label: 'Appearance', icon: <Palette className="ic" aria-hidden="true" /> },
-  { id: 'tools-config', label: 'Tools Configuration', icon: <ToyBrick className="ic" aria-hidden="true" /> },
   { id: 'classifier', label: 'Classifier', icon: <Filter className="ic" aria-hidden="true" /> },
   { id: 'mcp', label: 'MCP servers', icon: <Plug className="ic" aria-hidden="true" /> },
-  { id: 'storage', label: 'Storage', icon: <Folder className="ic" aria-hidden="true" /> },
+  { id: 'storage', label: 'Storage', icon: <HardDrive className="ic" aria-hidden="true" /> },
+  { id: 'settings', label: 'Settings', icon: <Settings className="ic" aria-hidden="true" /> },
 ];
 
 interface SettingsDialogProps {
@@ -938,8 +1282,6 @@ export function SettingsDialog({ open, onClose }: SettingsDialogProps) {
   const [tab, setTab] = useState<SettingsTab>('appearance');
   const theme = useStore((state) => state.theme);
   const setTheme = useStore((state) => state.setTheme);
-  const accent = useStore((state) => state.accent);
-  const setAccent = useStore((state) => state.setAccent);
   const density = useStore((state) => state.density);
   const setDensity = useStore((state) => state.setDensity);
   const ambient = useStore((state) => state.ambient);
@@ -1022,23 +1364,7 @@ export function SettingsDialog({ open, onClose }: SettingsDialogProps) {
                   ))}
                 </div>
               </div>
-              <div className="set-sec">
-                <div className="lab">Accent</div>
-                <div className="swatches" role="radiogroup" aria-label="Accent">
-                  {ACCENT_OPTIONS.map((option) => (
-                    <button
-                      key={option.value}
-                      type="button"
-                      role="radio"
-                      aria-checked={accent === option.value}
-                      aria-label={option.label}
-                      data-accent={option.value}
-                      onClick={() => setAccent(option.value)}
-                      className="swt"
-                    />
-                  ))}
-                </div>
-              </div>
+              <AccentAppearanceSection />
               <WallpaperAppearanceSection />
               <div className="set-sec">
                 <div className="lab">Interface</div>
@@ -1126,7 +1452,7 @@ export function SettingsDialog({ open, onClose }: SettingsDialogProps) {
             </div>
           )}
 
-          {tab === 'tools-config' && <ToolsConfigurationSection />}
+          {tab === 'settings' && <HarnessSettingsSection />}
 
           {tab === 'classifier' && <Classifier />}
 

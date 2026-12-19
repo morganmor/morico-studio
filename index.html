@@ -42,6 +42,20 @@
           }
           if (boot && typeof boot.accent === 'string' && boot.accent) {
             root.dataset.accent = boot.accent;
+            if (boot.accent === 'custom' && boot.customAccent && typeof boot.customAccent === 'object') {
+              var r = Math.max(0, Math.min(255, Math.round(Number(boot.customAccent.r) || 0)));
+              var g = Math.max(0, Math.min(255, Math.round(Number(boot.customAccent.g) || 0)));
+              var b = Math.max(0, Math.min(255, Math.round(Number(boot.customAccent.b) || 0)));
+              var ch = r + ' ' + g + ' ' + b;
+              root.style.setProperty('--al', ch);
+              root.style.setProperty('--ad', ch);
+              var toLin = function (c) {
+                var n = c / 255;
+                return n <= 0.04045 ? n / 12.92 : Math.pow((n + 0.055) / 1.055, 2.4);
+              };
+              var lum = 0.2126 * toLin(r) + 0.7152 * toLin(g) + 0.0722 * toLin(b);
+              root.style.setProperty('--c-accent-ink', lum > 0.36 ? '20 16 14' : '255 255 255');
+            }
           }
           if (boot && (boot.density === 'comfy' || boot.density === 'compact')) {
             root.dataset.density = boot.density;

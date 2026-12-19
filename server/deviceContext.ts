@@ -23,7 +23,7 @@ export function deviceContextBlock(): string {
 export function ensureUserFramedMessages(
   messages: ChatMessage[],
   continuationPrompt: string,
-  leadingPrompt = 'Continue directly from the compaction checkpoint summaries and active workspace context.',
+  leadingPrompt = 'Continue directly from the established session context and active workspace state.',
 ): ChatMessage[] {
   if (messages.length === 0) return messages;
   let framed = messages;

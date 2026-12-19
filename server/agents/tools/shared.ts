@@ -100,6 +100,9 @@ export interface AgentToolContext {
   onResolved?: (id: string, decision: import('../permissions.js').PermissionDecision) => void;
   
   sessionId?: string;
+
+  /** Unique ID of the current tool call, used for per-call read receipt provenance. */
+  toolCallId?: string;
   
   onGoalsChanged?: (sessionId: string) => void;
   

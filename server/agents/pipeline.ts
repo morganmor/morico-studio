@@ -13,7 +13,8 @@ import { planGateDenial } from './plan-mode.js';
 import { describeToolMutation, evaluateForceTodoLock, isForceGatedShellTool } from './mutationTools.js';
 import { listActiveForcedTodos } from '../todos/store.js';
 import { requestOperatorGate } from './operatorGates.js';
-import { isDangerousShellCommand } from './tools/dangerousCommands.js';
+import { getGlobalShellKind } from './harness-state.js';
+import { evaluateSessionShellPolicy } from './tools/shellPolicy.js';
 import {
   diagnosticSignature, ledgerFiles, recordFileDiagnostics, type UnresolvedDiagnostic,
 } from './diagnostics-ledger.js';
@@ -493,10 +494,26 @@ const hooks: ToolHook[] = [
         const taskId = typeof call.args.taskId === 'string' ? call.args.taskId.trim() : '';
         const timeoutSec = typeof call.args.timeoutSec === 'number' && Number.isFinite(call.args.timeoutSec) ? call.args.timeoutSec : undefined;
         const timeoutMs = typeof call.args.timeoutMs === 'number' && Number.isFinite(call.args.timeoutMs) ? call.args.timeoutMs : undefined;
-        const isDangerous =
-          command && ws?.path
-            ? isDangerousShellCommand(command, ws.path, path.resolve(ws.path, cwd))
-            : false;
+        const resolvedCwd = ws?.path
+          ? path.resolve(ws.path, cwd)
+          : path.isAbsolute(cwd)
+            ? cwd
+            : undefined;
+        let dangerMatch = null;
+        if (command && (call.name === 'shell_run' || call.name === 'shell_background')) {
+          const shellPolicy = evaluateSessionShellPolicy({
+            sessionId: call.ctx.sessionId,
+            commandLine: command,
+            workspaceRoot: ws?.path,
+            cwdAbsolute: resolvedCwd,
+            shellKind: getGlobalShellKind(),
+          });
+          if (shellPolicy.hardBlocked) {
+            return new ToolPipelineError(shellPolicy.refusalText, shellPolicy.errorCode);
+          }
+          dangerMatch = shellPolicy.dangerMatch;
+        }
+        const isDangerous = dangerMatch !== null;
         const decision = await requestOperatorGate(
           {
             sessionId: call.ctx.sessionId,
@@ -510,6 +527,9 @@ const hooks: ToolHook[] = [
               ...(timeoutMs !== undefined ? { timeoutMs } : {}),
               ...(ws?.path ? { workspaceRoot: ws.path } : {}),
               ...(isDangerous ? { isDangerous: true } : {}),
+              ...(dangerMatch
+                ? { dangerReason: dangerMatch.description, dangerCategory: dangerMatch.category }
+                : {}),
               forcedTodos: forced.map((entry) => ({
                 todoId: entry.todoId,
                 todoText: entry.todoText,

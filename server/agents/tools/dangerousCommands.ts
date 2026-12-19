@@ -622,6 +622,18 @@ export const DANGEROUS_COMMAND_RULES: readonly DangerousCommandRule[] = [
     description: 'Here-doc / Here-string fed directly to shell or interpreter',
     pattern: /\b(?:sh|bash|zsh|dash|ksh|fish|python3?|py|node|bun|deno|ruby|perl|php|pwsh|powershell)\b[^;\r\n]*<<-?\s*['"]?\w+['"]?/i,
   },
+  {
+    id: 'bypass-cargo-config-exec',
+    category: 'bypass_obfuscation_path',
+    description: 'Cargo --config execution override (rustc-wrapper / rustc / linker / runner)',
+    pattern: /\bcargo\b[^;|&]*\s--config(?:=|\s)[^;|&]*(?:rustc-wrapper|rustc-workspace-wrapper|build\.rustc\b|\.linker\b|\.runner\b)/i,
+  },
+  {
+    id: 'bypass-pkg-script-shell',
+    category: 'bypass_obfuscation_path',
+    description: 'Package manager --script-shell override',
+    pattern: /\b(?:npm|pnpm|yarn)\b[^;|&]*\s--script-shell(?:=|\s)/i,
+  },
 ];
 
 // ===========================================================================

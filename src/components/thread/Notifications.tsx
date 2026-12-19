@@ -10,6 +10,7 @@ import {
   Gauge,
   Lock,
   PlugZap,
+  SquareTerminal,
   VolumeX,
   Waypoints,
 } from '../icons';
@@ -43,6 +44,8 @@ export function configEventIcon(kind: HarnessConfigEventMeta['kind']): typeof Fi
       return Waypoints;
     case 'classifier':
       return Filter;
+    case 'shell_list':
+      return SquareTerminal;
   }
 }
 
@@ -64,6 +67,8 @@ function categoryLabelForKind(kind: HarnessConfigEventMeta['kind'] | undefined, 
       return 'Workflow';
     case 'classifier':
       return 'Classifier';
+    case 'shell_list':
+      return 'Shell List';
     default:
       return addonId && addonId !== 'harness-config'
         ? `Harness · ${addonId}`
@@ -221,6 +226,16 @@ function buildCompactBatchTokens(
       tokens.push(leadKind === 'classifier' ? 'System Injection' : 'Classifier Injection');
       continue;
     }
+    if (group.kind === 'shell_list') {
+      const start = firstMeta?.prevValue;
+      const end = lastMeta?.nextValue;
+      if (start !== undefined && end !== undefined) {
+        tokens.push(`${leadKind === 'shell_list' ? '' : 'Shell List '}${String(start)} → ${String(end)}`);
+      } else if (lastMeta?.title) {
+        tokens.push(lastMeta.title.replace(/^Shell List\s*·\s*/i, ''));
+      }
+      continue;
+    }
     const clean = group.last.text.trim();
     if (clean) {
       tokens.push(clean.length > 56 ? `${clean.slice(0, 53)}…` : clean);
@@ -298,7 +313,7 @@ function RunConfigEventDetail({ entry }: { entry: TurnHarnessEvent }) {
             {String(meta.prevValue)} → {String(meta.nextValue)}
           </span>
         ) : null}
-        {meta?.kind === 'tools_bucket' ? (
+        {meta?.kind === 'tools_bucket' || meta?.kind === 'shell_list' ? (
           <Tip label="Provider tool catalog & system prompt remain intact — blocking is enforced purely at the harness layer so KV-cache discounts are preserved">
             <span className="run-cfg-badge kv-safe">KV-Cache Intact</span>
           </Tip>

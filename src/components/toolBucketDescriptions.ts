@@ -40,7 +40,6 @@ export const TOOL_BUCKET_DESCRIPTIONS: Record<string, string> = {
   'agent__todo_scope_add': 'Request todo scope files',
   'agent__todo_delivery': 'Deliver files to todo (1–50)',
   'agent__todo_list': 'List standalone todos',
-  'agent__todo_delete': 'Cancel a mistaken todo',
   'agent__goal_create': 'Create a goal',
   'agent__goal_update': 'Update a goal',
   'agent__goal_list': 'List goals',
@@ -73,6 +72,7 @@ export const TOOL_BUCKET_DESCRIPTIONS: Record<string, string> = {
   'agent__verify': 'Verify touched files',
   // coordination
   'agent__ask_user': 'Ask the user questions',
+  'agent__harness_choice': 'Resolve frozen output (apologize/continue)',
   'agent__skills': 'Load agent skills',
   'agent__mcp_manage': 'Manage MCP servers',
   'agent__moriko_customize': 'Custom addons & tools',

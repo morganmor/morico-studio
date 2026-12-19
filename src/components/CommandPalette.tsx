@@ -71,7 +71,7 @@ const THEME_ENTRIES: Array<{ mode: ThemeMode; label: string }> = [
   { mode: 'system', label: 'System theme' },
 ];
 
-const ACCENT_ENTRIES: Accent[] = ['ember', 'sakura', 'matcha', 'ocean', 'violet'];
+const ACCENT_ENTRIES: Accent[] = ['ember', 'sakura', 'matcha', 'ocean', 'violet', 'amber', 'crimson'];
 
 export function CommandPalette({
   open,

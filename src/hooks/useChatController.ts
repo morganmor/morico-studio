@@ -4,6 +4,7 @@ import {
   ApiError,
   coerceDelta,
   fetchConversationDetail,
+  fetchHarnessAutoContinueConfigApi,
   fetchJobRun,
   fetchLiveStreams,
   openBrowserPanelOnce,
@@ -15,6 +16,12 @@ import {
   sweepTodosApi,
   uploadAttachment,
 } from '../lib/api';
+import {
+  classifyAutoContinueTrigger,
+  formatAutoContinueSeconds,
+  normalizeAutoContinueConfig,
+  type AutoContinueEvaluationInput,
+} from '../../shared/autoContinueConfig';
 import { ensureLivePolling, refreshLiveStreamsNow, subscribeLivePolls } from '../store/livePoller';
 import {
   abortCompaction,
@@ -272,7 +279,8 @@ async function runCompactionInner(input: {
           if (event.type === 'text') {
             text += event.delta ?? '';
             const now = Date.now();
-            if (now - lastPaintAt > 120) {
+            const paintInterval = text.length > 40_000 ? 350 : text.length > 12_000 ? 220 : 120;
+            if (now - lastPaintAt > paintInterval) {
               lastPaintAt = now;
               useStore.getState().updateTurn(input.conversationId, noteId, {
                 content: stripCompactionAnalysis(text),
@@ -418,6 +426,7 @@ const FORCED_FINISH_REASONS = new Set([
   'max_tokens',
   'MAX_TOKENS',
   'probation_terminated',
+  'harness_stream_intercept',
 ]);
 
 
@@ -779,6 +788,7 @@ function requestMidRunCompaction(
     method: 'POST',
   }).catch(() => undefined);
   autoRetryPending.current.delete(conversationId);
+  cancelAutoContinueTimer(conversationId, false);
   useStore.getState().setGenRunning(conversationId, false);
   abortsRef.current.get(conversationId)?.abort();
 
@@ -1013,14 +1023,24 @@ let sendForLiveLoop:
       text: string,
       conversationId: string,
       attachments?: unknown,
-      opts?: { resumeStreamId?: string; continueOnly?: boolean },
+      opts?: {
+        resumeStreamId?: string;
+        continueOnly?: boolean;
+        resumeFrom?: string;
+        autoContinueRetry?: boolean;
+      },
     ) => Promise<void>)
   | null = null;
 
 
 async function sendForLoop(
   conversationId: string,
-  opts: { continueOnly?: boolean; resumeStreamId?: string },
+  opts: {
+    continueOnly?: boolean;
+    resumeStreamId?: string;
+    resumeFrom?: string;
+    autoContinueRetry?: boolean;
+  },
 ): Promise<boolean> {
   const deadline = Date.now() + 5_000;
   while (!sendForLiveLoop && Date.now() < deadline) {
@@ -1038,38 +1058,136 @@ let liveLoopStarted = false;
 let bootReconcileDone = false;
 
 
-const autoContinueFired = new Set<string>();
+let autoContinueConfigHydrated = false;
+const autoContinueTimers = new Map<string, number>();
+const autoContinueTokens = new Map<string, number>();
+const autoContinueAttempts = new Map<string, number>();
+let autoContinueSeq = 0;
 
-
-const PROVIDER_RETRY_DELAYS_MS = [2_000, 4_000, 6_000, 12_000, 14_000, 16_000, 32_000, 34_000, 36_000, 60_000];
-
-
-const providerRetries: { current: Map<string, number> } = {
-  current: new Map<string, number>(),
-};
-
-
-const lastProviderFailure: { current: Map<string, string> } = {
-  current: new Map<string, string>(),
-};
-
-
-const PROVIDER_ERROR_PATTERN =
-  /generation failed|inference request failed|upstream failure|upstream error|upstream request failed|fetch failed|failed to fetch|internal server error|bad gateway|service unavailable|gateway timeout|server error|timeout|aborted|empty response/i;
-
-
-const DETERMINISTIC_ERROR_PATTERN =
-  /context(?:\s+window)?(?:\s+length)?(?:\s+exceed|\btoo\s+long)|maximum\s+context|token\s+limit|maximum.{0,20}tokens|request\s+(?:too\s+large|rejected)|payload\s+too\s+large|insufficient(?:\s+(?:quota|balance|credits|funds))?|rate\s+limit|too\s+many\s+requests|exceeded your current quota|billing|payment\s+required|invalid(?:_api)?_?key|incorrect api key|unauthorized|forbidden|model.{0,20}(?:not found|deprecat)|does not exist|not supported|unsupported|invalid request|malformed|bad request|\b4xx\b|\b400\b|\b401\b|\b402\b|\b403\b|\b404\b|\b413\b|\b429\b/i;
-
-function isDeterministicError(message: string): boolean {
-  if (!message) return false;
-  return DETERMINISTIC_ERROR_PATTERN.test(message);
+function cancelAutoContinueTimer(conversationId: string, resetAttempts = false): void {
+  const timer = autoContinueTimers.get(conversationId);
+  if (timer !== undefined) {
+    window.clearTimeout(timer);
+    autoContinueTimers.delete(conversationId);
+  }
+  autoContinueTokens.delete(conversationId);
+  if (resetAttempts) {
+    autoContinueAttempts.delete(conversationId);
+  }
+  if (useStore.getState().autoContinuePending[conversationId]) {
+    useStore.getState().setAutoContinuePending(conversationId, null);
+  }
 }
 
-function isProviderError(message: string): boolean {
-  if (!message) return false;
-  if (isConnectionLoss(message)) return false;
-  return PROVIDER_ERROR_PATTERN.test(message);
+function cancelAllAutoContinueTimers(resetAttempts = false): void {
+  const ids = new Set<string>([
+    ...autoContinueTimers.keys(),
+    ...Object.keys(useStore.getState().autoContinuePending),
+    ...(resetAttempts ? [...autoContinueAttempts.keys()] : []),
+  ]);
+  for (const id of ids) {
+    cancelAutoContinueTimer(id, resetAttempts);
+  }
+}
+
+function scheduleAutoContinueIfEligible(
+  conversationId: string,
+  input: AutoContinueEvaluationInput & { runStartEpoch?: number; resumeFrom?: string },
+): boolean {
+  const trigger = classifyAutoContinueTrigger({
+    ...input,
+    userStopped: input.userStopped || stoppedStreams.has(conversationId),
+  });
+  if (!trigger) {
+    return false;
+  }
+
+  const state = useStore.getState();
+  const config = normalizeAutoContinueConfig(state.autoContinueConfig);
+  if (!config.enabled || config.maxRetries <= 0) {
+    cancelAutoContinueTimer(conversationId, true);
+    return false;
+  }
+
+  if (!state.conversations.some((entry) => entry.id === conversationId)) {
+    cancelAutoContinueTimer(conversationId, true);
+    return false;
+  }
+
+  const nextAttempt = (autoContinueAttempts.get(conversationId) ?? 0) + 1;
+  if (nextAttempt > config.maxRetries) {
+    cancelAutoContinueTimer(conversationId, true);
+    state.showNotice('autoContinue.exhausted', {
+      maxRetries: config.maxRetries,
+      reason: trigger.label,
+    });
+    return false;
+  }
+
+  cancelAutoContinueTimer(conversationId, false);
+  autoContinueAttempts.set(conversationId, nextAttempt);
+
+  const delayMs = Math.max(0, Math.round(config.delaySeconds * 1000));
+  const nextRetryAt = Date.now() + delayMs;
+  const token = ++autoContinueSeq;
+  autoContinueTokens.set(conversationId, token);
+
+  state.setAutoContinuePending(conversationId, {
+    attempt: nextAttempt,
+    maxRetries: config.maxRetries,
+    delaySeconds: config.delaySeconds,
+    nextRetryAt,
+    reason: trigger.label,
+    kind: trigger.kind,
+  });
+  state.showNotice('autoContinue.scheduled', {
+    reason: trigger.label,
+    attempt: nextAttempt,
+    maxRetries: config.maxRetries,
+    seconds: formatAutoContinueSeconds(config.delaySeconds),
+  });
+
+  const timer = window.setTimeout(() => {
+    if (autoContinueTokens.get(conversationId) !== token) return;
+    autoContinueTimers.delete(conversationId);
+    autoContinueTokens.delete(conversationId);
+
+    const live = useStore.getState();
+    live.setAutoContinuePending(conversationId, null);
+
+    const liveConfig = normalizeAutoContinueConfig(live.autoContinueConfig);
+    if (!liveConfig.enabled || nextAttempt > liveConfig.maxRetries) {
+      autoContinueAttempts.delete(conversationId);
+      return;
+    }
+    if (stoppedStreams.has(conversationId)) {
+      autoContinueAttempts.delete(conversationId);
+      return;
+    }
+    if (!live.conversations.some((entry) => entry.id === conversationId)) {
+      autoContinueAttempts.delete(conversationId);
+      return;
+    }
+    if (live.genRunning[conversationId] || isConversationCompacting(conversationId)) {
+      return;
+    }
+    if (input.runStartEpoch !== undefined) {
+      const started = { ...live.genStartedAt, [conversationId]: input.runStartEpoch };
+      storage.saveGenStartedAt(started);
+      useStore.setState({ genStartedAt: started });
+    }
+    if (input.resumeFrom) {
+      live.setCrashedRun(conversationId, null);
+    }
+    void sendForLoop(conversationId, {
+      continueOnly: true,
+      autoContinueRetry: true,
+      ...(input.resumeFrom ? { resumeFrom: input.resumeFrom } : {}),
+    });
+  }, delayMs);
+
+  autoContinueTimers.set(conversationId, timer);
+  return true;
 }
 
 
@@ -1152,6 +1270,7 @@ export function useChatController() {
     activeStreamIds.delete(id);
     storage.clearStreamId(id);
     autoRetryPending.current.delete(id);
+    cancelAutoContinueTimer(id, true);
     const hasLocalController = abortsRef.current.has(id) || preflightAbortControllers.has(id);
     preflightAbortControllers.get(id)?.abort();
     abortsRef.current.get(id)?.abort();
@@ -1193,8 +1312,20 @@ export function useChatController() {
 
   
   const resumeCrashedRun = useCallback((conversationId: string, runId: string) => {
+    cancelAutoContinueTimer(conversationId, true);
     useStore.getState().setCrashedRun(conversationId, null);
     void send('', conversationId, undefined, { continueOnly: true, resumeFrom: runId });
+  }, []);
+
+  const cancelAutoContinue = useCallback((targetConversationId?: string) => {
+    const id = targetConversationId ?? useStore.getState().activeId;
+    if (!id) return;
+    const hadPending =
+      autoContinueTimers.has(id) || Boolean(useStore.getState().autoContinuePending[id]);
+    cancelAutoContinueTimer(id, true);
+    if (hadPending) {
+      useStore.getState().showNotice('autoContinue.cancelled');
+    }
   }, []);
 
   
@@ -1277,10 +1408,12 @@ export function useChatController() {
         resumeFrom?: string;
         
         role?: 'user' | 'operator' | 'admin';
+        autoContinueRetry?: boolean;
       },
     ) => {
       const continueOnly = opts?.continueOnly === true;
       const resume = Boolean(opts?.resumeStreamId);
+      const isAutoContinueRetry = opts?.autoContinueRetry === true;
 
       const targetConversation = targetConversationId
         ? useStore.getState().conversations.find((entry) => entry.id === targetConversationId)
@@ -1379,6 +1512,7 @@ export function useChatController() {
 
       const controller = new AbortController();
       abortsRef.current.set(conversationId, controller);
+      cancelAutoContinueTimer(conversationId, !isAutoContinueRetry);
       if (!resume) {
         stoppedStreams.delete(conversationId);
         useStore.getState().clearRunStopped(conversationId);
@@ -1511,9 +1645,7 @@ export function useChatController() {
       if (!resume && history.length === 0 && (planForHistory?.hasSummary || continueOnly)) {
         history.push({
           role: 'user',
-          content: planForHistory?.hasSummary
-            ? 'Continue directly from the compaction checkpoint summaries in the system context.'
-            : 'Continue directly from where you left off.',
+          content: 'Continue directly from where you left off.',
         });
       }
 
@@ -1627,6 +1759,8 @@ export function useChatController() {
       let text$ = '';
       let reasoning = '';
       let failure: string | undefined;
+      let errorStatus: number | undefined;
+      let errorCode: import('../types').StreamErrorCode | undefined;
       let connectionLost = false;
       let resumeUnavailable = false;
       let pendingFreezeContinue = false;
@@ -1801,11 +1935,15 @@ export function useChatController() {
       const harnessFlags = `${conversation.settings.agentMode === true}|${conversation.settings.useMcp === true}|${conversation.settings.structuredOutputs === true}|${conversation.settings.terminalMode ?? 'auto'}|${conversation.settings.enforcement?.level ?? (conversation.settings.lockdown?.active ? 4 : 0)}|trust${trustLevel}|evade${evadeAt}|mute:${conversation.settings.muteOutput === true}|maxOutOn:${conversation.settings.maxOutputTokensEnabled ?? ''}|maxOut:${conversation.settings.maxOutputTokens ?? ''}|maxCtx:${conversation.settings.maxContextTokens ?? ''}`;
       const compactedSince =
         conversation.compaction && conversation.compaction.createdAt > (harnessContext?.injectedAt ?? 0);
+      const hasLegacyCompactionRuntime = Boolean(
+        harnessContext?.injections?.some((entry) => entry.id === 'compaction-runtime'),
+      );
       const needsHarnessRefresh =
         !harnessContext ||
         harnessContext.model !== model ||
         harnessContext.flags !== harnessFlags ||
-        Boolean(compactedSince);
+        Boolean(compactedSince) ||
+        hasLegacyCompactionRuntime;
 
       let contextId = storage.loadContextIds()[conversationId];
       if (!contextId || needsHarnessRefresh) {
@@ -1919,7 +2057,7 @@ export function useChatController() {
           conversationId,
           assistantTurnId: assistantTurn.id,
           harness: {
-            persisted: harnessContext?.injections ?? [],
+            persisted: (harnessContext?.injections ?? []).filter((entry) => entry.id !== 'compaction-runtime'),
             refresh: needsHarnessRefresh,
             sessionId: conversationId,
             contextId,
@@ -2436,7 +2574,6 @@ export function useChatController() {
                 if (
                   (event.id === 'agent-tools' ||
                     event.id === 'model-specification' ||
-                    event.id === 'compaction-runtime' ||
                     event.id === 'mute-output' ||
                     event.id === 'classifier-authority') &&
                   harnessContext
@@ -2476,6 +2613,14 @@ export function useChatController() {
                 useStore
                   .getState()
                   .setSessionDisabledTools(event.sessionId || conversationId, event.disabledTools);
+              }
+              break;
+            }
+            case 'shell_list_state': {
+              if (event.shellList && Array.isArray(event.shellList.entries)) {
+                useStore
+                  .getState()
+                  .setSessionShellList(event.sessionId || conversationId, event.shellList);
               }
               break;
             }
@@ -2661,6 +2806,8 @@ export function useChatController() {
             }
             case 'error':
               serverReportedError = true;
+              if (typeof event.httpStatus === 'number') errorStatus = event.httpStatus;
+              if (typeof event.code === 'string') errorCode = event.code;
               if (event.detail && event.detail !== event.message) {
                 failure = `${event.message ?? 'The provider reported an error.'}\nProvider: ${event.detail}`;
               } else {
@@ -2685,6 +2832,9 @@ export function useChatController() {
       } catch (error) {
         if (!controller.signal.aborted) {
           failure = error instanceof Error ? error.message : 'The request failed.';
+          if (error instanceof ApiError) {
+            errorStatus = error.status;
+          }
           connectionLost = isConnectionLoss(failure);
           if (
             resume &&
@@ -2859,7 +3009,7 @@ export function useChatController() {
         !autoRetryPending.current.has(conversationId)
       ) {
         autoRetryPending.current.add(conversationId);
-        void resumeAfterReconnect(conversationId);
+        void resumeAfterReconnect(conversationId, runStartEpoch);
         return;
       }
 
@@ -2887,28 +3037,29 @@ export function useChatController() {
           const after = useStore.getState().conversations.find((entry) => entry.id === conversationId);
           const afterTurn = after?.turns.find((turn) => turn.id === assistantTurn.id);
           const wasAgentRun = Boolean(afterTurn?.segments?.some((segment) => segment.type === 'tool'));
-          const claimed =
-            wasAgentRun && journalRunId !== undefined && !autoContinueFired.has(conversationId);
-          if (claimed) autoContinueFired.add(conversationId);
-          const diedMidRun =
-            claimed &&
-            journalRunId !== undefined &&
-            (await fetchJobRun(journalRunId))?.status === 'crashed';
-          if (diedMidRun && journalRunId) {
-            window.setTimeout(() => {
-              if (useStore.getState().genRunning[conversationId]) return;
-              void sendRef.current('', conversationId, undefined, {
-                continueOnly: true,
-                resumeFrom: journalRunId,
-              });
-            }, 1200);
-          } else {
-            useStore
-              .getState()
-              .showNotice('run.resumeGone');
-          }
+          const serverRun =
+            wasAgentRun && journalRunId !== undefined
+              ? await fetchJobRun(journalRunId)
+              : null;
           stampProcessingTime(conversationId, assistantTurn.id, runStartEpoch);
           useStore.getState().setGenRunning(conversationId, false);
+          if (serverRun?.status === 'crashed' && journalRunId) {
+            useStore.getState().setCrashedRun(conversationId, {
+              runId: journalRunId,
+              callCount: serverRun.callCount,
+            });
+            const scheduled = scheduleAutoContinueIfEligible(conversationId, {
+              errorMessage: 'The agent run terminated unexpectedly on the server.',
+              errorCode: 'external_error',
+              runStartEpoch,
+              resumeFrom: journalRunId,
+            });
+            if (!scheduled) {
+              useStore.getState().showNotice('run.resumeGone');
+            }
+          } else {
+            useStore.getState().showNotice('run.resumeGone');
+          }
           return;
         }
       }
@@ -2922,62 +3073,13 @@ export function useChatController() {
         !readLiveTurnPolicy().frozen &&
         !readLiveTurnPolicy().muted &&
         forcedFinish !== 'probation_terminated' &&
+        forcedFinish !== 'harness_stream_intercept' &&
         !controller.signal.aborted &&
         segments.length === 0
       ) {
         failure = 'The provider returned an empty response.';
+        errorCode = 'external_error';
         updateTurn(conversationId, assistantTurn.id, { error: failure });
-      }
-
-      if (
-        failure &&
-        !controller.signal.aborted &&
-        !connectionLost &&
-        isProviderError(failure) &&
-        !isDeterministicError(failure)
-      ) {
-        const previous = lastProviderFailure.current.get(conversationId);
-        if (previous && previous === failure) {
-          lastProviderFailure.current.delete(conversationId);
-          providerRetries.current.delete(conversationId);
-          useStore
-            .getState()
-            .showNotice('provider.retryGaveUp');
-        } else {
-          lastProviderFailure.current.set(conversationId, failure);
-          const attempt = (providerRetries.current.get(conversationId) ?? 0) + 1;
-          if (attempt <= PROVIDER_RETRY_DELAYS_MS.length) {
-            const delayMs = PROVIDER_RETRY_DELAYS_MS[attempt - 1];
-            providerRetries.current.set(conversationId, attempt);
-            useStore
-              .getState()
-              .showNotice('provider.retryLadder', {
-                attempt,
-                total: PROVIDER_RETRY_DELAYS_MS.length,
-                seconds: Math.round(delayMs / 1000),
-              });
-            useStore.getState().setGenRunning(conversationId, false);
-            storage.clearStreamId(conversationId);
-            setTimeout(() => {
-              const stillThere = useStore.getState().conversations.some((entry) => entry.id === conversationId);
-              if (!stillThere || useStore.getState().genRunning[conversationId]) {
-                return;
-              }
-              const started = { ...useStore.getState().genStartedAt, [conversationId]: runStartEpoch };
-              storage.saveGenStartedAt(started);
-              useStore.setState({ genStartedAt: started });
-              void sendRef.current('', conversationId, undefined, { continueOnly: true });
-            }, delayMs);
-            return;
-          }
-          providerRetries.current.delete(conversationId);
-          lastProviderFailure.current.delete(conversationId);
-        }
-      }
-
-      if (!failure && !connectionLost && text$) {
-        providerRetries.current.delete(conversationId);
-        lastProviderFailure.current.delete(conversationId);
       }
       
       for (let i = segments.length - 1; i >= 0; i -= 1) {
@@ -3130,6 +3232,31 @@ export function useChatController() {
         !controller.signal.aborted
       ) {
         void send('', conversationId, undefined, { continueOnly: true });
+        return;
+      }
+
+      const handledBySpecialLoop =
+        forcedFinish === 'context_compaction' ||
+        guardCompaction !== null ||
+        pendingMidRunCompaction.has(conversationId) ||
+        pendingFreezeContinue;
+
+      if (controller.signal.aborted || stoppedStreams.has(conversationId)) {
+        cancelAutoContinueTimer(conversationId, true);
+      } else if (!connectionLost && !resumeUnavailable && !handledBySpecialLoop) {
+        const scheduled = scheduleAutoContinueIfEligible(conversationId, {
+          userAborted: controller.signal.aborted,
+          userStopped: stoppedStreams.has(conversationId),
+          finishReason: forcedFinish,
+          errorMessage: failure,
+          errorStatus,
+          errorCode,
+          connectionLost: false,
+          runStartEpoch,
+        });
+        if (!scheduled && !failure && forcedFinish !== 'harness_stream_intercept') {
+          autoContinueAttempts.delete(conversationId);
+        }
       }
     },
     [
@@ -3163,7 +3290,6 @@ export function useChatController() {
         }
         if (attachedConversations.has(conversationId)) continue;
         if (resumeInFlight.has(conversationId)) continue;
-        if (autoContinueFired.has(conversationId)) continue;
         if (isConversationCompacting(conversationId)) continue;
         const stopped = stoppedStreams.get(conversationId);
         if (stopped !== undefined && (stopped === null || stopped === streamId)) {
@@ -3293,19 +3419,6 @@ export function useChatController() {
               runId: run.runId,
               callCount: serverRun.callCount,
             });
-            if (
-              serverRun.agentMode &&
-              serverRun.callCount > 0 &&
-              !resumeInFlight.has(conversationId) &&
-              !useStore.getState().genRunning[conversationId] &&
-              !autoContinueFired.has(conversationId)
-            ) {
-              autoContinueFired.add(conversationId);
-              void sendRef.current('', conversationId, undefined, {
-                continueOnly: true,
-                resumeFrom: run.runId,
-              });
-            }
             continue;
           }
           storage.clearJobRun(conversationId);
@@ -3314,9 +3427,34 @@ export function useChatController() {
     });
   }, []);
 
+  useEffect(() => {
+    if (!autoContinueConfigHydrated) {
+      autoContinueConfigHydrated = true;
+      void fetchHarnessAutoContinueConfigApi()
+        .then((serverConfig) => {
+          useStore.getState().setAutoContinueConfig(normalizeAutoContinueConfig(serverConfig));
+        })
+        .catch(() => undefined);
+    }
+    return useStore.subscribe((state, prev) => {
+      if (state.autoContinueConfig !== prev.autoContinueConfig) {
+        const cfg = normalizeAutoContinueConfig(state.autoContinueConfig);
+        if (!cfg.enabled || cfg.maxRetries <= 0) {
+          cancelAllAutoContinueTimers(true);
+        }
+      }
+      if (state.conversations !== prev.conversations && autoContinueTimers.size > 0) {
+        const existing = new Set(state.conversations.map((entry) => entry.id));
+        for (const id of [...autoContinueTimers.keys()]) {
+          if (!existing.has(id)) cancelAutoContinueTimer(id, true);
+        }
+      }
+    });
+  }, []);
+
   
   const resumeAfterReconnect = useCallback(
-    (conversationId: string) => {
+    (conversationId: string, runStartEpoch?: number) => {
       // A user Stop is never a connection loss: do not resurrect the run.
       if (stoppedStreams.has(conversationId) || !useStore.getState().genRunning[conversationId]) {
         autoRetryPending.current.delete(conversationId);
@@ -3328,6 +3466,11 @@ export function useChatController() {
         let alive = false;
         while (Date.now() < deadline) {
           await new Promise((resolve) => setTimeout(resolve, 1000));
+          if (stoppedStreams.has(conversationId)) {
+            autoRetryPending.current.delete(conversationId);
+            useStore.getState().setGenRunning(conversationId, false);
+            return;
+          }
           try {
             const response = await fetch('/api/health');
             if (response.ok) {
@@ -3341,17 +3484,27 @@ export function useChatController() {
           autoRetryPending.current.delete(conversationId);
           useStore.getState().patchLiveStreamTelemetry(conversationId, null);
           useStore.getState().setGenRunning(conversationId, false);
+          const errorText = 'The connection to the Moriko server was lost.';
           const state = useStore.getState();
           const conversation = state.conversations.find((entry) => entry.id === conversationId);
           const lastTurn = conversation?.turns[conversation.turns.length - 1];
           if (conversation && lastTurn && lastTurn.role === 'assistant') {
             state.updateTurn(conversationId, lastTurn.id, {
-              error: 'The connection never came back. Press Continue to retry.',
+              error: errorText,
             });
           }
+          scheduleAutoContinueIfEligible(conversationId, {
+            connectionLost: true,
+            errorMessage: errorText,
+            errorCode: 'external_error',
+            runStartEpoch,
+          });
           return;
         }
-        if (!useStore.getState().genRunning[conversationId]) return;
+        if (stoppedStreams.has(conversationId) || !useStore.getState().genRunning[conversationId]) {
+          autoRetryPending.current.delete(conversationId);
+          return;
+        }
         const resumeRecord = storage.loadStreamIds()[conversationId];
         if (resumeRecord) {
           // Retry the probe with a short backoff: the proxy/socket may be up a
@@ -3360,7 +3513,7 @@ export function useChatController() {
           // tool_call/tool_result of the turn.
           for (const delay of REATTACH_PROBE_DELAYS_MS) {
             if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
-            if (!useStore.getState().genRunning[conversationId]) {
+            if (stoppedStreams.has(conversationId) || !useStore.getState().genRunning[conversationId]) {
               autoRetryPending.current.delete(conversationId);
               return;
             }
@@ -3380,7 +3533,24 @@ export function useChatController() {
           }
         }
         autoRetryPending.current.delete(conversationId);
-        void sendRef.current('', conversationId, undefined, { continueOnly: true });
+        useStore.getState().patchLiveStreamTelemetry(conversationId, null);
+        useStore.getState().setGenRunning(conversationId, false);
+        storage.clearStreamId(conversationId);
+        const dropMessage = 'Stream connection was interrupted before completion.';
+        const stateAfter = useStore.getState();
+        const convAfter = stateAfter.conversations.find((entry) => entry.id === conversationId);
+        const lastTurnAfter = convAfter?.turns[convAfter.turns.length - 1];
+        if (convAfter && lastTurnAfter && lastTurnAfter.role === 'assistant' && !lastTurnAfter.error) {
+          stateAfter.updateTurn(conversationId, lastTurnAfter.id, {
+            error: dropMessage,
+          });
+        }
+        scheduleAutoContinueIfEligible(conversationId, {
+          connectionLost: true,
+          errorMessage: dropMessage,
+          errorCode: 'external_error',
+          runStartEpoch,
+        });
       })();
     },
     [],
@@ -3406,6 +3576,7 @@ export function useChatController() {
     if (droppedIds.length === 0) return;
 
     regeneratingInFlight.add(conversation.id);
+    cancelAutoContinueTimer(conversation.id, true);
     void (async () => {
       try {
         await state.dropTurns(conversation.id, droppedIds);
@@ -3477,6 +3648,7 @@ export function useChatController() {
       'context_budget',
       'aborted',
       'interrupted',
+      'harness_stream_intercept',
     ]);
     const resumingAssistant =
       lastTurn?.role === 'assistant' &&
@@ -3486,6 +3658,7 @@ export function useChatController() {
       showNotice('continue.needsUserTurn');
       return;
     }
+    cancelAutoContinueTimer(conversation.id, true);
     void send('', conversation.id, undefined, { continueOnly: true });
   }, [send, showNotice]);
 
@@ -3526,6 +3699,7 @@ export function useChatController() {
     regenerateFrom,
     compactNow,
     continueChat,
+    cancelAutoContinue,
     resumeCrashedRun,
     setEnforcement,
     setProbation,

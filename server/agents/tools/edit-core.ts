@@ -290,7 +290,21 @@ export async function finishEdit(
           )
         : undefined;
   }
-  recordAfterWrite(ctx.sessionId, absolute, nextContent, postMtime, undefined, shiftedIntervals);
+  recordAfterWrite(
+    ctx.sessionId,
+    absolute,
+    nextContent,
+    postMtime,
+    undefined,
+    shiftedIntervals,
+    bounds.changed
+      ? {
+          startLine: bounds.startLine,
+          oldSpanLines: bounds.oldSpanLines,
+          newSpanLines: bounds.newSpanLines,
+        }
+      : undefined,
+  );
   return {
     ok: true,
     isError: false,

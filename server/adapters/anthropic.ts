@@ -35,10 +35,7 @@ import {
   type CatalogueTool,
   type LoopStopReason,
 } from '../mcp/loop.js';
-import {
-  extractPrimaryToolError,
-  sanitizeToolArgsObjectForModelHistory,
-} from '../../shared/toolWire.js';
+import { parseOrderedToolArgs } from '../../shared/toolWire.js';
 import { createContextMeter, createTurnUsageAccumulator, type ContextMeter, type RoundUsageInput } from '../mcp/contextMeter.js';
 import { isSessionReadOnly, onSessionReadOnlyChange } from '../agents/harness-state.js';
 import { LIVE_READ_ONLY_ACTIVATED_NOTICE, LIVE_READ_ONLY_RELEASED_NOTICE } from '../agents/systemPrompt.js';
@@ -254,7 +251,7 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
         blocks.push(...base);
       }
       for (const call of message.tool_calls) {
-        const input = sanitizeToolArgsObjectForModelHistory(call.function.arguments || '{}', true);
+        const input = parseOrderedToolArgs(call.function.arguments || '{}');
         blocks.push({ type: 'tool_use', id: call.id, name: call.function.name, input });
       }
       convo.push({ role: 'assistant', content: blocks });
@@ -766,20 +763,8 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
       freeze,
     );
 
-    const outcomeById = new Map<string, { ok: boolean; errorCode?: string }>();
-    for (const output of executed.followUp) {
-      outcomeById.set(String(output.id), {
-        ok: output.ok !== false,
-        errorCode: output.errorCode as string | undefined,
-      });
-    }
     for (const block of pendingCalls) {
-      const outcome = outcomeById.get(block.id);
-      const input = sanitizeToolArgsObjectForModelHistory(
-        block.arguments,
-        outcome?.ok,
-        outcome?.errorCode,
-      );
+      const input = parseOrderedToolArgs(block.arguments);
       assistantBlocks.push({ type: 'tool_use', id: block.id, name: block.name, input });
     }
     meter.addCompletionToolChars(
@@ -837,11 +822,7 @@ export async function streamAnthropic(params: StreamParams, onEvent: StreamHandl
     }
 
     completionGate.observeFollowUp(executed.followUp);
-    const modelToolTexts = executed.followUp.map((output) =>
-      output.ok === false
-        ? extractPrimaryToolError(output.text as string, output.errorCode as string | undefined)
-        : (output.text as string),
-    );
+    const modelToolTexts = executed.followUp.map((output) => String(output.text ?? ''));
 
     const resultBlocks: AnthropicBlock[] = executed.followUp.map((output, idx) => {
       const gated = gateToolImages(

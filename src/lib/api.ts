@@ -80,7 +80,9 @@ export interface HarnessQueueSnapshot {
   readOnlyMode: boolean;
   muteOutput?: boolean;
   gateAutoDecision?: import('../types').GateAutoDecisionMode;
+  autoDecisionBucket?: import('../types').AutoDecisionBucketMap;
   disabledTools?: string[];
+  shellList?: import('../types').SessionShellListConfig;
   probation?: import('../types').LiveProbationState;
   enforcement?: import('../types').LiveEnforcementState;
   streamStrikes: number;
@@ -190,6 +192,25 @@ export async function setHarnessShellConfigApi(
   return (await response.json()) as import('../types').ShellConfigView & { ok: boolean };
 }
 
+export async function fetchHarnessAutoContinueConfigApi(): Promise<import('../types').AutoContinueConfig> {
+  const response = await fetch('/api/agent/harness/auto-continue', { cache: 'no-store' });
+  if (!response.ok) await parseError(response);
+  const data = (await response.json()) as { config: import('../types').AutoContinueConfig };
+  return data.config;
+}
+
+export async function setHarnessAutoContinueConfigApi(
+  patch: Partial<import('../types').AutoContinueConfig>,
+): Promise<{ ok: boolean; config: import('../types').AutoContinueConfig }> {
+  const response = await fetch('/api/agent/harness/auto-continue', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(patch),
+  });
+  if (!response.ok) await parseError(response);
+  return (await response.json()) as { ok: boolean; config: import('../types').AutoContinueConfig };
+}
+
 export async function fetchHarnessGateAutoDecisionApi(): Promise<import('../types').GateAutoDecisionMode> {
   const response = await fetch('/api/agent/harness/gate-auto-decision', { cache: 'no-store' });
   if (!response.ok) await parseError(response);
@@ -224,7 +245,7 @@ export async function fetchAutoDecisionBucketApi(): Promise<AutoDecisionBucketRe
 
 export async function setAutoDecisionBucketApi(
   payload:
-    | { panelId: import('../types').AutoDecisionPanelId; enabled: boolean }
+    | { panelId: import('../types').AutoDecisionPanelId; mode: import('../types').GateAutoDecisionMode }
     | { bucket: import('../types').AutoDecisionBucketMap },
 ): Promise<AutoDecisionBucketResponse & { ok: boolean }> {
   const response = await fetch('/api/agent/harness/auto-decision-bucket', {
@@ -306,6 +327,103 @@ export async function fetchToolsBucket(
     sessionId: string;
     disabledTools: string[];
     tools: ToolsBucketEntry[];
+  };
+}
+
+export async function fetchSessionShellListApi(
+  sessionId: string,
+  signal?: AbortSignal,
+): Promise<{ sessionId: string; config: import('../types').SessionShellListConfig }> {
+  const response = await fetch(`/api/agent/shell-list?session=${encodeURIComponent(sessionId)}`, {
+    cache: 'no-store',
+    signal,
+  });
+  if (!response.ok) await parseError(response);
+  return (await response.json()) as {
+    sessionId: string;
+    config: import('../types').SessionShellListConfig;
+  };
+}
+
+export async function updateSessionShellListApi(
+  sessionId: string,
+  patch: { enabled?: boolean; clearEntries?: boolean },
+): Promise<{ ok: boolean; sessionId: string; config: import('../types').SessionShellListConfig }> {
+  const response = await fetch('/api/agent/shell-list', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sessionId, ...patch }),
+  });
+  if (!response.ok) await parseError(response);
+  return (await response.json()) as {
+    ok: boolean;
+    sessionId: string;
+    config: import('../types').SessionShellListConfig;
+  };
+}
+
+export async function addSessionShellListEntryApi(
+  sessionId: string,
+  command: string,
+): Promise<{
+  ok: boolean;
+  sessionId: string;
+  entry: import('../types').ShellListEntry;
+  config: import('../types').SessionShellListConfig;
+}> {
+  const response = await fetch('/api/agent/shell-list/entries', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sessionId, command }),
+  });
+  if (!response.ok) await parseError(response);
+  return (await response.json()) as {
+    ok: boolean;
+    sessionId: string;
+    entry: import('../types').ShellListEntry;
+    config: import('../types').SessionShellListConfig;
+  };
+}
+
+export async function updateSessionShellListEntryApi(
+  sessionId: string,
+  entryId: string,
+  patch: { command?: string; enabled?: boolean },
+): Promise<{
+  ok: boolean;
+  sessionId: string;
+  entry: import('../types').ShellListEntry;
+  config: import('../types').SessionShellListConfig;
+}> {
+  const response = await fetch(`/api/agent/shell-list/entries/${encodeURIComponent(entryId)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sessionId, ...patch }),
+  });
+  if (!response.ok) await parseError(response);
+  return (await response.json()) as {
+    ok: boolean;
+    sessionId: string;
+    entry: import('../types').ShellListEntry;
+    config: import('../types').SessionShellListConfig;
+  };
+}
+
+export async function removeSessionShellListEntryApi(
+  sessionId: string,
+  entryId: string,
+): Promise<{ ok: boolean; sessionId: string; config: import('../types').SessionShellListConfig }> {
+  const response = await fetch(
+    `/api/agent/shell-list/entries/${encodeURIComponent(entryId)}?session=${encodeURIComponent(sessionId)}`,
+    {
+      method: 'DELETE',
+    },
+  );
+  if (!response.ok) await parseError(response);
+  return (await response.json()) as {
+    ok: boolean;
+    sessionId: string;
+    config: import('../types').SessionShellListConfig;
   };
 }
 
@@ -1151,6 +1269,7 @@ export interface AgentTaskDto {
   
   tail: string;
   outputBytes: number;
+  logFile?: string;
 }
 
 
@@ -2231,6 +2350,51 @@ export async function trimConversationReasoningApi(
       summary: ConversationSummary;
       liveContext: LiveContextTelemetry;
     };
+  } catch {
+    return null;
+  }
+}
+
+export interface DeleteToolCallFallbackMeta {
+  toolCallId?: string;
+  serverName?: string;
+  toolName: string;
+  args?: string;
+  receiptLines?: string[];
+}
+
+export interface DeleteToolCallApiResponse {
+  ok: boolean;
+  deleted: boolean;
+  turnDeleted: boolean;
+  revokedPaths: string[];
+  updatedPaths: string[];
+  receiptMode: 'provenance' | 'legacy' | 'none';
+  summary?: ConversationSummary;
+  liveContext?: LiveContextTelemetry;
+}
+
+export async function deleteConversationToolCallApi(
+  conversationId: string,
+  payload: {
+    turnId: string;
+    segmentId?: string;
+    toolCallId?: string;
+    fallbackMeta?: DeleteToolCallFallbackMeta;
+    initialConversation?: Conversation;
+  },
+): Promise<DeleteToolCallApiResponse | null> {
+  try {
+    const response = await fetch(
+      `/api/conversations/${encodeURIComponent(conversationId)}/delete-tool-call`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+    );
+    if (!response.ok) return null;
+    return (await response.json()) as DeleteToolCallApiResponse;
   } catch {
     return null;
   }

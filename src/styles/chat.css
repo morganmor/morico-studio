@@ -22,7 +22,12 @@
 .msg.settled{animation:none}
 @keyframes mIn{from{opacity:0;transform:translateY(10px)}}
 .msg.u{flex-direction:column;align-items:flex-end}
-.ub{max-width:82%;padding:8px 14px;border-radius:11px 11px 4px 11px;background:rgb(var(--c-bubble));border:1px solid rgb(var(--c-ink)/.08);white-space:pre-line;word-wrap:break-word}
+.ub{position:relative;max-width:82%;padding:8px 14px;border-radius:11px 11px 4px 11px;background:rgb(var(--c-bubble));border:1px solid rgb(var(--c-ink)/.08);white-space:pre-line;word-wrap:break-word}
+.ub-body{min-width:0}
+.ub.is-collapsible{cursor:pointer;transition:border-color .18s var(--ease)}
+.ub.is-collapsible:hover{border-color:rgb(var(--c-ink)/.2)}
+.ub.is-clipped{max-height:300px;overflow:hidden}
+.ub-veil{position:absolute;left:0;right:0;bottom:0;height:56px;border-radius:0 0 4px 11px;background:linear-gradient(transparent,var(--ub-veil-bg,rgb(var(--c-bubble)/.96)));backdrop-filter:blur(2.5px);-webkit-backdrop-filter:blur(2.5px);mask-image:linear-gradient(transparent,black 55%);-webkit-mask-image:linear-gradient(transparent,black 55%);pointer-events:none}
 .ub .md-body{font-size:14px;line-height:1.5;white-space:normal}
 .ub .md-body > * + *{margin-top:0.85em}
 .ub .md-body li{margin-top:0}
@@ -36,7 +41,7 @@
 .steer-msg{width:100%;align-self:stretch;gap:4px;margin:4px 0}
 .phases .steer-msg{margin:10px 0 4px}
 .steer-msg-head{display:flex;align-items:center;justify-content:flex-end;gap:5px;padding-right:2px;font-size:12px;font-weight:500;line-height:1.2;color:var(--faint)}
-.steer-msg-bubble{width:fit-content;max-width:min(82%,100%);min-width:0;border-radius:var(--r-lg) var(--r-lg) 4px var(--r-lg);border:1px solid rgb(var(--c-accent)/.24);background:var(--c-accent-soft);text-align:left}
+.steer-msg-bubble{width:fit-content;max-width:min(82%,100%);min-width:0;border-radius:var(--r-lg) var(--r-lg) 4px var(--r-lg);border:1px solid rgb(var(--c-accent)/.24);background:var(--c-accent-soft);--ub-veil-bg:var(--c-accent-soft);text-align:left}
 .phases .steer-msg-bubble{padding:7px 12px}
 .phases .steer-msg-bubble .md-body{font-size:13px;line-height:1.45}
 .av{width:30px;height:30px;flex:none;border-radius:10px;background-color:rgb(var(--c-accent)/.12);background-image:var(--img-cat);background-position:center 58%;background-size:120%;background-repeat:no-repeat;image-rendering:pixelated;border:1px solid rgb(var(--c-accent)/.25)}

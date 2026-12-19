@@ -11,6 +11,7 @@
  * the whole session. Nothing here touches disk.
  */
 
+import { randomUUID } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { atomicWriteJson } from '../atomicWrite.js';
@@ -22,6 +23,9 @@ import type {
   LiveProbationStateDTO,
 } from '../contracts.js';
 import {
+  createUniformAutoDecisionBucket,
+  deriveAggregateAutoDecisionMode,
+  isAutoDecisionMode,
   isAutoDecisionPanelId,
   normalizeAutoDecisionBucket,
   type AutoDecisionBucketMap,
@@ -32,6 +36,20 @@ import {
   isShellKind,
   type ShellKind,
 } from '../../shared/shellConfig.js';
+import {
+  defaultAutoContinueConfig,
+  normalizeAutoContinueConfig,
+  type AutoContinueConfig,
+} from '../../shared/autoContinueConfig.js';
+import {
+  defaultSessionShellListConfig,
+  sanitizeSessionShellListConfig,
+  SHELL_LIST_MAX_ENTRIES,
+  shellListRuleDedupeKey,
+  validateShellListRule,
+  type SessionShellListConfig,
+  type ShellListEntry,
+} from '../../shared/shellList.js';
 import { streamInterceptNotice, type ReasoningViolation } from './harness-stream-watchdog.js';
 
 export type HarnessPolicyMode = 'strict' | 'openfree';
@@ -161,7 +179,9 @@ export interface HarnessQueueSnapshot {
   readOnlyMode: boolean;
   muteOutput: boolean;
   gateAutoDecision: GateAutoDecisionMode;
+  autoDecisionBucket: AutoDecisionBucketMap;
   disabledTools: string[];
+  shellList: SessionShellListConfig;
   probation?: LiveProbationState;
   enforcement?: LiveEnforcementState;
   streamStrikes: number;
@@ -176,7 +196,9 @@ interface HarnessSessionState {
   gateAutoDecision?: GateAutoDecisionMode;
   autoDecisionBucket?: AutoDecisionBucketMap;
   shellKind?: ShellKind;
+  autoContinue?: AutoContinueConfig;
   disabledTools: Set<string>;
+  shellList?: SessionShellListConfig;
   probation?: LiveProbationState;
   enforcement?: LiveEnforcementState;
   streamStrikes: number;
@@ -196,7 +218,9 @@ const muteOutputListeners = new Map<string, Set<(muteOutput: boolean) => void>>(
 const gateAutoDecisionListeners = new Map<string, Set<(mode: GateAutoDecisionMode) => void>>();
 const autoDecisionBucketListeners = new Set<(bucket: AutoDecisionBucketMap) => void>();
 const shellKindListeners = new Set<(shell: ShellKind) => void>();
+const autoContinueListeners = new Set<(config: AutoContinueConfig) => void>();
 const disabledToolsListeners = new Map<string, Set<(disabledTools: string[]) => void>>();
+const shellListListeners = new Map<string, Set<(config: SessionShellListConfig) => void>>();
 const probationListeners = new Map<
   string,
   Set<(next: LiveProbationState, prev?: LiveProbationState) => void>
@@ -213,9 +237,11 @@ interface PersistedHarnessSession {
   readOnlyMode?: boolean;
   muteOutput?: boolean;
   gateAutoDecision?: GateAutoDecisionMode;
-  autoDecisionBucket?: Partial<AutoDecisionBucketMap>;
+  autoDecisionBucket?: Partial<Record<AutoDecisionPanelId, GateAutoDecisionMode | boolean>>;
   shellKind?: ShellKind;
+  autoContinue?: Partial<AutoContinueConfig>;
   disabledTools?: string[];
+  shellList?: SessionShellListConfig;
   probation?: LiveProbationState;
   enforcement?: LiveEnforcementState;
   streamStrikes?: number;
@@ -251,7 +277,13 @@ function persistSessionState(state: HarnessSessionState): void {
     ...(state.sessionId === '__default__' && state.shellKind !== undefined
       ? { shellKind: state.shellKind }
       : {}),
+    ...(state.sessionId === '__default__' && state.autoContinue !== undefined
+      ? { autoContinue: { ...state.autoContinue } }
+      : {}),
     disabledTools: sortedDisabledList(state.disabledTools),
+    ...(state.sessionId !== '__default__' && state.shellList !== undefined
+      ? { shellList: cloneShellList(state.shellList) }
+      : {}),
     ...(state.probation ? { probation: { ...state.probation } } : {}),
     ...(state.enforcement ? { enforcement: { ...state.enforcement } } : {}),
     streamStrikes: state.streamStrikes,
@@ -273,7 +305,8 @@ function loadPersistedSessionState(key: string): HarnessSessionState | null {
   if (!existsSync(file)) return null;
   let raw: Partial<PersistedHarnessSession>;
   try {
-    raw = JSON.parse(readFileSync(file, 'utf8')) as Partial<PersistedHarnessSession>;
+    const text = readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
+    raw = JSON.parse(text) as Partial<PersistedHarnessSession>;
   } catch (error) {
     throw new Error(
       `[HARNESS STORAGE ERROR]: Corrupt persisted harness state at "${file}": ${error instanceof Error ? error.message : String(error)}`,
@@ -291,6 +324,10 @@ function loadPersistedSessionState(key: string): HarnessSessionState | null {
       }
     }
   }
+  const legacyGlobalMode =
+    key === '__default__' && raw.gateAutoDecision !== undefined
+      ? normalizeGateAutoDecision(raw.gateAutoDecision)
+      : undefined;
   return {
     sessionId: key,
     policyMode: normalizeHarnessPolicyMode(raw.policyMode),
@@ -302,14 +339,22 @@ function loadPersistedSessionState(key: string): HarnessSessionState | null {
         ? normalizeGateAutoDecision(raw.gateAutoDecision)
         : undefined,
     autoDecisionBucket:
-      key === '__default__' && raw.autoDecisionBucket !== undefined
-        ? normalizeAutoDecisionBucket(raw.autoDecisionBucket)
+      key === '__default__' && (raw.autoDecisionBucket !== undefined || legacyGlobalMode !== undefined)
+        ? normalizeAutoDecisionBucket(raw.autoDecisionBucket, legacyGlobalMode)
         : undefined,
     shellKind:
       key === '__default__' && isShellKind(raw.shellKind)
         ? raw.shellKind
         : undefined,
+    autoContinue:
+      key === '__default__' && raw.autoContinue !== undefined
+        ? normalizeAutoContinueConfig(raw.autoContinue)
+        : undefined,
     disabledTools: disabledSet,
+    shellList:
+      key !== '__default__' && raw.shellList !== undefined
+        ? sanitizeSessionShellListConfig(raw.shellList)
+        : undefined,
     probation:
       raw.probation && typeof raw.probation === 'object'
         ? normalizeLiveProbationState(raw.probation)
@@ -383,13 +428,19 @@ function stateFor(sessionId?: string): HarnessSessionState {
 
 export function getHarnessQueueSnapshot(sessionId?: string): HarnessQueueSnapshot {
   const state = stateFor(sessionId);
+  const bucket = getAutoDecisionBucket();
   return {
     sessionId: state.sessionId,
     policyMode: state.policyMode,
     readOnlyMode: state.readOnlyMode,
     muteOutput: state.muteOutput === true,
-    gateAutoDecision: state.gateAutoDecision ?? 'off',
+    gateAutoDecision: deriveAggregateAutoDecisionMode(bucket),
+    autoDecisionBucket: bucket,
     disabledTools: sortedDisabledList(state.disabledTools),
+    shellList:
+      state.sessionId === '__default__'
+        ? defaultSessionShellListConfig()
+        : cloneShellList(state.shellList ?? defaultSessionShellListConfig()),
     ...(state.probation ? { probation: { ...state.probation } } : {}),
     ...(state.enforcement ? { enforcement: { ...state.enforcement } } : {}),
     streamStrikes: state.streamStrikes,
@@ -413,7 +464,7 @@ export function isToolDisabledForSession(sessionId: string | undefined, wireName
   if (!sessionId || !sessionId.trim()) return false;
   const normalized = normalizeToolWireName(wireName);
   if (!normalized) return false;
-  if (normalized === 'agent__harness_choice' || normalized === 'agent__harness_lockdown') {
+  if (normalized === 'agent__harness_lockdown') {
     return false;
   }
   return stateFor(sessionId).disabledTools.has(normalized);
@@ -455,7 +506,7 @@ export function setSessionToolEnabled(
   if (!normalized) {
     throw new Error('A non-empty tool "wireName" is required.');
   }
-  if (normalized === 'agent__harness_choice' || normalized === 'agent__harness_lockdown') {
+  if (normalized === 'agent__harness_lockdown') {
     throw new Error(`Internal harness tool "${normalized}" cannot be toggled.`);
   }
   const state = stateFor(sessionId);
@@ -505,7 +556,7 @@ export function setSessionToolsEnabledBulk(
     if (!normalized) {
       throw new Error('A non-empty tool "wireName" is required.');
     }
-    if (normalized === 'agent__harness_choice' || normalized === 'agent__harness_lockdown') {
+    if (normalized === 'agent__harness_lockdown') {
       throw new Error(`Internal harness tool "${normalized}" cannot be toggled.`);
     }
     const had = state.disabledTools.has(normalized);
@@ -846,11 +897,15 @@ export function setSessionMuteOutput(
 
 export function getAutoDecisionBucket(): AutoDecisionBucketMap {
   const globalState = stateFor('__default__');
-  return normalizeAutoDecisionBucket(globalState.autoDecisionBucket);
+  return normalizeAutoDecisionBucket(globalState.autoDecisionBucket, globalState.gateAutoDecision);
+}
+
+export function getAutoDecisionPanelMode(panelId: AutoDecisionPanelId): GateAutoDecisionMode {
+  return getAutoDecisionBucket()[panelId] ?? 'off';
 }
 
 export function isAutoDecisionPanelEnabled(panelId: AutoDecisionPanelId): boolean {
-  return getAutoDecisionBucket()[panelId] === true;
+  return getAutoDecisionPanelMode(panelId) !== 'off';
 }
 
 export function onAutoDecisionBucketChange(
@@ -875,23 +930,29 @@ function notifyAutoDecisionBucket(bucket: AutoDecisionBucketMap): void {
 
 export function setAutoDecisionBucketPanel(
   panelId: AutoDecisionPanelId,
-  enabled: boolean,
+  mode: GateAutoDecisionMode,
 ): AutoDecisionBucketMap {
   if (!isAutoDecisionPanelId(panelId)) {
     throw new Error(`Unknown Auto-Decision panel: "${String(panelId)}".`);
   }
+  if (!isAutoDecisionMode(mode)) {
+    throw new Error(`Auto-Decision mode for "${panelId}" must be "off", "accept", or "reject".`);
+  }
   const globalState = stateFor('__default__');
-  const prev = globalState.autoDecisionBucket;
+  const prevBucket = globalState.autoDecisionBucket;
+  const prevLegacyMode = globalState.gateAutoDecision;
   const next: AutoDecisionBucketMap = {
-    ...normalizeAutoDecisionBucket(prev),
-    [panelId]: enabled === true,
+    ...normalizeAutoDecisionBucket(prevBucket, prevLegacyMode),
+    [panelId]: mode,
   };
   globalState.autoDecisionBucket = next;
+  globalState.gateAutoDecision = undefined;
   globalState.updatedAt = Date.now();
   try {
     persistSessionState(globalState);
   } catch (error) {
-    globalState.autoDecisionBucket = prev;
+    globalState.autoDecisionBucket = prevBucket;
+    globalState.gateAutoDecision = prevLegacyMode;
     throw error;
   }
   notifyAutoDecisionBucket(next);
@@ -900,27 +961,30 @@ export function setAutoDecisionBucketPanel(
 
 export function setAutoDecisionBucket(raw: unknown): AutoDecisionBucketMap {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    throw new Error('Auto-Decision bucket must be an object mapping panel ids to booleans.');
+    throw new Error('Auto-Decision bucket must be an object mapping panel ids to "off", "accept", or "reject".');
   }
   const input = raw as Record<string, unknown>;
   const globalState = stateFor('__default__');
-  const prev = globalState.autoDecisionBucket;
-  const next: AutoDecisionBucketMap = normalizeAutoDecisionBucket(prev);
+  const prevBucket = globalState.autoDecisionBucket;
+  const prevLegacyMode = globalState.gateAutoDecision;
+  const next: AutoDecisionBucketMap = normalizeAutoDecisionBucket(prevBucket, prevLegacyMode);
   for (const [key, value] of Object.entries(input)) {
     if (!isAutoDecisionPanelId(key)) {
       throw new Error(`Unknown Auto-Decision panel: "${key}".`);
     }
-    if (typeof value !== 'boolean') {
-      throw new Error(`Auto-Decision panel "${key}" must be a boolean.`);
+    if (!isAutoDecisionMode(value)) {
+      throw new Error(`Auto-Decision panel "${key}" must be "off", "accept", or "reject".`);
     }
     next[key] = value;
   }
   globalState.autoDecisionBucket = next;
+  globalState.gateAutoDecision = undefined;
   globalState.updatedAt = Date.now();
   try {
     persistSessionState(globalState);
   } catch (error) {
-    globalState.autoDecisionBucket = prev;
+    globalState.autoDecisionBucket = prevBucket;
+    globalState.gateAutoDecision = prevLegacyMode;
     throw error;
   }
   notifyAutoDecisionBucket(next);
@@ -963,20 +1027,63 @@ export function setGlobalShellKind(kind: ShellKind): ShellKind {
   return kind;
 }
 
+export function getGlobalAutoContinueConfig(): AutoContinueConfig {
+  return normalizeAutoContinueConfig(stateFor('__default__').autoContinue, defaultAutoContinueConfig());
+}
+
+export function onGlobalAutoContinueConfigChange(
+  listener: (config: AutoContinueConfig) => void,
+): () => void {
+  autoContinueListeners.add(listener);
+  return () => {
+    autoContinueListeners.delete(listener);
+  };
+}
+
+export function setGlobalAutoContinueConfig(
+  patch: Partial<AutoContinueConfig>,
+): AutoContinueConfig {
+  const globalState = stateFor('__default__');
+  const prev = globalState.autoContinue;
+  const base = normalizeAutoContinueConfig(prev, defaultAutoContinueConfig());
+  const next = normalizeAutoContinueConfig({ ...base, ...patch }, base);
+  globalState.autoContinue = next;
+  globalState.updatedAt = Date.now();
+  try {
+    persistSessionState(globalState);
+  } catch (error) {
+    globalState.autoContinue = prev;
+    throw error;
+  }
+  const copy: AutoContinueConfig = { ...next };
+  for (const listener of [...autoContinueListeners]) {
+    try {
+      listener(copy);
+    } catch (error) {
+      console.error('[harness] autoContinue listener failed:', error);
+    }
+  }
+  return copy;
+}
+
 export function getGlobalGateAutoDecision(): GateAutoDecisionMode {
-  return stateFor('__default__').gateAutoDecision ?? 'off';
+  return deriveAggregateAutoDecisionMode(getAutoDecisionBucket());
 }
 
 export function setGlobalGateAutoDecision(mode: GateAutoDecisionMode): GateAutoDecisionMode {
   const next = normalizeGateAutoDecision(mode);
   const globalState = stateFor('__default__');
-  const prev = globalState.gateAutoDecision;
-  globalState.gateAutoDecision = next;
+  const prevBucket = globalState.autoDecisionBucket;
+  const prevLegacyMode = globalState.gateAutoDecision;
+  const nextBucket = createUniformAutoDecisionBucket(next);
+  globalState.autoDecisionBucket = nextBucket;
+  globalState.gateAutoDecision = undefined;
   globalState.updatedAt = Date.now();
   try {
     persistSessionState(globalState);
   } catch (error) {
-    globalState.gateAutoDecision = prev;
+    globalState.autoDecisionBucket = prevBucket;
+    globalState.gateAutoDecision = prevLegacyMode;
     throw error;
   }
   for (const [, st] of sessions) {
@@ -1005,6 +1112,7 @@ export function setGlobalGateAutoDecision(mode: GateAutoDecisionMode): GateAutoD
     }
   } catch {
   }
+  notifyAutoDecisionBucket(nextBucket);
   for (const [, listeners] of gateAutoDecisionListeners) {
     for (const listener of [...listeners]) {
       try {
@@ -1267,9 +1375,296 @@ export function resetHarnessSession(sessionId?: string): void {
   const key = sessionKey(sessionId);
   sessions.delete(key);
   liveContextNotices.delete(key);
+  shellListListeners.delete(key);
   try {
     rmSync(sessionStateFilePath(key), { force: true });
   } catch {
     // Best-effort cleanup; an unreadable file must never break a session reset.
   }
+}
+
+function cloneShellList(config: SessionShellListConfig): SessionShellListConfig {
+  return {
+    enabled: config.enabled === true,
+    entries: config.entries.map((entry) => ({
+      id: entry.id,
+      command: entry.command,
+      enabled: entry.enabled === true,
+      createdAt: entry.createdAt,
+    })),
+  };
+}
+
+function requireConcreteSessionId(sessionId: string | undefined): string {
+  const trimmed = typeof sessionId === 'string' ? sessionId.trim() : '';
+  if (!trimmed || trimmed === '__default__') {
+    throw new Error('A valid conversation sessionId is required for Shell List.');
+  }
+  return trimmed;
+}
+
+function notifyShellListChange(sessionId: string, config: SessionShellListConfig): void {
+  const listeners = shellListListeners.get(sessionId);
+  if (!listeners) return;
+  const copy = cloneShellList(config);
+  for (const listener of [...listeners]) {
+    try {
+      listener(copy);
+    } catch (error) {
+      console.error('[harness] shellList listener failed:', error);
+    }
+  }
+}
+
+export function getSessionShellList(sessionId?: string): SessionShellListConfig {
+  const trimmed = typeof sessionId === 'string' ? sessionId.trim() : '';
+  if (!trimmed || trimmed === '__default__') {
+    return defaultSessionShellListConfig();
+  }
+  const existing = stateFor(trimmed).shellList;
+  return existing ? cloneShellList(existing) : defaultSessionShellListConfig();
+}
+
+export function onSessionShellListChange(
+  sessionId: string | undefined,
+  listener: (config: SessionShellListConfig) => void,
+): () => void {
+  const key = requireConcreteSessionId(sessionId);
+  let bucket = shellListListeners.get(key);
+  if (!bucket) {
+    bucket = new Set();
+    shellListListeners.set(key, bucket);
+  }
+  bucket.add(listener);
+  return () => {
+    const active = shellListListeners.get(key);
+    if (!active) return;
+    active.delete(listener);
+    if (active.size === 0) shellListListeners.delete(key);
+  };
+}
+
+export function setSessionShellListEnabled(
+  sessionId: string | undefined,
+  enabled: boolean,
+): { snapshot: HarnessQueueSnapshot; config: SessionShellListConfig; prevEnabled: boolean; changed: boolean } {
+  const key = requireConcreteSessionId(sessionId);
+  const state = stateFor(key);
+  const prev = state.shellList ? cloneShellList(state.shellList) : undefined;
+  const base = prev ?? defaultSessionShellListConfig();
+  const nextEnabled = enabled === true;
+  if (base.enabled === nextEnabled && state.shellList !== undefined) {
+    return {
+      snapshot: getHarnessQueueSnapshot(key),
+      config: cloneShellList(base),
+      prevEnabled: base.enabled,
+      changed: false,
+    };
+  }
+  const next: SessionShellListConfig = {
+    enabled: nextEnabled,
+    entries: base.entries.map((entry) => ({ ...entry })),
+  };
+  state.shellList = next;
+  state.updatedAt = Date.now();
+  try {
+    persistSessionState(state);
+  } catch (error) {
+    state.shellList = prev;
+    throw error;
+  }
+  notifyShellListChange(key, next);
+  return {
+    snapshot: getHarnessQueueSnapshot(key),
+    config: cloneShellList(next),
+    prevEnabled: base.enabled,
+    changed: base.enabled !== nextEnabled,
+  };
+}
+
+export function addSessionShellListEntry(
+  sessionId: string | undefined,
+  rawCommand: string,
+): { snapshot: HarnessQueueSnapshot; config: SessionShellListConfig; entry: ShellListEntry } {
+  const key = requireConcreteSessionId(sessionId);
+  const validated = validateShellListRule(rawCommand);
+  if (!validated.ok) {
+    throw new Error(validated.error);
+  }
+  const state = stateFor(key);
+  const prev = state.shellList ? cloneShellList(state.shellList) : undefined;
+  const base = prev ?? defaultSessionShellListConfig();
+  if (base.entries.length >= SHELL_LIST_MAX_ENTRIES) {
+    throw new Error(`Shell List reached the maximum of ${SHELL_LIST_MAX_ENTRIES} commands for this session.`);
+  }
+  const dedupeKey = shellListRuleDedupeKey(validated.normalized);
+  if (base.entries.some((item) => shellListRuleDedupeKey(item.command) === dedupeKey)) {
+    throw new Error(`"${validated.normalized}" is already in this session's Shell List.`);
+  }
+  const entry: ShellListEntry = {
+    id: `sh_${randomUUID().replace(/-/g, '').slice(0, 10)}`,
+    command: validated.normalized,
+    enabled: true,
+    createdAt: Date.now(),
+  };
+  const next: SessionShellListConfig = {
+    enabled: base.enabled,
+    entries: [...base.entries.map((item) => ({ ...item })), entry],
+  };
+  state.shellList = next;
+  state.updatedAt = Date.now();
+  try {
+    persistSessionState(state);
+  } catch (error) {
+    state.shellList = prev;
+    throw error;
+  }
+  notifyShellListChange(key, next);
+  return {
+    snapshot: getHarnessQueueSnapshot(key),
+    config: cloneShellList(next),
+    entry: { ...entry },
+  };
+}
+
+export function updateSessionShellListEntry(
+  sessionId: string | undefined,
+  entryId: string,
+  patch: { command?: string; enabled?: boolean },
+): { snapshot: HarnessQueueSnapshot; config: SessionShellListConfig; updated: boolean; entry?: ShellListEntry } {
+  const key = requireConcreteSessionId(sessionId);
+  const state = stateFor(key);
+  const prev = state.shellList ? cloneShellList(state.shellList) : undefined;
+  const base = prev ?? defaultSessionShellListConfig();
+  const idx = base.entries.findIndex((item) => item.id === entryId);
+  if (idx < 0) {
+    return {
+      snapshot: getHarnessQueueSnapshot(key),
+      config: cloneShellList(base),
+      updated: false,
+    };
+  }
+  const current = base.entries[idx];
+  let nextCommand = current.command;
+  if (patch.command !== undefined) {
+    const validated = validateShellListRule(patch.command);
+    if (!validated.ok) {
+      throw new Error(validated.error);
+    }
+    const dedupeKey = shellListRuleDedupeKey(validated.normalized);
+    if (
+      base.entries.some(
+        (item, itemIdx) => itemIdx !== idx && shellListRuleDedupeKey(item.command) === dedupeKey,
+      )
+    ) {
+      throw new Error(`"${validated.normalized}" is already in this session's Shell List.`);
+    }
+    nextCommand = validated.normalized;
+  }
+  const nextEnabled = typeof patch.enabled === 'boolean' ? patch.enabled : current.enabled;
+  if (nextCommand === current.command && nextEnabled === current.enabled) {
+    return {
+      snapshot: getHarnessQueueSnapshot(key),
+      config: cloneShellList(base),
+      updated: true,
+      entry: { ...current },
+    };
+  }
+  const updatedEntry: ShellListEntry = {
+    ...current,
+    command: nextCommand,
+    enabled: nextEnabled,
+  };
+  const nextEntries = base.entries.map((item, itemIdx) => (itemIdx === idx ? updatedEntry : { ...item }));
+  const next: SessionShellListConfig = {
+    enabled: base.enabled,
+    entries: nextEntries,
+  };
+  state.shellList = next;
+  state.updatedAt = Date.now();
+  try {
+    persistSessionState(state);
+  } catch (error) {
+    state.shellList = prev;
+    throw error;
+  }
+  notifyShellListChange(key, next);
+  return {
+    snapshot: getHarnessQueueSnapshot(key),
+    config: cloneShellList(next),
+    updated: true,
+    entry: { ...updatedEntry },
+  };
+}
+
+export function removeSessionShellListEntry(
+  sessionId: string | undefined,
+  entryId: string,
+): { snapshot: HarnessQueueSnapshot; config: SessionShellListConfig; removed: boolean; entry?: ShellListEntry } {
+  const key = requireConcreteSessionId(sessionId);
+  const state = stateFor(key);
+  const prev = state.shellList ? cloneShellList(state.shellList) : undefined;
+  const base = prev ?? defaultSessionShellListConfig();
+  const target = base.entries.find((item) => item.id === entryId);
+  if (!target) {
+    return {
+      snapshot: getHarnessQueueSnapshot(key),
+      config: cloneShellList(base),
+      removed: false,
+    };
+  }
+  const next: SessionShellListConfig = {
+    enabled: base.enabled,
+    entries: base.entries.filter((item) => item.id !== entryId).map((item) => ({ ...item })),
+  };
+  state.shellList = next;
+  state.updatedAt = Date.now();
+  try {
+    persistSessionState(state);
+  } catch (error) {
+    state.shellList = prev;
+    throw error;
+  }
+  notifyShellListChange(key, next);
+  return {
+    snapshot: getHarnessQueueSnapshot(key),
+    config: cloneShellList(next),
+    removed: true,
+    entry: { ...target },
+  };
+}
+
+export function clearSessionShellListEntries(
+  sessionId: string | undefined,
+): { snapshot: HarnessQueueSnapshot; config: SessionShellListConfig; clearedCount: number } {
+  const key = requireConcreteSessionId(sessionId);
+  const state = stateFor(key);
+  const prev = state.shellList ? cloneShellList(state.shellList) : undefined;
+  const base = prev ?? defaultSessionShellListConfig();
+  const clearedCount = base.entries.length;
+  if (clearedCount === 0) {
+    return {
+      snapshot: getHarnessQueueSnapshot(key),
+      config: cloneShellList(base),
+      clearedCount: 0,
+    };
+  }
+  const next: SessionShellListConfig = {
+    enabled: base.enabled,
+    entries: [],
+  };
+  state.shellList = next;
+  state.updatedAt = Date.now();
+  try {
+    persistSessionState(state);
+  } catch (error) {
+    state.shellList = prev;
+    throw error;
+  }
+  notifyShellListChange(key, next);
+  return {
+    snapshot: getHarnessQueueSnapshot(key),
+    config: cloneShellList(next),
+    clearedCount,
+  };
 }

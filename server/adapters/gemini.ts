@@ -36,9 +36,8 @@ import {
 } from '../classifier.js';
 import { geminiToolName, toGeminiDeclaration, toGeminiDeclarationLegacy } from './geminiSchema.js';
 import {
-  extractPrimaryToolError,
   orderToolJsonValue,
-  sanitizeToolArgsObjectForModelHistory,
+  parseOrderedToolArgs,
 } from '../../shared/toolWire.js';
 import { isSessionReadOnly, onSessionReadOnlyChange } from '../agents/harness-state.js';
 import { LIVE_READ_ONLY_ACTIVATED_NOTICE, LIVE_READ_ONLY_RELEASED_NOTICE } from '../agents/systemPrompt.js';
@@ -204,7 +203,7 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
     if (message.role === 'assistant' && message.tool_calls?.length) {
       const all = [...parts];
       for (const call of message.tool_calls) {
-        const args = sanitizeToolArgsObjectForModelHistory(call.function.arguments || '{}', true);
+        const args = parseOrderedToolArgs(call.function.arguments || '{}');
         all.push({ functionCall: { name: call.function.name, args, id: call.id } });
       }
       convo.push({ role: 'model', parts: all });
@@ -692,22 +691,10 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
       freeze,
     );
 
-    const outcomeById = new Map<string, { ok: boolean; errorCode?: string }>();
-    for (const output of executed.followUp) {
-      outcomeById.set(String(output.id), {
-        ok: output.ok !== false,
-        errorCode: output.errorCode as string | undefined,
-      });
-    }
     for (const call of calls) {
-      const outcome = outcomeById.get(call.id);
-      const sanitizedArgs = sanitizeToolArgsObjectForModelHistory(
-        JSON.stringify(call.args ?? {}),
-        outcome?.ok,
-        outcome?.errorCode,
-      );
+      const orderedArgs = orderToolJsonValue(call.args ?? {});
       modelParts.push({
-        functionCall: { name: geminiToolName(call.name), args: sanitizedArgs, id: call.id },
+        functionCall: { name: geminiToolName(call.name), args: orderedArgs, id: call.id },
         ...(call.signature ? { thoughtSignature: call.signature } : {}),
       });
     }
@@ -768,11 +755,7 @@ export async function streamGemini(params: StreamParams, onEvent: StreamHandler)
     }
 
     completionGate.observeFollowUp(executed.followUp);
-    const modelToolTexts = executed.followUp.map((output) =>
-      output.ok === false
-        ? extractPrimaryToolError(output.text as string, output.errorCode as string | undefined)
-        : (output.text as string),
-    );
+    const modelToolTexts = executed.followUp.map((output) => String(output.text ?? ''));
 
     const responseParts: GeminiRequestPart[] = executed.followUp.map((output, idx) => {
       const gated = gateToolImages(

@@ -11,6 +11,7 @@ import {
   Loader2,
   ShieldAlert,
   Square,
+  Trash2,
   Waypoints,
 } from '../icons';
 import type {
@@ -195,10 +196,14 @@ const CallRow = memo(function CallRow({
   row,
   running,
   workspaceName,
+  turnId,
+  onDeleteToolCall,
 }: {
   row: PillRowish;
   running: boolean;
   workspaceName: string | null;
+  turnId: string;
+  onDeleteToolCall?: (turnId: string, segmentId: string, toolCallId?: string) => void;
 }) {
   const [open, setOpen] = useState(false);
   if (row.kind === 'harness-notif' || row.kind === 'steer') {
@@ -219,35 +224,56 @@ const CallRow = memo(function CallRow({
   const displayArgs = segment.args ? formatToolArgsForDisplay(segment.args) : undefined;
   return (
     <div
-      className="w-full"
+      className="call-block w-full"
       style={running ? undefined : { contentVisibility: 'auto', containIntrinsicSize: 'auto 34px' }}
     >
-      <button
-        type="button"
-        className={cx('call', `s-${st}`, hasBody && 'clickable', 'w-full')}
-        onClick={hasBody ? () => setOpen((value) => !value) : undefined}
-        aria-expanded={hasBody ? open : undefined}
-        data-tip={hasBody ? 'Show input & output' : undefined}
-      >
-        {st === 'run' ? (
-          <Loader2 className="ic spin" aria-hidden="true" />
-        ) : st === 'err' ? (
-          <CircleAlert className="ic st-e" aria-hidden="true" />
-        ) : (
-          <StatusIcon className="ic" aria-hidden="true" />
-        )}
-        <span className="cn">{displayToolName}</span>
-        {bytes > 0 ? <span className="sz">{formatByteSize(bytes)}</span> : null}
-        <span className="tg">{target ? `'${target}'` : segment.serverName ?? ''}</span>
-        {progressLine ? <span className="tag">{progressLine.slice(0, 60)}</span> : null}
-        {stat && (stat.added > 0 || stat.removed > 0) ? (
-          <span className="dd">
-            {stat.added > 0 ? <em className="p">+{stat.added}</em> : null}
-            {stat.added > 0 && stat.removed > 0 ? ' ' : null}
-            {stat.removed > 0 ? <em className="m">-{stat.removed}</em> : null}
-          </span>
+      <div className={cx('call', `s-${st}`, hasBody && 'clickable', 'w-full')}>
+        <button
+          type="button"
+          className="call-main"
+          onClick={hasBody ? () => setOpen((value) => !value) : undefined}
+          aria-expanded={hasBody ? open : undefined}
+          data-tip={hasBody ? 'Show input & output' : undefined}
+        >
+          {st === 'run' ? (
+            <Loader2 className="ic spin" aria-hidden="true" />
+          ) : st === 'err' ? (
+            <CircleAlert className="ic st-e" aria-hidden="true" />
+          ) : (
+            <StatusIcon className="ic" aria-hidden="true" />
+          )}
+          <span className="cn">{displayToolName}</span>
+          {bytes > 0 ? <span className="sz">{formatByteSize(bytes)}</span> : null}
+          <span className="tg">{target ? `'${target}'` : segment.serverName ?? ''}</span>
+          {progressLine ? <span className="tag">{progressLine.slice(0, 60)}</span> : null}
+          {stat && (stat.added > 0 || stat.removed > 0) ? (
+            <span className="dd">
+              {stat.added > 0 ? <em className="p">+{stat.added}</em> : null}
+              {stat.added > 0 && stat.removed > 0 ? ' ' : null}
+              {stat.removed > 0 ? <em className="m">-{stat.removed}</em> : null}
+            </span>
+          ) : null}
+        </button>
+        {onDeleteToolCall ? (
+          <Tip
+            label="Delete this tool call & revoke its read receipt"
+            align="end"
+            className="call-del-wrap"
+          >
+            <button
+              type="button"
+              className="ib xs call-del"
+              onClick={(event) => {
+                event.stopPropagation();
+                onDeleteToolCall(turnId, segment.id, segment.toolCallId);
+              }}
+              aria-label={`Delete ${displayToolName} tool call`}
+            >
+              <Trash2 className="ic" aria-hidden="true" />
+            </button>
+          </Tip>
         ) : null}
-      </button>
+      </div>
       {segment.toolName.startsWith('browser_') && st !== 'err' && segment.ok !== false ? (
         <button
           type="button"
@@ -476,6 +502,7 @@ export const RunPill = memo(function RunPill({
   processingMs,
   stopped,
   onClearReasoning,
+  onDeleteToolCall,
   onFullscreenVisual,
   suppressVisual,
   supersededVisualSegments,
@@ -492,6 +519,7 @@ export const RunPill = memo(function RunPill({
   processingMs?: number;
   stopped?: boolean;
   onClearReasoning: (turnId: string) => void;
+  onDeleteToolCall: (turnId: string, segmentId: string, toolCallId?: string) => void;
   onFullscreenVisual: (visual: VisualSpec) => void;
   suppressVisual?: { toolCallId?: string } | null;
   supersededVisualSegments?: Set<TurnSegment>;
@@ -1161,7 +1189,10 @@ export const RunPill = memo(function RunPill({
                                 }
                                 return (
                                   <div
-                                    key={`tc-${itemIndex}-${row.segment.type === 'tool' ? row.segment.toolCallId ?? itemIndex : itemIndex}`}
+                                    key={
+                                      row.segment.id ||
+                                      `tc-${row.segment.type === 'tool' ? row.segment.toolCallId ?? itemIndex : itemIndex}`
+                                    }
                                     className="pill-row-enter"
                                     style={{ minWidth: 0 }}
                                   >
@@ -1174,6 +1205,8 @@ export const RunPill = memo(function RunPill({
                                         running
                                       }
                                       workspaceName={workspaceName}
+                                      turnId={turnId}
+                                      onDeleteToolCall={!running ? onDeleteToolCall : undefined}
                                     />
                                     {row.segment.type === 'tool' && row.segment.visual ? (
                                       !isSuppressed(row.segment as { toolCallId?: string }) &&

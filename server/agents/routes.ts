@@ -46,21 +46,27 @@ import {
 } from './treeIndex.js';
 import type { IgnoreRules } from './treeIndex.js';
 import {
+  addSessionShellListEntry,
   buildEnforcementConfigEvent,
   buildProbationConfigEvent,
+  clearSessionShellListEntries,
   enqueueSessionLiveNotice,
   getAutoDecisionBucket,
   getDisabledTools,
+  getGlobalAutoContinueConfig,
   getGlobalGateAutoDecision,
   getGlobalShellKind,
   getHarnessQueueSnapshot,
+  getSessionShellList,
   normalizeEnforcementLevel,
   normalizeGateAutoDecision,
   normalizeHarnessPolicyMode,
   normalizeProbationLevel,
   normalizeToolWireName,
+  removeSessionShellListEntry,
   setAutoDecisionBucket,
   setAutoDecisionBucketPanel,
+  setGlobalAutoContinueConfig,
   setGlobalGateAutoDecision,
   setGlobalShellKind,
   setHarnessPolicyMode,
@@ -69,13 +75,24 @@ import {
   setSessionMuteOutput,
   setSessionProbation,
   setSessionReadOnly,
+  setSessionShellListEnabled,
   setSessionToolsEnabledBulk,
+  updateSessionShellListEntry,
 } from './harness-state.js';
+import { annotateShellListDanger } from './tools/shellPolicy.js';
 import {
+  isAutoDecisionMode,
   isAutoDecisionPanelId,
   resolveAutoDecisionBucketEntries,
 } from '../../shared/autoDecisionBucket.js';
 import { isShellKind } from '../../shared/shellConfig.js';
+import {
+  AUTO_CONTINUE_MAX_DELAY_SECONDS,
+  AUTO_CONTINUE_MAX_MAX_RETRIES,
+  AUTO_CONTINUE_MIN_DELAY_SECONDS,
+  AUTO_CONTINUE_MIN_MAX_RETRIES,
+  type AutoContinueConfig,
+} from '../../shared/autoContinueConfig.js';
 import { patchConversationConfig } from '../conversationStore.js';
 import { broadcastConversationEvent, emitConversationHarnessEvent } from '../streamRegistry.js';
 import { isSessionRunning } from './sessionRegistry.js';
@@ -890,6 +907,60 @@ export function agentRouter(): Router {
     }),
   );
 
+  router.get('/harness/auto-continue', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ config: getGlobalAutoContinueConfig() });
+  });
+
+  router.post(
+    '/harness/auto-continue',
+    asyncRoute(async (req, res) => {
+      const body = (req.body ?? {}) as {
+        enabled?: unknown;
+        delaySeconds?: unknown;
+        maxRetries?: unknown;
+      };
+      const patch: Partial<AutoContinueConfig> = {};
+      if (body.enabled !== undefined) {
+        if (typeof body.enabled !== 'boolean') {
+          throw new HttpError(400, '"enabled" must be a boolean.');
+        }
+        patch.enabled = body.enabled;
+      }
+      if (body.delaySeconds !== undefined) {
+        const delay = typeof body.delaySeconds === 'number' ? body.delaySeconds : Number(body.delaySeconds);
+        if (
+          !Number.isFinite(delay) ||
+          delay < AUTO_CONTINUE_MIN_DELAY_SECONDS ||
+          delay > AUTO_CONTINUE_MAX_DELAY_SECONDS
+        ) {
+          throw new HttpError(
+            400,
+            `"delaySeconds" must be a finite number between ${AUTO_CONTINUE_MIN_DELAY_SECONDS} and ${AUTO_CONTINUE_MAX_DELAY_SECONDS}.`,
+          );
+        }
+        patch.delaySeconds = delay;
+      }
+      if (body.maxRetries !== undefined) {
+        const retries = typeof body.maxRetries === 'number' ? body.maxRetries : Number(body.maxRetries);
+        if (
+          !Number.isFinite(retries) ||
+          !Number.isInteger(retries) ||
+          retries < AUTO_CONTINUE_MIN_MAX_RETRIES ||
+          retries > AUTO_CONTINUE_MAX_MAX_RETRIES
+        ) {
+          throw new HttpError(
+            400,
+            `"maxRetries" must be an integer between ${AUTO_CONTINUE_MIN_MAX_RETRIES} and ${AUTO_CONTINUE_MAX_MAX_RETRIES}.`,
+          );
+        }
+        patch.maxRetries = retries;
+      }
+      const config = setGlobalAutoContinueConfig(patch);
+      res.json({ ok: true, config });
+    }),
+  );
+
   router.get('/harness/gate-auto-decision', (_req, res) => {
     const bucket = getAutoDecisionBucket();
     res.setHeader('Cache-Control', 'no-store');
@@ -938,7 +1009,7 @@ export function agentRouter(): Router {
   router.post(
     '/harness/auto-decision-bucket',
     asyncRoute(async (req, res) => {
-      const body = (req.body ?? {}) as { panelId?: unknown; enabled?: unknown; bucket?: unknown };
+      const body = (req.body ?? {}) as { panelId?: unknown; mode?: unknown; bucket?: unknown };
       let nextBucket;
       if (body.bucket !== undefined) {
         try {
@@ -950,10 +1021,10 @@ export function agentRouter(): Router {
         if (!isAutoDecisionPanelId(body.panelId)) {
           throw new HttpError(400, `Unknown Auto-Decision panel "${String(body.panelId ?? '')}".`);
         }
-        if (typeof body.enabled !== 'boolean') {
-          throw new HttpError(400, 'A boolean "enabled" is required.');
+        if (!isAutoDecisionMode(body.mode)) {
+          throw new HttpError(400, '"mode" must be "off", "accept", or "reject".');
         }
-        nextBucket = setAutoDecisionBucketPanel(body.panelId, body.enabled);
+        nextBucket = setAutoDecisionBucketPanel(body.panelId, body.mode);
       }
       res.json({
         ok: true,
@@ -963,6 +1034,14 @@ export function agentRouter(): Router {
       });
     }),
   );
+
+  const toolsBucketEntries = (): Array<{ wireName: string; description: string }> => [
+    ...listAgentToolDefs().map((def) => ({ wireName: def.wireName, description: def.description })),
+    {
+      wireName: 'agent__harness_choice',
+      description: 'Resolve frozen output (apologize or continue).',
+    },
+  ];
 
   router.get('/tools-bucket', (req, res) => {
     const session =
@@ -976,7 +1055,7 @@ export function agentRouter(): Router {
     }
     const disabledSet = new Set(getDisabledTools(session));
     const seen = new Set<string>();
-    const tools = listAgentToolDefs()
+    const tools = toolsBucketEntries()
       .filter((def) => {
         if (seen.has(def.wireName)) return false;
         seen.add(def.wireName);
@@ -1113,7 +1192,7 @@ export function agentRouter(): Router {
         throw new HttpError(400, 'A "sessionId" is required.');
       }
 
-      const knownWireNames = new Set(listAgentToolDefs().map((def) => def.wireName));
+      const knownWireNames = new Set(toolsBucketEntries().map((def) => def.wireName));
       const normalizedUpdates: Array<{ wireName: string; enabled: boolean }> = [];
 
       if (Array.isArray(body.updates)) {
@@ -1242,6 +1321,198 @@ export function agentRouter(): Router {
         restoredTools: restored,
         disabledTools: snapshot.disabledTools,
       });
+    }),
+  );
+
+  const requireShellListSession = (rawA: unknown, rawB?: unknown): string => {
+    const id =
+      (typeof rawA === 'string' && rawA.trim()) ||
+      (typeof rawB === 'string' && rawB.trim()) ||
+      '';
+    if (!id || id === '__default__') {
+      throw new HttpError(400, 'A valid conversation "sessionId" is required for Shell List.');
+    }
+    return id;
+  };
+
+  const broadcastShellListUpdate = (
+    targetSession: string,
+    annotated: ReturnType<typeof annotateShellListDanger>,
+    meta: { title: string; summary: string; level: 'info' | 'warn'; prevValue?: string; nextValue?: string },
+  ): void => {
+    broadcastConversationEvent(targetSession, {
+      type: 'shell_list_state',
+      sessionId: targetSession,
+      shellList: annotated,
+    });
+    emitConversationHarnessEvent(targetSession, {
+      id: `hcfg-shl-${Date.now().toString(36)}`,
+      addonId: 'harness-config',
+      level: meta.level,
+      text: meta.summary,
+      at: Date.now(),
+      configMeta: {
+        kind: 'shell_list',
+        title: meta.title,
+        summary: meta.summary,
+        ...(meta.prevValue !== undefined ? { prevValue: meta.prevValue } : {}),
+        ...(meta.nextValue !== undefined ? { nextValue: meta.nextValue } : {}),
+      },
+    });
+    if (isSessionRunning(targetSession)) {
+      const activeCommands = annotated.entries.filter((e) => e.enabled).map((e) => e.command);
+      const noticeLines = annotated.enabled
+        ? [
+            '[HARNESS LIVE NOTICE — SHELL LIST UPDATED MID-RUN]',
+            activeCommands.length > 0
+              ? `Shell List is ACTIVE for this session. Allowed command prefixes: ${activeCommands.map((c) => `\`${c}\``).join(', ')}.`
+              : 'Shell List is ACTIVE with 0 enabled commands — all shell execution is blocked.',
+            'Only single commands matching an allowed prefix are permitted (no chaining, pipes, redirects, or subshells). dangerousCommands.ts guards remain active.',
+          ]
+        : [
+            '[HARNESS LIVE NOTICE — SHELL LIST DISABLED MID-RUN]',
+            'Shell List allowlist restriction has been turned OFF for this session. Standard terminal and dangerousCommands.ts policies apply.',
+          ];
+      enqueueSessionLiveNotice(targetSession, {
+        id: 'shell-list-live',
+        title: 'Context injection · Shell List updated (LIVE)',
+        content: noticeLines.join('\n'),
+      });
+    }
+  };
+
+  router.get('/shell-list', (req, res) => {
+    const targetSession = requireShellListSession(req.query.session, req.query.sessionId);
+    const config = annotateShellListDanger(getSessionShellList(targetSession));
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ sessionId: targetSession, config });
+  });
+
+  router.put(
+    '/shell-list',
+    asyncRoute(async (req, res) => {
+      const body = (req.body ?? {}) as {
+        sessionId?: unknown;
+        session?: unknown;
+        enabled?: unknown;
+        clearEntries?: unknown;
+      };
+      const targetSession = requireShellListSession(body.sessionId, body.session);
+      let changed = false;
+      let title = 'Shell List updated';
+      let summary = '';
+      let level: 'info' | 'warn' = 'info';
+      let prevValue: string | undefined;
+      let nextValue: string | undefined;
+
+      if (body.clearEntries === true) {
+        const resClear = clearSessionShellListEntries(targetSession);
+        if (resClear.clearedCount > 0) {
+          changed = true;
+          title = `Shell List · Cleared ${resClear.clearedCount} command${resClear.clearedCount === 1 ? '' : 's'}`;
+          summary = `Cleared ${resClear.clearedCount} allowed shell command${resClear.clearedCount === 1 ? '' : 's'} for this session.`;
+          level = resClear.config.enabled ? 'warn' : 'info';
+        }
+      }
+
+      if (body.enabled !== undefined) {
+        if (typeof body.enabled !== 'boolean') {
+          throw new HttpError(400, '"enabled" must be a boolean.');
+        }
+        const resToggle = setSessionShellListEnabled(targetSession, body.enabled);
+        if (resToggle.changed) {
+          changed = true;
+          const activeCount = resToggle.config.entries.filter((e) => e.enabled).length;
+          prevValue = resToggle.prevEnabled ? 'ON' : 'OFF';
+          nextValue = resToggle.config.enabled ? 'ON' : 'OFF';
+          title = resToggle.config.enabled ? 'Shell List ON' : 'Shell List OFF';
+          summary = resToggle.config.enabled
+            ? activeCount > 0
+              ? `Shell List enabled for this session (${activeCount} allowed command prefix${activeCount === 1 ? '' : 'es'}; chaining/redirects blocked, dangerousCommands.ts stays active).`
+              : 'Shell List enabled for this session with 0 allowed commands — all shell commands will be rejected until you add rules.'
+            : 'Shell List disabled for this session; standard terminal & dangerousCommands.ts policies apply.';
+          level = resToggle.config.enabled ? 'warn' : 'info';
+        }
+      }
+
+      const annotated = annotateShellListDanger(getSessionShellList(targetSession));
+      if (changed) {
+        broadcastShellListUpdate(targetSession, annotated, { title, summary, level, prevValue, nextValue });
+      }
+      res.json({ ok: true, sessionId: targetSession, config: annotated });
+    }),
+  );
+
+  router.post(
+    '/shell-list/entries',
+    asyncRoute(async (req, res) => {
+      const body = (req.body ?? {}) as { sessionId?: unknown; session?: unknown; command?: unknown };
+      const targetSession = requireShellListSession(body.sessionId, body.session);
+      const rawCommand = typeof body.command === 'string' ? body.command : '';
+      try {
+        const result = addSessionShellListEntry(targetSession, rawCommand);
+        const annotated = annotateShellListDanger(result.config);
+        const added = annotated.entries.find((item) => item.id === result.entry.id) ?? result.entry;
+        broadcastShellListUpdate(targetSession, annotated, {
+          title: `Shell List · Added ${added.command}`,
+          summary: `Added \`${added.command}\` to this session's Shell List${annotated.enabled ? ' (enforced live)' : ' (currently paused)'}.`,
+          level: 'info',
+        });
+        res.status(201).json({ ok: true, sessionId: targetSession, entry: added, config: annotated });
+      } catch (error) {
+        throw new HttpError(400, error instanceof Error ? error.message : 'Invalid shell command rule.');
+      }
+    }),
+  );
+
+  router.patch(
+    '/shell-list/entries/:id',
+    asyncRoute(async (req, res) => {
+      const body = (req.body ?? {}) as {
+        sessionId?: unknown;
+        session?: unknown;
+        command?: unknown;
+        enabled?: unknown;
+      };
+      const targetSession = requireShellListSession(body.sessionId, body.session);
+      const patch: { command?: string; enabled?: boolean } = {};
+      if (typeof body.command === 'string') patch.command = body.command;
+      if (typeof body.enabled === 'boolean') patch.enabled = body.enabled;
+      try {
+        const result = updateSessionShellListEntry(targetSession, req.params.id, patch);
+        if (!result.updated || !result.entry) {
+          throw new HttpError(404, `Unknown Shell List entry "${req.params.id}".`);
+        }
+        const annotated = annotateShellListDanger(result.config);
+        const updated = annotated.entries.find((item) => item.id === result.entry!.id) ?? result.entry;
+        broadcastShellListUpdate(targetSession, annotated, {
+          title: `Shell List · ${updated.enabled ? 'Updated' : 'Paused'} ${updated.command}`,
+          summary: `Rule \`${updated.command}\` is now ${updated.enabled ? 'enabled' : 'disabled'} in this session's Shell List.`,
+          level: updated.enabled ? 'info' : 'warn',
+        });
+        res.json({ ok: true, sessionId: targetSession, entry: updated, config: annotated });
+      } catch (error) {
+        if (error instanceof HttpError) throw error;
+        throw new HttpError(400, error instanceof Error ? error.message : 'Invalid shell list update.');
+      }
+    }),
+  );
+
+  router.delete(
+    '/shell-list/entries/:id',
+    asyncRoute(async (req, res) => {
+      const targetSession = requireShellListSession(req.query.session, req.query.sessionId);
+      const result = removeSessionShellListEntry(targetSession, req.params.id);
+      if (!result.removed || !result.entry) {
+        throw new HttpError(404, `Unknown Shell List entry "${req.params.id}".`);
+      }
+      const annotated = annotateShellListDanger(result.config);
+      broadcastShellListUpdate(targetSession, annotated, {
+        title: `Shell List · Removed ${result.entry.command}`,
+        summary: `Removed \`${result.entry.command}\` from this session's Shell List.`,
+        level: annotated.enabled ? 'warn' : 'info',
+      });
+      res.json({ ok: true, sessionId: targetSession, config: annotated });
     }),
   );
 

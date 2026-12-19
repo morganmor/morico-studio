@@ -10,6 +10,7 @@ import { formatRunOutcome, resolveShellInvocation } from '../exec.js';
 import { getGlobalShellKind } from '../harness-state.js';
 import { auditToolCall } from '../audit.js';
 import { isDangerousShellCommand } from './dangerousCommands.js';
+import { evaluateSessionShellPolicy } from './shellPolicy.js';
 
 /**
  * The ONLY two shell/command tools are `shell_run` (blocking) and
@@ -291,7 +292,18 @@ export async function approveCommand(
   if (mode === 'off') return false;
   if (ctx.forceShellApproved === true && !alwaysAsk) return true;
   const root = getActiveWorkspace(ctx.sessionId)?.path ?? cwdAbsolute;
-  const mustAsk = alwaysAsk || isDangerousShellCommand(commandLine, root, cwdAbsolute);
+  const policyDanger = evaluateSessionShellPolicy({
+    sessionId: ctx.sessionId,
+    commandLine,
+    workspaceRoot: root,
+    cwdAbsolute,
+    shellKind: getGlobalShellKind(),
+  });
+  if (policyDanger.hardBlocked) return false;
+  const mustAsk =
+    alwaysAsk ||
+    policyDanger.dangerMatch !== null ||
+    isDangerousShellCommand(commandLine, root, cwdAbsolute);
   if (mode === 'auto' && !mustAsk) return true;
   const decision = await requestApproval(
     { tool, paths: [cwdAbsolute], root, intent: 'exec', command: commandLine },
@@ -331,6 +343,30 @@ export async function shellRunTool(args: Record<string, unknown>, ctx: AgentTool
   const mode = ctx.terminalMode ?? 'auto';
   if (mode === 'off') return terminalOffRefusal('running commands');
 
+  const shellKind = getGlobalShellKind();
+  const shellListPolicy = evaluateSessionShellPolicy({
+    sessionId: ctx.sessionId,
+    commandLine: rawCommand,
+    workspaceRoot: getActiveWorkspace(ctx.sessionId)?.path,
+    shellKind,
+  });
+  if (shellListPolicy.hardBlocked) {
+    auditToolCall({
+      session: ctx.sessionId ?? 'default',
+      tool: 'shell_run',
+      ok: false,
+      durationMs: 0,
+      args: `[shell-list:blocked] ${rawCommand}`.slice(0, 280),
+      errorCode: shellListPolicy.errorCode,
+    });
+    return {
+      ok: false,
+      isError: true,
+      errorCode: shellListPolicy.errorCode,
+      text: shellListPolicy.refusalText,
+    };
+  }
+
   const cwdRaw = str(args, 'cwd').trim() || '.';
   const cwd = await resolveWithPermission('shell_run', cwdRaw, ctx);
   if (!statSync(cwd.absolute).isDirectory()) {
@@ -348,15 +384,15 @@ export async function shellRunTool(args: Record<string, unknown>, ctx: AgentTool
     return { ok: false, isError: true, text: `The user did not approve running "${rawCommand}".` };
   }
 
-  const shellKind = getGlobalShellKind();
   const shellCheck = resolveShellInvocation(shellKind, rawCommand);
   if (!shellCheck.ok) {
     return { ok: false, isError: true, errorCode: 'shell_unavailable', text: shellCheck.error };
   }
 
   const timeoutSec = num(args, 'timeoutSec');
+  const workspaceRoot = requireWorkspace(ctx).root;
   const sandboxOptions = {
-    workspaceRoot: requireWorkspace(ctx).root,
+    workspaceRoot,
     policy: 'workspace-write' as const,
   };
   // Registered in the shared process registry while it runs: the PROCESSES
@@ -366,6 +402,7 @@ export async function shellRunTool(args: Record<string, unknown>, ctx: AgentTool
   const outcome = await runTrackedCommand(rawCommand, {
     cwd: cwd.absolute,
     cwdLabel: cwd.relative,
+    workspaceRoot,
     sessionId: ctx.sessionId,
     timeoutMs: timeoutSec ? timeoutSec * 1000 : undefined,
     signal: ctx.signal,
@@ -377,7 +414,11 @@ export async function shellRunTool(args: Record<string, unknown>, ctx: AgentTool
     tool: 'shell_run',
     ok: outcome.exitCode === 0 && !outcome.timedOut,
     durationMs: 0,
-    args: `[sandbox:workspace-write] ${rawCommand}`.slice(0, 280) + ` · exit=${outcome.exitCode ?? 'signal'}` + (outcome.timedOut ? ' · TIMED OUT' : ''),
+    args:
+      `[sandbox:workspace-write] ${rawCommand}`.slice(0, 280) +
+      ` · exit=${outcome.exitCode ?? 'signal'}` +
+      (outcome.timedOut ? ' · TIMED OUT' : '') +
+      (outcome.logFileName ? ` · log=${outcome.logFileName}` : ''),
   });
   return {
     ok: !outcome.timedOut && (outcome.exitCode === 0 || outcome.exitCode === null),
@@ -400,6 +441,30 @@ export async function shellBackgroundTool(args: Record<string, unknown>, ctx: Ag
 
   const rawCommand = str(args, 'command').trim();
   if (!rawCommand) return { ok: false, isError: true, text: 'shell_background needs a "command" line.' };
+
+  const shellKind = getGlobalShellKind();
+  const shellListPolicy = evaluateSessionShellPolicy({
+    sessionId: ctx.sessionId,
+    commandLine: rawCommand,
+    workspaceRoot: getActiveWorkspace(ctx.sessionId)?.path,
+    shellKind,
+  });
+  if (shellListPolicy.hardBlocked) {
+    auditToolCall({
+      session: ctx.sessionId ?? 'default',
+      tool: 'shell_background',
+      ok: false,
+      durationMs: 0,
+      args: `[shell-list:blocked] ${rawCommand}`.slice(0, 280),
+      errorCode: shellListPolicy.errorCode,
+    });
+    return {
+      ok: false,
+      isError: true,
+      errorCode: shellListPolicy.errorCode,
+      text: shellListPolicy.refusalText,
+    };
+  }
 
   if (ctx.webAccess === false && isSneakyWebCommand(rawCommand)) {
     return { ok: false, isError: true, errorCode: 'web_access_off', text: sneakyWebRefusal(rawCommand) };
@@ -424,7 +489,6 @@ export async function shellBackgroundTool(args: Record<string, unknown>, ctx: Ag
     };
   }
 
-  const shellKind = getGlobalShellKind();
   const shellCheck = resolveShellInvocation(shellKind, rawCommand);
   if (!shellCheck.ok) {
     return { ok: false, isError: true, errorCode: 'shell_unavailable', text: shellCheck.error };
@@ -440,10 +504,12 @@ export async function shellBackgroundTool(args: Record<string, unknown>, ctx: Ag
     };
   }
 
+  const workspaceRoot = getActiveWorkspace(ctx.sessionId)?.path ?? resolved.absolute;
   const { taskId, pid } = startTrackedTask({
     command: rawCommand,
     cwd: resolved.absolute,
     cwdLabel: resolved.relative,
+    workspaceRoot,
     sessionId: ctx.sessionId ?? 'default',
     shell: shellKind,
   });
@@ -511,6 +577,7 @@ export async function shellWaitTool(args: Record<string, unknown>, ctx: AgentToo
   while (!task.exited && Date.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, WAIT_POLL_MS));
   }
+  await task.flushLog();
 
   const elapsed = Math.round((Date.now() - task.startedAt) / 100) / 10;
   const status = task.exited
